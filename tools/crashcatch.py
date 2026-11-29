@@ -1,6 +1,7 @@
 """Start Mario Party 3: Recompiled under a tiny debugger and save the N64 state when it crashes.
 
-Usage: python -I crashcatch.py [OUT_DIR]   (default D:\\Projects\\mp3-crashes)
+Usage: python -I crashcatch.py [OUT_DIR] [--boot]   (default D:\\Projects\\mp3-crashes; --boot skips the launcher,
+       with whatever mods.json turns on; watch.py --keep-mods leaves the watch set on)
 
 Windows only, standard library only (ctypes + kernel32). It runs the game normally; play as usual. On a crash
 (an access violation the game does not handle) it writes, into OUT_DIR/<timestamp>/:
@@ -14,8 +15,10 @@ import ctypes, ctypes.wintypes as wt, json, os, struct, sys, time
 GAME_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 GAME_EXE = os.path.join(GAME_DIR, 'MarioParty3Recompiled.exe')
 ROM = os.path.join(GAME_DIR, 'Mario Party 3 (U) [!].z64')
-OUT = sys.argv[1] if len(sys.argv) > 1 else r'D:\Projects\mp3-crashes'
+_args = [a for a in sys.argv[1:] if not a.startswith('--')]
+OUT = _args[0] if _args else r'D:\Projects\mp3-crashes'
 RDRAM_SIZE = 8 * 1024 * 1024
+IMAGE = [None]  # the game exe's load address (CREATE_PROCESS_DEBUG_EVENT)
 
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 DEBUG_ONLY_THIS_PROCESS = 0x2
@@ -121,6 +124,7 @@ def save_crash(hp, tid, rec):
     regs = thread_regs(tid)
     rdram = find_rdram(hp)
     info = {'exception_code': hex(rec.ExceptionCode), 'exception_address': hex(rec.ExceptionAddress or 0),
+            'exe_base': hex(IMAGE[0] or 0), 'exe_offset': hex((rec.ExceptionAddress or 0) - (IMAGE[0] or 0)),
             'access': [hex(rec.ExceptionInformation[i]) for i in range(rec.NumberParameters)],
             'regs': {r: hex(v) for r, v in regs.items()}, 'rdram_host_base': hex(rdram) if rdram else None}
     for r, v in regs.items():
@@ -140,7 +144,8 @@ def save_crash(hp, tid, rec):
 def main():
     si = STARTUPINFO(); si.cb = ctypes.sizeof(si)
     pi = PROCESS_INFORMATION()
-    if not k32.CreateProcessW(GAME_EXE, None, None, None, False, DEBUG_ONLY_THIS_PROCESS, None, GAME_DIR,
+    cmd = ('"%s" --boot --window 640x480' % GAME_EXE) if '--boot' in sys.argv else None
+    if not k32.CreateProcessW(GAME_EXE, cmd, None, None, False, DEBUG_ONLY_THIS_PROCESS, None, GAME_DIR,
                               ctypes.byref(si), ctypes.byref(pi)):
         sys.exit('Could not start the game: error %d' % ctypes.get_last_error())
     print('Game started (pid %d). Play until it crashes; this window saves the crash.' % pi.dwProcessId)
@@ -165,6 +170,7 @@ def main():
         elif code == CREATE_PROCESS_DEBUG_EVENT:
             h = ctypes.c_void_p.from_buffer_copy(bytes(ev.u)[:8]).value  # hFile
             if h: k32.CloseHandle(wt.HANDLE(h))
+            IMAGE[0] = ctypes.c_void_p.from_buffer_copy(bytes(ev.u)[24:32]).value  # lpBaseOfImage
         elif code == LOAD_DLL_DEBUG_EVENT:
             h = ctypes.c_void_p.from_buffer_copy(bytes(ev.u)[:8]).value
             if h: k32.CloseHandle(wt.HANDLE(h))

@@ -10,15 +10,17 @@ python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--m
    --dump-at T1,T2,...: also save all of N64 RAM (rdram-T.bin, host word order) at those seconds. Game memory: keep
    it out of git.
 2. Starts the game with --boot (skips the launcher) in a 640x480 window, logs screen (overlay) changes like
-   memwatch.py, and grabs the window every MS milliseconds for SECONDS seconds.
+   memwatch.py (history entry) and the running overlay (`running`, e.g. each minigame), and grabs the window every MS milliseconds for SECONDS seconds.
 3. Closes the game and writes OUT/frames/NNNN.png (full size) and OUT/sheet_NN.png (4x4 frames each, a yellow bar
-   on top of each frame = time since start, overlay number at the bar's end) plus OUT/log.txt.
+   on top of each frame = time since start, overlay number at the bar's end) plus OUT/log.txt and OUT/game.log
+   (the game's console output).
 Default OUT: D:\\Projects\\mp3-crashes\\watch-<time> (screenshots of the game: keep them out of git).
 """
 import ctypes, ctypes.wintypes as wt, json, os, shutil, struct, subprocess, sys, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from crashcatch import k32, read, find_rdram, GAME_EXE, GAME_DIR, RDRAM_SIZE
-from memwatch import current_ovl, ovl_names
+from memwatch import current_ovl, ovl_names, n64
+OMOVL = 0x800CE200  # omovl, the overlay running now
 
 u32 = ctypes.WinDLL('user32', use_last_error=True)
 g32 = ctypes.WinDLL('gdi32', use_last_error=True)
@@ -142,9 +144,10 @@ def main():
     say('mods on:', cfg['enabled_mods'])
 
     names = ovl_names()
-    proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR)
+    gamelog = open(os.path.join(out, 'game.log'), 'w')  # the game's own console output (errors before an exit)
+    proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR, stdout=gamelog, stderr=subprocess.STDOUT)
     hp = k32.OpenProcess(0x0410, False, proc.pid)
-    frames, t0, rdram, hwnd, last = [], time.time(), None, None, None
+    frames, t0, rdram, hwnd, last, last_run = [], time.time(), None, None, None, None
     dumps = sorted(float(x) for x in args[args.index('--dump-at') + 1].split(',')) if '--dump-at' in args else []
     try:
         while proc.poll() is None and time.time() - t0 < secs:
@@ -159,6 +162,14 @@ def main():
                     if cur != last:
                         say('%6.1fs  overlay %#04x %s event %d' % (t, cur[0], names[cur[0]] if cur[0] < len(names) else '?', cur[1]))
                         last = cur
+                # The running overlay (omovl, s32): screens entered with omOvlGotoEx (e.g. the minigame after its
+                # rules screen) change it without changing the history entry above.
+                run = n64(hp, rdram, OMOVL, 4)
+                if run:
+                    r = struct.unpack('>i', run)[0]
+                    if r != last_run:
+                        say('%6.1fs  running %#04x %s' % (t, r, names[r] if 0 <= r < len(names) else '?'))
+                        last_run = r
             if rdram and dumps and t >= dumps[0]:
                 data = read(hp, rdram, RDRAM_SIZE)
                 if data:
@@ -191,6 +202,8 @@ def main():
         if '--keep-mods' not in args:
             shutil.copyfile(backup, MODS_JSON)
             say('mods.json restored')
+    if proc.returncode is not None:
+        say('game exit code %s' % proc.returncode)
     say('%d frames' % len(frames))
     if frames:
         sheets(frames, out)
