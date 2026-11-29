@@ -1,0 +1,19 @@
+[manifest]
+id = "mp3_menu_bot"
+version = "0.1.0"
+display_name = "Menu Bot (testing aid)"
+description = "Testing aid for tools/watch.py: presses player 1's buttons on a script (src/script.h), so recordings can go through the real menus and character select. Turn it off to play normally."
+short_description = "Test: scripted button presses."
+authors = [ "You" ]
+game_id = "marioparty3"
+minimum_recomp_version = "0.2.18"
+dependencies = []
+optional_dependencies = []
+native_libraries = []
+
+[inputs]
+elf_path = "build/mod.elf"
+mod_filename = "mp3_menu_bot"
+func_reference_syms_file = "../../syms/marioparty3.us.syms.toml"
+data_reference_syms_files = [ "../../syms/marioparty3.us.datasyms.toml" ]
+additional_files = []

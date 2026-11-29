@@ -1,10 +1,14 @@
 """Let the game play itself and record the window, so animations can be checked without anyone at the controls.
 
-python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods]
+python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--menu | --setup] [--dump-at T1,T2]
 
 1. Backs up the recomp's mods.json and turns on: mp3_unlock_all, mp3_costume_swap, mp3_quick_start_watch (Quick
    Start with every player a computer) and turns mp3_quick_start off. Restores mods.json at the end
-   (--keep-mods leaves it as set).
+   (--keep-mods leaves it as set). With --menu: mp3_menu_bot (scripted button presses, mods/menu_bot) instead of
+   quick_start_watch, so the game goes through its real menus. With --setup: menu_bot plus quick_start_watch built
+   with build.ps1 -Watch -Setup, which opens the party setup / character select straight after the boot logo.
+   --dump-at T1,T2,...: also save all of N64 RAM (rdram-T.bin, host word order) at those seconds. Game memory: keep
+   it out of git.
 2. Starts the game with --boot (skips the launcher) in a 640x480 window, logs screen (overlay) changes like
    memwatch.py, and grabs the window every MS milliseconds for SECONDS seconds.
 3. Closes the game and writes OUT/frames/NNNN.png (full size) and OUT/sheet_NN.png (4x4 frames each, a yellow bar
@@ -13,7 +17,7 @@ Default OUT: D:\\Projects\\mp3-crashes\\watch-<time> (screenshots of the game: k
 """
 import ctypes, ctypes.wintypes as wt, json, os, shutil, struct, subprocess, sys, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from crashcatch import k32, find_rdram, GAME_EXE, GAME_DIR
+from crashcatch import k32, read, find_rdram, GAME_EXE, GAME_DIR, RDRAM_SIZE
 from memwatch import current_ovl, ovl_names
 
 u32 = ctypes.WinDLL('user32', use_last_error=True)
@@ -122,8 +126,14 @@ def main():
     backup = MODS_JSON + '.watch-backup'
     shutil.copyfile(MODS_JSON, backup)
     cfg = json.load(open(MODS_JSON))
-    cfg['enabled_mods'] = [m for m in cfg['enabled_mods'] if m not in WANT_OFF]
-    for m in WANT_ON:
+    want_on, want_off = WANT_ON, WANT_OFF
+    if '--menu' in args:
+        want_on = ['mp3_unlock_all', 'mp3_costume_swap', 'mp3_menu_bot']
+        want_off = WANT_OFF + ['mp3_quick_start_watch']
+    if '--setup' in args:
+        want_on = ['mp3_unlock_all', 'mp3_costume_swap', 'mp3_menu_bot', 'mp3_quick_start_watch']
+    cfg['enabled_mods'] = [m for m in cfg['enabled_mods'] if m not in want_off]
+    for m in want_on:
         if m not in cfg['enabled_mods']:
             cfg['enabled_mods'].append(m)
         if m not in cfg['mod_order']:
@@ -135,6 +145,7 @@ def main():
     proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR)
     hp = k32.OpenProcess(0x0410, False, proc.pid)
     frames, t0, rdram, hwnd, last = [], time.time(), None, None, None
+    dumps = sorted(float(x) for x in args[args.index('--dump-at') + 1].split(',')) if '--dump-at' in args else []
     try:
         while proc.poll() is None and time.time() - t0 < secs:
             t = time.time() - t0
@@ -148,6 +159,12 @@ def main():
                     if cur != last:
                         say('%6.1fs  overlay %#04x %s event %d' % (t, cur[0], names[cur[0]] if cur[0] < len(names) else '?', cur[1]))
                         last = cur
+            if rdram and dumps and t >= dumps[0]:
+                data = read(hp, rdram, RDRAM_SIZE)
+                if data:
+                    open(os.path.join(out, 'rdram-%03d.bin' % int(dumps[0])), 'wb').write(data)
+                    say('%6.1fs  saved rdram-%03d.bin' % (t, int(dumps[0])))
+                dumps.pop(0)
             if hwnd is None:
                 hwnd = find_window(proc.pid)
             if hwnd:

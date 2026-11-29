@@ -1,0 +1,99 @@
+// Menu Bot (testing aid) for Mario Party 3: Recompiled v0.2.18.
+//
+// Presses player 1's buttons on a script, so tools/watch.py can record the real menus (title, mode select, setup,
+// character select) without anyone at the controls. Real input still works; the script's buttons are added to it.
+//
+// How: UpdateController (main, decomp src/pad.c) copies one frame of raw controller state from the ring buffer
+// D_800ABE40_main[slot * 4 + port] (slot = D_800ABF82_main, only when D_800ABF80_main frames are waiting) into the
+// game's button variables, working out "just pressed" and key repeat from the previous frame. This hook runs on entry
+// and ORs the script's buttons into port 0's entry, so the game sees them exactly as a real controller press.
+
+#include "modding.h"
+
+typedef unsigned char u8;
+typedef signed char s8;
+typedef short s16;
+typedef unsigned short u16;
+typedef int s32;
+typedef unsigned int u32;
+
+typedef struct {
+    u16 button;
+    s8 stick_x;
+    s8 stick_y;
+    u8 errno;
+} OSContPad;
+
+extern OSContPad D_800ABE40_main[8 * 4];
+extern s16 D_800ABF80_main;  // frames waiting
+extern s16 D_800ABF82_main;  // ring slot to read next
+
+#define BTN_A     0x8000
+#define BTN_B     0x4000
+#define BTN_Z     0x2000
+#define BTN_START 0x1000
+#define BTN_UP    0x0800
+#define BTN_DOWN  0x0400
+#define BTN_LEFT  0x0200
+#define BTN_RIGHT 0x0100
+// Control stick, pushed fully (not real button bits: the bot turns them into stick_x / stick_y).
+#define STK_LEFT  0x0001
+#define STK_RIGHT 0x0002
+#define STK_UP    0x0004
+#define STK_DOWN  0x0008
+#define STK_MASK  0x000F
+
+typedef struct {
+    s16 ovl;     // the screen (overlay id, CLAUDE.md "Testing aids") this step belongs to; -1 = from boot
+    u16 button;
+    u32 frame;   // controller frame, counted from when that screen started, the press starts on
+    u16 hold;    // frames to hold it
+} Step;
+
+typedef struct {
+    s32 overlayID;
+    s16 event;
+    u16 stat;
+} omOvlHisData;
+extern omOvlHisData omovlhis[12];
+extern s16 omovlhisidx;
+
+#include "script.h"  // static const Step SCRIPT[] = { ... };
+
+static u32 frame, ovlFrame;
+static s32 lastOvl = -1;
+
+RECOMP_HOOK("UpdateController") void menu_bot_update(void) {
+    u32 i;
+    u16 b = 0;
+    if (D_800ABF80_main == 0) {
+        return;  // nothing new this time: the game doesn't read
+    }
+    s32 ovl = (omovlhisidx >= 0 && omovlhisidx < 12) ? omovlhis[omovlhisidx].overlayID : -1;
+    if (ovl != lastOvl) {
+        lastOvl = ovl;
+        ovlFrame = 0;
+    }
+    for (i = 0; i < sizeof(SCRIPT) / sizeof(SCRIPT[0]); i++) {
+        u32 f = SCRIPT[i].ovl < 0 ? frame : (SCRIPT[i].ovl == ovl ? ovlFrame : 0xFFFFFFFF);
+        if (f != 0xFFFFFFFF && f >= SCRIPT[i].frame && f < SCRIPT[i].frame + SCRIPT[i].hold) {
+            b |= SCRIPT[i].button;
+        }
+    }
+    {
+        OSContPad *pad = &D_800ABE40_main[D_800ABF82_main * 4];
+        pad->button |= b & ~STK_MASK;
+        if (b & STK_LEFT) {
+            pad->stick_x = -80;
+        } else if (b & STK_RIGHT) {
+            pad->stick_x = 80;
+        }
+        if (b & STK_UP) {
+            pad->stick_y = 80;
+        } else if (b & STK_DOWN) {
+            pad->stick_y = -80;
+        }
+    }
+    frame++;
+    ovlFrame++;
+}
