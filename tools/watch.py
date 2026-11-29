@@ -1,0 +1,184 @@
+"""Let the game play itself and record the window, so animations can be checked without anyone at the controls.
+
+python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods]
+
+1. Backs up the recomp's mods.json and turns on: mp3_unlock_all, mp3_costume_swap, mp3_quick_start_watch (Quick
+   Start with every player a computer) and turns mp3_quick_start off. Restores mods.json at the end
+   (--keep-mods leaves it as set).
+2. Starts the game with --boot (skips the launcher) in a 640x480 window, logs screen (overlay) changes like
+   memwatch.py, and grabs the window every MS milliseconds for SECONDS seconds.
+3. Closes the game and writes OUT/frames/NNNN.png (full size) and OUT/sheet_NN.png (4x4 frames each, a yellow bar
+   on top of each frame = time since start, overlay number at the bar's end) plus OUT/log.txt.
+Default OUT: D:\\Projects\\mp3-crashes\\watch-<time> (screenshots of the game: keep them out of git).
+"""
+import ctypes, ctypes.wintypes as wt, json, os, shutil, struct, subprocess, sys, time, zlib
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from crashcatch import k32, find_rdram, GAME_EXE, GAME_DIR
+from memwatch import current_ovl, ovl_names
+
+u32 = ctypes.WinDLL('user32', use_last_error=True)
+g32 = ctypes.WinDLL('gdi32', use_last_error=True)
+MODS_JSON = os.path.join(os.environ['LOCALAPPDATA'], 'MarioParty3Recompiled', 'mods.json')
+WANT_ON = ['mp3_unlock_all', 'mp3_costume_swap', 'mp3_quick_start_watch']
+WANT_OFF = ['mp3_quick_start', 'mp3_costume_swap_luigi_test']
+
+
+def png(path, w, h, rgb):
+    raw = b''.join(b'\0' + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+    open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) +
+                           chunk(b'IDAT', zlib.compress(raw, 3)) + chunk(b'IEND', b''))
+
+
+def find_window(pid):
+    found = []
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(hwnd, _):
+        p = wt.DWORD()
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+        if p.value == pid and u32.IsWindowVisible(hwnd):
+            r = wt.RECT()
+            u32.GetClientRect(hwnd, ctypes.byref(r))
+            found.append((r.right * r.bottom, hwnd))
+        return True
+    u32.EnumWindows(cb, 0)
+    return max(found)[1] if found else None
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [('biSize', wt.DWORD), ('biWidth', wt.LONG), ('biHeight', wt.LONG), ('biPlanes', wt.WORD),
+                ('biBitCount', wt.WORD), ('biCompression', wt.DWORD), ('biSizeImage', wt.DWORD),
+                ('biXPelsPerMeter', wt.LONG), ('biYPelsPerMeter', wt.LONG), ('biClrUsed', wt.DWORD),
+                ('biClrImportant', wt.DWORD)]
+
+
+def grab(hwnd, half=True):
+    """Client area as (w, h, RGB bytes), half size unless half=False, via PrintWindow (works for GPU-drawn windows on Win 8.1+)."""
+    r = wt.RECT()
+    u32.GetClientRect(hwnd, ctypes.byref(r))
+    w, h = r.right, r.bottom
+    if w <= 0 or h <= 0:
+        return None
+    wdc = u32.GetDC(hwnd)
+    mdc = g32.CreateCompatibleDC(wdc)
+    bmp = g32.CreateCompatibleBitmap(wdc, w, h)
+    g32.SelectObject(mdc, bmp)
+    u32.PrintWindow(hwnd, mdc, 3)  # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+    bi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    buf = ctypes.create_string_buffer(w * h * 4)
+    g32.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0)
+    g32.DeleteObject(bmp); g32.DeleteDC(mdc); u32.ReleaseDC(hwnd, wdc)
+    src = buf.raw
+    if not half:
+        out = bytearray(w * h * 3)
+        out[0::3], out[1::3], out[2::3] = src[2::4], src[1::4], src[0::4]
+        return w, h, bytes(out)
+    hw, hh = w // 2, h // 2
+    out = bytearray(hw * hh * 3)
+    for y in range(hh):
+        row = src[(2 * y) * w * 4:(2 * y + 1) * w * 4]
+        o = y * hw * 3
+        out[o:o + hw * 3:3] = row[2::8][:hw]
+        out[o + 1:o + hw * 3:3] = row[1::8][:hw]
+        out[o + 2:o + hw * 3:3] = row[0::8][:hw]
+    return hw, hh, bytes(out)
+
+
+def sheets(frames, out):
+    """frames: list of (t, ovl, w, h, rgb). 4x4 per sheet; a yellow bar on top shows time, length = t mod 60 s."""
+    for s in range(0, len(frames), 16):
+        group = frames[s:s + 16]
+        w, h = group[0][2], group[0][3]
+        W, H = w * 4, (h + 6) * 4
+        img = bytearray(W * H * 3)
+        for k, (t, ovl, fw, fh, rgb) in enumerate(group):
+            if (fw, fh) != (w, h):
+                continue
+            ox, oy = (k % 4) * w, (k // 4) * (h + 6)
+            bar = int(w * min(t % 60, 60) / 60)
+            for y in range(4):
+                for x in range(bar):
+                    p = ((oy + y) * W + ox + x) * 3
+                    img[p:p + 3] = b'\xff\xe0\x30'
+            for y in range(h):
+                p = ((oy + 6 + y) * W + ox) * 3
+                img[p:p + w * 3] = rgb[y * w * 3:(y + 1) * w * 3]
+        png(os.path.join(out, 'sheet_%02d.png' % (s // 16)), W, H, bytes(img))
+
+
+def main():
+    args = sys.argv[1:]
+    secs = float(args[0]) if args and not args[0].startswith('--') else 120
+    every = int(args[args.index('--every') + 1]) / 1000 if '--every' in args else 0.2
+    out = args[args.index('--out') + 1] if '--out' in args else os.path.join(
+        r'D:\Projects\mp3-crashes', 'watch-' + time.strftime('%Y%m%d-%H%M%S'))
+    os.makedirs(os.path.join(out, 'frames'), exist_ok=True)
+    log = open(os.path.join(out, 'log.txt'), 'w')
+    def say(*a):
+        line = ' '.join(str(x) for x in a)
+        print(line, flush=True); log.write(line + '\n'); log.flush()
+
+    backup = MODS_JSON + '.watch-backup'
+    shutil.copyfile(MODS_JSON, backup)
+    cfg = json.load(open(MODS_JSON))
+    cfg['enabled_mods'] = [m for m in cfg['enabled_mods'] if m not in WANT_OFF]
+    for m in WANT_ON:
+        if m not in cfg['enabled_mods']:
+            cfg['enabled_mods'].append(m)
+        if m not in cfg['mod_order']:
+            cfg['mod_order'].append(m)
+    json.dump(cfg, open(MODS_JSON, 'w'), indent=4)
+    say('mods on:', cfg['enabled_mods'])
+
+    names = ovl_names()
+    proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR)
+    hp = k32.OpenProcess(0x0410, False, proc.pid)
+    frames, t0, rdram, hwnd, last = [], time.time(), None, None, None
+    try:
+        while proc.poll() is None and time.time() - t0 < secs:
+            t = time.time() - t0
+            if rdram is None:
+                rdram = find_rdram(hp)
+            ovl = None
+            if rdram:
+                cur = current_ovl(hp, rdram)
+                if cur:
+                    ovl = cur[0]
+                    if cur != last:
+                        say('%6.1fs  overlay %#04x %s event %d' % (t, cur[0], names[cur[0]] if cur[0] < len(names) else '?', cur[1]))
+                        last = cur
+            if hwnd is None:
+                hwnd = find_window(proc.pid)
+            if hwnd:
+                g = grab(hwnd, half=False)
+                if g:
+                    png(os.path.join(out, 'frames', '%04d.png' % len(frames)), *g)
+                    w, h, rgb = g
+                    small = bytearray((w // 2) * (h // 2) * 3)
+                    for y in range(h // 2):
+                        r = rgb[2 * y * w * 3:(2 * y + 1) * w * 3]
+                        o = y * (w // 2) * 3
+                        small[o:o + (w // 2) * 3:3] = r[0::6][:w // 2]
+                        small[o + 1:o + (w // 2) * 3:3] = r[1::6][:w // 2]
+                        small[o + 2:o + (w // 2) * 3:3] = r[2::6][:w // 2]
+                    frames.append((t, ovl, w // 2, h // 2, bytes(small)))
+            time.sleep(max(0, every - (time.time() - t0 - t)))
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if '--keep-mods' not in args:
+            shutil.copyfile(backup, MODS_JSON)
+            say('mods.json restored')
+    say('%d frames' % len(frames))
+    if frames:
+        sheets(frames, out)
+    say('saved in', out)
+
+
+if __name__ == '__main__':
+    main()

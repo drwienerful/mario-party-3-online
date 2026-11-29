@@ -1,0 +1,11 @@
+*.z64
+*.n64
+*.v64
+build/
+__pycache__/
+extracted/
+*.png
+*.bin
+*.nrm
+*.exe
+*.elf
