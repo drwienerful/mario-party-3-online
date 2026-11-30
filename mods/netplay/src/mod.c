@@ -37,6 +37,7 @@ static u32 sAgreed; // this frame's agreed flags
 
 static u32 sound_busy_here(void);
 static u32 song_flags_here(void);
+static u32 voice_flags_here(void);
 
 // ---- Controllers ----
 // The controller thread puts one reading of all 4 ports (OSContPad x 4) into the ring D_800ABE40_main[8][4] every
@@ -151,7 +152,8 @@ RECOMP_PATCH s16 FlushController(void) {
     u16 pressed[4], repeat[4];
 
     take_local_readings();
-    sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here(), &sLocal, &sAgreedPads);
+    sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here() | voice_flags_here(),
+                           &sLocal, &sAgreedPads);
     sFrame++;
     put_agreed_readings();
 
@@ -362,3 +364,181 @@ RECOMP_PATCH u32 func_8010610C_msetup(u32 seed) { return det_random(seed); }
 RECOMP_PATCH u32 func_80111B34_opening(u32 seed) { return det_random(seed); }
 RECOMP_PATCH u32 func_80105F48_staff(u32 seed) { return det_random(seed); }
 RECOMP_PATCH u32 func_80105F7C_storyresult(u32 seed) { return det_random(seed); }
+
+// ---- Sound-effect voices ----
+// Starting a sound effect (func_80007080_main, through func_80007064_main or func_8004AC5C_main) returns the number
+// of the voice it got, and the game keeps that number to change or stop the sound later. Which voice is free
+// depends on which sounds already finished in real time, so two PCs could get different numbers (paired test,
+// frame 4328: -1 vs 8 in Fridged Bridges). The game also indexes its own tables by that number (volume
+// D_800CE218_main, fades in *D_800D6A40_main+0x5c, which func_8004D094_main updates every frame after asking
+// func_800078F8_main whether the voice is still playing).
+// Here the game gets a stand-in number instead, 0..D_800A1910_main-1 (14 voices), chosen the same way on every PC:
+// the lowest one not in use, where "in use" = still playing on some PC (bits 5+ of the agreed flags, sampled at
+// each frame's start like the song players) or started this or last frame. The real voice is remembered with it,
+// and the functions that take a voice number (all asm; rewritten from their disassembly) translate it back. A
+// stand-in whose real sound already ended (or never got a voice on this PC) is skipped. -1 still means "all".
+// Mod memory sits at 0x81000000+, outside the compared game memory, so the per-PC real numbers don't count.
+#define NP_VOICES 24
+#define NP_FLAG_VOICE(v) (1u << (5 + (v)))
+#define NP_NEVER 0xFFFFFFFFu
+extern s16 D_800A1910_main;
+extern s32 func_80007080_main(s32 id, void* opts);
+extern s32 func_8000793C_main(s32 id);
+extern void func_80006CD4_main(s32 voice, s32 code, s32 value);
+
+static s16 sReal[NP_VOICES] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                               -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+static s16 sSeId[NP_VOICES];
+static u32 sStart[NP_VOICES] = {NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER,
+                                NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER,
+                                NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER, NP_NEVER};
+static s32 sSteal;
+
+// The sound-effect manager (func_8000704C_main): +0x8 voices (0xFC bytes each: +0x4 state, 0 = free, 1 = ending,
+// 2+ = playing; +0xE sound number; +0x18 pitch; +0x1A/1B/1C settings), +0x14 voice count, +0x34 "stopping" flag.
+#define MGR() ((u8*)func_8000704C_main())
+#define VOICE(m, i) (*(u8**)((m) + 0x8) + (i) * 0xFC)
+#define VSTATE(m, i) (*(s32*)(VOICE(m, i) + 0x4))
+
+static s32 voice_count(void) {
+    s32 n = D_800A1910_main;
+    return n < 0 ? 0 : n > NP_VOICES ? NP_VOICES : n;
+}
+
+#define NP_NONE (-2)
+// Stand-in -> this PC's real voice; -1 stays -1 (all); NP_NONE = nothing to do here.
+static s32 real_voice(s32 v) {
+    u8* m = MGR();
+    s32 r;
+    if (v < 0) {
+        return -1;
+    }
+    if (v >= NP_VOICES || m == 0 || (r = sReal[v]) < 0 || r >= *(s32*)(m + 0x14)) {
+        return NP_NONE;
+    }
+    if (VSTATE(m, r) == 0 || *(s16*)(VOICE(m, r) + 0xE) != sSeId[v]) {
+        return NP_NONE;  // ended, or the voice went to another sound
+    }
+    return r;
+}
+
+static u32 voice_flags_here(void) {
+    u32 f = 0;
+    s32 v, n = voice_count();
+    for (v = 0; v < n; v++) {
+        if (real_voice(v) >= 0) {
+            f |= NP_FLAG_VOICE(v);
+        }
+    }
+    return f;
+}
+
+static s32 voice_in_use(s32 v) {
+    return (sAgreed & NP_FLAG_VOICE(v)) || (sStart[v] != NP_NEVER && sFrame - sStart[v] <= 1);
+}
+
+static s32 voice_new(s32 real, s32 id) {
+    s32 v, n = voice_count();
+    if (n == 0) {
+        return real;
+    }
+    for (v = 0; v < n && voice_in_use(v); v++) {
+    }
+    if (v == n) {
+        v = sSteal;  // all in use: take them in turn, the same on every PC
+        sSteal = (sSteal + 1) % n;
+    }
+    sReal[v] = (s16)real;
+    sSeId[v] = (s16)id;
+    sStart[v] = sFrame;
+    return v;
+}
+
+RECOMP_PATCH s32 func_80007064_main(s32 id) {
+    return voice_new(func_80007080_main(id, 0), id);
+}
+
+RECOMP_PATCH s32 func_8004AC5C_main(s16 id, s16 player) {
+    struct { u32 flags; s32 unk4; s32 player; } opts;  // UnkAudStruct (decomp audio.c)
+    opts.flags = 0x200;
+    opts.player = player + 1;
+    return voice_new(func_80007080_main(id, &opts), id);
+}
+
+// "Is it playing?": the agreed answer (playing on some PC, or just started), the same on every PC.
+RECOMP_PATCH s32 func_800078F8_main(s32 v) {
+    if (v < 0 || v >= voice_count()) {
+        return 0;
+    }
+    return voice_in_use(v) ? 2 : 0;
+}
+
+// The four setters: one voice's byte/halfword + a message to the sound thread; -1 = every voice.
+static void voice_set(s32 v, s32 value, s32 offset, s32 size, s32 code_one, s32 code_all) {
+    u8* m = MGR();
+    s32 r = real_voice(v), i;
+    if (m == 0 || r == NP_NONE) {
+        return;
+    }
+    if (r < 0) {
+        for (i = 0; i < *(s32*)(m + 0x14); i++) {
+            if (size == 2) {
+                *(s16*)(VOICE(m, i) + offset) = (s16)value;
+            } else {
+                *(VOICE(m, i) + offset) = (u8)value;
+            }
+        }
+        func_80006CD4_main(0, code_all, value);
+        return;
+    }
+    if (size == 2) {
+        *(s16*)(VOICE(m, r) + offset) = (s16)value;
+    } else {
+        *(VOICE(m, r) + offset) = (u8)value;
+    }
+    func_80006CD4_main(r, code_one, value);
+}
+
+RECOMP_PATCH void func_80007B28_main(s32 v, s32 value) { voice_set(v, value, 0x1A, 1, 2, 4); }  // volume
+RECOMP_PATCH void func_80007BD4_main(s32 v, s32 value) { voice_set(v, value, 0x18, 2, 5, 6); }  // pitch
+RECOMP_PATCH void func_80007C80_main(s32 v, s32 value) { voice_set(v, value, 0x1B, 1, 7, 8); }
+RECOMP_PATCH void func_80007D2C_main(s32 v, s32 value) { voice_set(v, value, 0x1C, 1, 9, 10); }
+
+static void voice_stop_real(u8* m, s32 r) {
+    s32 i;
+    *(s16*)(m + 0x34) = 1;
+    if (r < 0) {
+        func_80006CD4_main(0, 0xC, 0);
+        for (i = 0; i < *(s32*)(m + 0x14); i++) {
+            if (VSTATE(m, i) >= 2) {
+                VSTATE(m, i) = 1;
+            }
+        }
+    } else if (VSTATE(m, r) >= 2) {
+        func_80006CD4_main(r, 0xB, 0);
+        VSTATE(m, r) = 1;
+    }
+    *(s16*)(m + 0x34) = 0;
+}
+
+RECOMP_PATCH void func_80007DD8_main(s32 v) {
+    u8* m = MGR();
+    s32 r = real_voice(v);
+    if (m == 0 || r == NP_NONE) {
+        return;
+    }
+    if (v >= 0 && v < NP_VOICES) {
+        sStart[v] = NP_NEVER;  // stopped by the game: no longer "just started"
+    }
+    voice_stop_real(m, r);
+}
+
+// Stop sound `id` wherever it plays (func_8000793C_main finds its real voice). The two callers ignore the result.
+RECOMP_PATCH s32 func_8004AD8C_main(s16 id) {
+    u8* m = MGR();
+    s32 r = func_8000793C_main(id);
+    if (r != -1 && m != 0) {
+        voice_stop_real(m, r);
+    }
+    return r;
+}

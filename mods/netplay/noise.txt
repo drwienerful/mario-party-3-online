@@ -12,6 +12,8 @@
 0x800cc4e8 0x800cc510  # swapChainThread
 0x80103510 0x80103538  # D_80103510_shared_board (board overlay thread, func_800E6EC8_shared_board_000FAAE8)
 0x80103ec0 0x80103ee8  # D_80103EC0_shared_board (same)
+0x801032f0 0x80103318  # D_801032F0_name_81: name_81's copy of those board threads (func_800E5860_name_81_000CD630)
+0x80103ca0 0x80103cc8  # D_80103CA0_name_81 (same)
 # Stacks of the scheduler threads (InitScheduler: stack tops 0x800bc120 / 0x800bc6d0 / 0x800bcc80): scratch.
 0x800bbd20 0x800bc120  # D_800BBB70_main's stack
 0x800bc2d0 0x800bc6d0  # D_800BC120_main's stack
