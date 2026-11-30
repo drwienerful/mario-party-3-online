@@ -12,7 +12,7 @@ python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--m
    quick_start_watch, so the game goes through its real menus. With --setup: menu_bot plus quick_start_watch built
    with build.ps1 -Watch -Setup, which opens the party setup / character select straight after the boot logo.
    --dump-at T1,T2,...: also save all of N64 RAM (rdram-T.bin, host word order) at those seconds. Game memory: keep
-   it out of git.
+   it out of git. With --sndlog also modmem-T.bin: 512 KiB of the mods' own memory around the log (test buffers).
    --sndlog: write every sound the game starts to sndlog.txt (time, frame, screen, sound number) and every picture
    it loads ('pic folder:file') or decodes ('file folder:file', named from the ROM's directory); needs
    quick_start_watch (its watch build keeps the log).
@@ -270,6 +270,10 @@ def main():
                 if data:
                     open(os.path.join(out, 'rdram-%03d.bin' % int(dumps[0])), 'wb').write(data)
                     say('%6.1fs  saved rdram-%03d.bin' % (t, int(dumps[0])))
+                if snd_at:  # the mod's own memory (the log's neighbourhood: test buffers of the watch build)
+                    mod = read(hp, snd_at - 0x40000, 0x80000)
+                    if mod:
+                        open(os.path.join(out, 'modmem-%03d.bin' % int(dumps[0])), 'wb').write(mod)
                 dumps.pop(0)
             if hwnd is None:
                 hwnd = find_window(proc.pid)
