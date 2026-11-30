@@ -1,6 +1,10 @@
 """Let the game play itself and record the window, so animations can be checked without anyone at the controls.
 
 python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--menu | --setup] [--dump-at T1,T2]
+                   [--stop-after-inst N]  (stop when the minigame rules screen opens the Nth time)
+                   [--stop-after-games N]  (stop when a minigame starts for the N+1th time: a quick_start -Direct
+                   list of N minigames is done and its last one would repeat; counts Game Guy games and duels too,
+                   which have no rules screen)
 
 1. Backs up the recomp's mods.json and turns on: mp3_unlock_all, mp3_costume_swap, mp3_quick_start_watch (Quick
    Start with every player a computer) and turns mp3_quick_start off. Restores mods.json at the end
@@ -148,6 +152,9 @@ def main():
     proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR, stdout=gamelog, stderr=subprocess.STDOUT)
     hp = k32.OpenProcess(0x0410, False, proc.pid)
     frames, t0, rdram, hwnd, last, last_run = [], time.time(), None, None, None, None
+    stop_inst = int(args[args.index('--stop-after-inst') + 1]) if '--stop-after-inst' in args else 0
+    stop_games = int(args[args.index('--stop-after-games') + 1]) if '--stop-after-games' in args else 0
+    inst_seen = games_seen = 0
     dumps = sorted(float(x) for x in args[args.index('--dump-at') + 1].split(',')) if '--dump-at' in args else []
     try:
         while proc.poll() is None and time.time() - t0 < secs:
@@ -170,6 +177,16 @@ def main():
                     if r != last_run:
                         say('%6.1fs  running %#04x %s' % (t, r, names[r] if 0 <= r < len(names) else '?'))
                         last_run = r
+                        if 0x01 <= r <= 0x46:  # a minigame overlay
+                            games_seen += 1
+                            if stop_games and games_seen > stop_games:
+                                say('%6.1fs  minigame #%d: list of %d done, stopping' % (t, games_seen, stop_games))
+                                break
+                        if r == 0x70:
+                            inst_seen += 1
+                            if stop_inst and inst_seen >= stop_inst:
+                                say('%6.1fs  rules screen #%d: list done, stopping' % (t, inst_seen))
+                                break
             if rdram and dumps and t >= dumps[0]:
                 data = read(hp, rdram, RDRAM_SIZE)
                 if data:
