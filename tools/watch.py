@@ -14,7 +14,7 @@ python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--m
    --dump-at T1,T2,...: also save all of N64 RAM (rdram-T.bin, host word order) at those seconds. Game memory: keep
    it out of git.
    --sndlog: write every sound the game starts to sndlog.txt (time, frame, screen, sound number) and every picture
-   it loads ('pic folder:file'); needs
+   it loads ('pic folder:file') or decodes ('file folder:file', named from the ROM's directory); needs
    quick_start_watch (its watch build keeps the log).
 2. Starts the game with --boot (skips the launcher) in a 640x480 window, logs screen (overlay) changes like
    memwatch.py (history entry) and the running overlay (`running`, e.g. each minigame), and grabs the window every MS milliseconds for SECONDS seconds.
@@ -47,6 +47,25 @@ def png(path, w, h, rgb):
         return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
     open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) +
                            chunk(b'IDAT', zlib.compress(raw, 3)) + chunk(b'IEND', b''))
+
+
+_romfiles = None
+def rom_file(src):
+    """A DecodeData source address (file's ROM address + 8) as 'folder:file', from the player's ROM's directory."""
+    global _romfiles
+    if _romfiles is None:
+        _romfiles = {}
+        try:
+            rom = open(os.path.join(GAME_DIR, 'Mario Party 3 (U) [!].z64'), 'rb').read()
+            be = lambda o: struct.unpack('>I', rom[o:o + 4])[0]
+            fs = 0x557E20
+            for d in range(be(fs)):
+                do = fs + be(fs + 4 + 4 * d)
+                for f in range(be(do)):
+                    _romfiles[do + be(do + 4 + 4 * f) + 8] = '%02x:%03x' % (d, f)
+        except OSError:
+            pass
+    return _romfiles.get(src, '@%#x' % src)
 
 
 def find_window(pid):
@@ -241,7 +260,7 @@ def main():
                                 for k in range(snd_seen, cnt):
                                     v = ids[k % size]
                                     what = ('pic %02x:%03x' % ((v >> 16) & 0x7FFF, v & 0xFFFF)) if v & 0x80000000 \
-                                        else '%#05x' % v
+                                        else ('file %s' % rom_file(v & 0x3FFFFFF)) if v & 0x40000000 else '%#05x' % v
                                     sndlog.write('%7.2f %04d %#04x %s\n' % (t, len(frames), ovl if ovl is not None else -1,
                                                                            what))
                                 sndlog.flush()

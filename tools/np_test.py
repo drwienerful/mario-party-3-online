@@ -1,7 +1,12 @@
 """One-command netplay determinism test: two (or more) copies of the game play side by side in step, and the first
 frame where they differ is taken apart automatically.
 
-python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise]
+python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--mods a,b]
+
+--fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
+controller is player N on every copy.
+--mods a,b: exactly these mods on (plus mp3_netplay); default: watch.py's usual set (unlock_all, costume_swap,
+quick_start_watch) plus mp3_netplay.
 
 1. --build: rebuilds mods/netplay (mod + DLL).
 2. Makes or refreshes the portable test copies D:\\Projects\\mp3-netplay-test\\A, B, ... (tools/np_testcopy.py).
@@ -26,6 +31,10 @@ def main():
     secs = args[0] if args and not args[0].startswith('--') else '200'
     seats = int(args[args.index('--seats') + 1]) if '--seats' in args else 2
     every = args[args.index('--every') + 1] if '--every' in args else '1000'
+    fake = args[args.index('--fake-pad') + 1].split(',') if '--fake-pad' in args else []
+    # Mods: watch.py's usual set + netplay, or --mods a,b = exactly those (netplay is always added).
+    mods = (['--only', ','.join(sorted(set(args[args.index('--mods') + 1].split(',')) | {'mp3_netplay'}))]
+            if '--mods' in args else ['--also', 'mp3_netplay'])
     out = args[args.index('--out') + 1] if '--out' in args else os.path.join(
         r'D:\Projects\mp3-crashes', 'nptest-' + time.strftime('%Y%m%d-%H%M%S'))
     os.makedirs(out, exist_ok=True)
@@ -54,11 +63,13 @@ def main():
         d = os.path.join(out, 'seat%d' % s)
         os.makedirs(d, exist_ok=True)
         env = dict(os.environ, MP3NET_PAIR=pair, MP3NET_SEAT=str(s), MP3NET_SEATS=str(seats))
+        if str(s) in fake:
+            env['MP3NET_FAKE_PAD'] = '1'
         if '--no-noise' not in args and os.path.exists(NOISE):
             env['MP3NET_NOISE'] = NOISE
         log = open(os.path.join(out, 'seat%d.log' % s), 'w')
         procs.append(subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'watch.py'), secs, '--every', every,
-                                       '--game-dir', c, '--also', 'mp3_netplay', '--out', d],
+                                       '--game-dir', c, '--out', d] + mods,
                                       env=env, stdout=log, stderr=subprocess.STDOUT))
         time.sleep(2)  # let the first one take its window before the next starts
     say('running %d copies for %s s (pair %s) ...' % (seats, secs, pair))

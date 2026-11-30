@@ -40,23 +40,11 @@
 0x800b23e0 0x800b2578  # D_800B23E0_main .. D_800B2574_main (only func_8004D814/func_8004D888_main use them)
 0x800b2578 0x800b2700  # D_800B2578_main .. D_800B2604_main + unnamed tail: profiler state and its own draw commands
                        # (every user is HuProf* / func_8004D7D8..func_8004D9A0_main)
-# Controller read queue: filled by the controller thread each refresh. The game only sees pads through
-# FlushController, which netplay replaces with the agreed inputs (until then: all-computer tests only).
+# Controller read queue: filled by the controller thread each refresh with this PC's own controllers. Netplay's
+# FlushController takes them out and puts the agreed readings in; the game only sees those (mod.c "Controllers").
 0x800abe40 0x800abf00  # D_800ABE40_main: 8 queued reads x 4 pads
-0x800abf80 0x800abf8a  # D_800ABF80/82/84_main: queue count / read / write positions; D_800ABF86_main: 4 per-pad
-                       # read status bytes (only UpdateController uses them)
-0x800d5540 0x800d5544  # D_800D5542_main: how many queued reads FlushController drained (only it uses it)
-# TEMPORARY - pad inputs. Each copy reads this PC's real controllers (stick drift differs moment to moment).
-# The netplay FlushController patch will make every PC use the same agreed inputs; then delete this section.
-# Ranges are word-exact, so a byte here hides the 3 bytes sharing its word.
-0x800cbb6e 0x800cbb72  # stick X raw, 4 pads (FlushController reads)
-0x800d20a1 0x800d20a5  # stick Y raw, 4 pads
-0x800d5558 0x800d5560  # buttons held, 4 pads (FlushController writes)
-0x800d1244 0x800d124c  # buttons, 4 pads
-0x800d056a 0x800d0572  # stick X, 4 pads
-0x800d1382 0x800d138a  # stick Y, 4 pads
-0x800ce2d0 0x800ce2f0  # stick X history, 8 per pad
-0x800d5418 0x800d5438  # stick Y history, 8 per pad
+0x800abf80 0x800abf86  # D_800ABF80/82/84_main: queue count / read / write positions (the controller thread moves
+                       # them). Word-exact rounding also hides D_800ABF86/87 (ports 1-2 auto-repeat timers)
 # Sound. The sound manager (func_80008320..func_80008CC0_main) and its thread run on the audio clock, not the game's:
 # its memory says which sound chunk is being mixed right now. Only the sound code touches it. (What the game DOES
 # read from sound - "are the sound players idle?" - is handled by the func_80000DF0_main patch, see mod.c.)

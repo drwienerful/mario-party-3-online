@@ -14,6 +14,12 @@
 //                   finished frame N, then compares fingerprints. At the first difference every copy saves its RDRAM
 //                   at that same frame (autopsy-fN-seatS.bin) and a report (autopsy-seatS.txt).
 //   MP3NET_DUMP_AT  also save RDRAM at this frame (any mode).
+//   MP3NET_FAKE_PAD 1: this copy's controller 1 plays itself on a fixed pattern (A and B taps, stick left/right),
+//                   for testing input without a person.
+//
+// Controllers: the mod passes this PC's readings of its 4 controller ports (a1) and gets back the agreed readings
+// (a2). Pair mode: seat N's controller 1 is player N's port on every copy; ports with no seat have no controller.
+// Otherwise this PC's own 4 ports pass straight through.
 //
 // Files: digest-<pid>.bin = "MP3NDG2\0" then one record a frame (see DigestRecord); tools/digest_cmp.py reads them,
 // tools/rdiff.py compares two RDRAM files. RDRAM files are game memory: keep them out of git.
@@ -57,6 +63,12 @@ typedef struct {
 } DigestRecord;
 #pragma pack(pop)
 
+// ---- Controllers (mod.c NetPads): read[4 ports][NP_READS] then err[4], all u32 words ----
+#define NP_READS  2
+#define PAD_WORDS (4 * NP_READS + 4)
+#define PAD_ERR(p) (4 * NP_READS + (p))
+#define NO_CONTROLLER 8u  // the read's error byte when nothing is plugged in
+
 // ---- Pair mode: shared memory between copies of the game on one PC ----
 #define MAX_SEATS 4
 #define RING      256
@@ -64,6 +76,7 @@ typedef struct {
     volatile LONG progress[MAX_SEATS];  // frames finished by each seat
     volatile LONG first_mismatch;       // frame + 1 of the first difference, 0 = none yet
     volatile LONG flags[MAX_SEATS][RING];  // each seat's local flags for that frame
+    volatile LONG pads[MAX_SEATS][RING][PAD_WORDS];  // each seat's controllers for that frame
     DigestRecord rec[MAX_SEATS][RING];
 } Shared;
 
@@ -76,6 +89,7 @@ static DigestRecord g_rec;
 static Shared* g_shared;
 static int g_seat, g_seats = 2, g_pair_dead;
 static uint32_t g_dump_at = 0xFFFFFFFFu;
+static int g_fake_pad;
 static int g_dumped;
 static uint32_t g_mismatches;
 static uint8_t g_seen[BUCKETS];  // buckets that have differed before
@@ -179,6 +193,7 @@ static void setup(void) {
     }
     load_noise();
     if (GetEnvironmentVariableA("MP3NET_DUMP_AT", buf, sizeof buf)) g_dump_at = (uint32_t)strtoul(buf, NULL, 0);
+    if (GetEnvironmentVariableA("MP3NET_FAKE_PAD", buf, sizeof buf)) g_fake_pad = atoi(buf);
     if (GetEnvironmentVariableA("MP3NET_SEAT", buf, sizeof buf)) g_seat = atoi(buf) & 3;
     if (GetEnvironmentVariableA("MP3NET_SEATS", buf, sizeof buf)) g_seats = atoi(buf);
     if (g_seats < 2 || g_seats > MAX_SEATS) g_seats = 2;
@@ -233,11 +248,12 @@ static int compare_all(const DigestRecord* me, char* what, size_t cap) {
     return diff;
 }
 
-// Returns the agreed flags: the OR of every seat's local flags for this frame.
-static uint32_t pair_step(const uint8_t* rdram, uint32_t local) {
+// Returns the agreed flags: the OR of every seat's local flags for this frame. Writes the agreed controllers.
+static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* pads_in, uint32_t* pads_out) {
     DigestRecord* me = &g_rec;
     g_shared->rec[g_seat][me->frame % RING] = *me;
     g_shared->flags[g_seat][me->frame % RING] = (LONG)local;
+    for (int i = 0; i < PAD_WORDS; i++) g_shared->pads[g_seat][me->frame % RING][i] = (LONG)pads_in[i];
     MemoryBarrier();
     InterlockedExchange(&g_shared->progress[g_seat], (LONG)(me->frame + 1));
     // Wait for everyone to finish this frame (the first frame waits for the other copies to start).
@@ -251,6 +267,7 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local) {
         if (GetTickCount() - start > limit) {
             say("frame %u: other copies stopped answering; going on alone\n", me->frame);
             g_pair_dead = 1;
+            memcpy(pads_out, pads_in, PAD_WORDS * 4);
             return local;
         }
         Sleep(0);
@@ -258,6 +275,11 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local) {
     MemoryBarrier();
     uint32_t agreed = 0;
     for (int s = 0; s < g_seats; s++) agreed |= (uint32_t)g_shared->flags[s][me->frame % RING];
+    for (int p = 0; p < 4; p++) {  // player p = seat p's controller 1
+        volatile LONG* src = p < g_seats ? g_shared->pads[p][me->frame % RING] : NULL;
+        for (int k = 0; k < NP_READS; k++) pads_out[p * NP_READS + k] = src ? (uint32_t)src[0 * NP_READS + k] : 0;
+        pads_out[PAD_ERR(p)] = src ? (uint32_t)src[PAD_ERR(0)] : NO_CONTROLLER;
+    }
     if (me->frame % 900 == 899) say("frame %u (%u ms): %u different so far\n", me->frame, me->ms, g_mismatches);
     char what[1024];
     g_new_bucket = 0;
@@ -279,9 +301,25 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local) {
     return agreed;
 }
 
+// The fake controller (MP3NET_FAKE_PAD): taps A every 1.5 s and B every 2.3 s, and walks the stick left / centre /
+// right every 2/3 s. Different per seat so the copies' players don't move in step.
+static uint32_t fake_read(uint32_t frame) {
+    uint32_t f = frame + 17u * (uint32_t)g_seat, b = 0;
+    if (f % 45 < 2) b |= 0x8000;  // A
+    if (f % 70 < 2) b |= 0x4000;  // B
+    int8_t x = (int8_t)((int)((f / 20) % 3) * 60 - 60);
+    return (b << 16) | ((uint32_t)(uint8_t)x << 8);
+}
+
 EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     uint32_t local = (uint32_t)ctx->r[4], agreed = local;
+    uint32_t* pads_in = (uint32_t*)(rdram + ((uint32_t)ctx->r[5] - 0x80000000u));
+    uint32_t* pads_out = (uint32_t*)(rdram + ((uint32_t)ctx->r[6] - 0x80000000u));
     if (g_frame == 0) setup();
+    if (g_fake_pad) {
+        for (int k = 0; k < NP_READS; k++) pads_in[0 * NP_READS + k] = fake_read(g_frame);
+        pads_in[PAD_ERR(0)] = 0;
+    }
     DigestRecord* r = &g_rec;
     r->frame = g_frame++;
     r->vi = rd32(rdram, A_VI);
@@ -300,7 +338,11 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         if ((g_frame & 31) == 0) fflush(g_log);
     }
     if (r->frame == g_dump_at) save_rdram(rdram, "MP3NET_DUMP_AT");
-    if (g_shared && !g_pair_dead) agreed = pair_step(rdram, local);
+    if (g_shared && !g_pair_dead) {
+        agreed = pair_step(rdram, local, pads_in, pads_out);
+    } else {
+        memcpy(pads_out, pads_in, PAD_WORDS * 4);  // on its own: this PC's controllers as they are
+    }
     ctx->r[2] = agreed;
 }
 

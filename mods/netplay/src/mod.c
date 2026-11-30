@@ -1,8 +1,8 @@
 // Netplay (Phase 1): the game-side half. See docs/netplay-design.md.
 //
-// - Once per game frame (FlushController's start: the main loop, func_800354A0_main, calls it right before each
-//   frame runs) the DLL records a fingerprint of game memory for the desync checker, and agrees with the other PCs
-//   on facts that come from real time (for now: is the sound still playing?).
+// - Once per game frame (FlushController: the main loop, func_800354A0_main, calls it right before each frame runs)
+//   the DLL records a fingerprint of game memory for the desync checker, and agrees with the other PCs on the
+//   controllers and on facts that come from real time (is the sound still playing? has the song stopped?).
 // - Five screens carry a private copy of one random-number helper that seeds itself from the CPU clock (osGetCount)
 //   when called with 0, so two PCs would get different numbers. Here they take the game-frame count instead, which
 //   is the same on every PC in lockstep. Everything else in them is the game's (worked out from the code:
@@ -11,10 +11,23 @@
 #include "modding.h"
 
 typedef unsigned char u8;
+typedef signed char s8;
+typedef short s16;
+typedef unsigned short u16;
 typedef unsigned int u32;
 typedef int s32;
 
-RECOMP_IMPORT(".", u32 NetDigestFrame(u32 local_flags));  // returns the flags agreed by all PCs
+// Controller readings passed to and from the DLL. Each reading is one u32: button << 16 | (u8)stick_x << 8 |
+// (u8)stick_y; err = the read's error byte (8 = no controller). 2 readings a frame per port, like the real game.
+#define NP_READS 2
+typedef struct {
+    u32 read[4][NP_READS];
+    u32 err[4];
+} NetPads;
+
+// a0 = this PC's flags, a1 = this PC's controllers (NetPads*), a2 = where to write the agreed controllers.
+// Returns the flags agreed by all PCs.
+RECOMP_IMPORT(".", u32 NetDigestFrame(u32 local_flags, NetPads* local_pads, NetPads* agreed_pads));
 #define NP_FLAG_SOUND_BUSY 1
 
 extern u8 rand8(void);
@@ -23,12 +36,155 @@ static u32 sFrame;  // game frames since boot (FlushController calls)
 static u32 sAgreed; // this frame's agreed flags
 
 static u32 sound_busy_here(void);
-
 static u32 song_flags_here(void);
 
-RECOMP_HOOK("FlushController") void netplay_on_flush(void) {
-    sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here());
+// ---- Controllers ----
+// The controller thread puts one reading of all 4 ports (OSContPad x 4) into the ring D_800ABE40_main[8][4] every
+// screen refresh (decomp src/pad.c _ReadController). Each game frame FlushController (asm only; worked out from its
+// code below) runs UpdateController once per waiting reading - usually 2, but it varies with timing - and folds them
+// together: "just pressed" bits (D_800D5558) and auto-repeat presses (D_800D1244) OR'd, stick values added up
+// (D_800D056A / D_800D1382), each reading's stick in an 8-slot history (D_800CE2D0 / D_800D5418), the count in
+// D_800D5542. UpdateController does the rest (raw buttons, connected flag, dead zone, auto-repeat timers).
+// Netplay: take this PC's new readings out of the ring, agree on them with the other PCs through the DLL, put back
+// exactly NP_READS agreed readings, and let the game's own UpdateController and folding run on them. The game then
+// sees the same controllers on every PC, every frame.
+typedef struct {
+    u16 button;
+    s8 stick_x;
+    s8 stick_y;
+    u8 errno;
+} OSContPad;
+
+extern OSContPad D_800ABE40_main[8 * 4];  // the ring: 8 readings x 4 ports
+extern s16 D_800ABF80_main;               // readings waiting
+extern s16 D_800ABF82_main;               // slot to read next
+extern u8 D_800ABFA0_main[];              // OSMesgQueue used as the ring's lock
+extern u16 D_800D5558_main[4];
+extern u16 D_800D1244_main[4];
+extern s16 D_800D056A_main[4];
+extern s16 D_800D1382_main[4];
+extern s8 D_800CBB6E_main[4];
+extern s8 D_800D20A1_main[4];
+extern u8 D_800CE2D0_main[4 * 8];
+extern u8 D_800D5418_main[4 * 8];
+extern s16 D_800D5542_main;
+extern s16 UpdateController(void);
+extern s32 osRecvMesg(void* mq, void* msg, s32 flag);
+extern s32 osSendMesg(void* mq, void* msg, s32 flag);
+
+static NetPads sLocal, sAgreedPads;
+static u32 sLastRead[4];  // this PC's latest reading per port (used again when none came in this frame)
+static u32 sLastErr[4] = {8, 8, 8, 8};
+
+static u32 pack(const OSContPad* p) {
+    return ((u32)p->button << 16) | ((u32)(u8)p->stick_x << 8) | (u8)p->stick_y;
+}
+
+// Takes this PC's waiting readings out of the ring into sLocal: the last NP_READS of them (repeating the last one,
+// or last frame's, when fewer came in). Buttons from older readings are OR'd into the first, so a quick tap isn't lost.
+static void take_local_readings(void) {
+    s32 n, k, p, start;
+    u32 got[8][4];
+    osRecvMesg(D_800ABFA0_main, 0, 1);
+    n = D_800ABF80_main;
+    if (n > 8) {
+        n = 8;
+    }
+    for (k = 0; k < n; k++) {
+        OSContPad* pads = &D_800ABE40_main[((D_800ABF82_main + k) & 7) * 4];
+        for (p = 0; p < 4; p++) {
+            got[k][p] = pack(&pads[p]);
+            if (k == n - 1) {
+                sLastErr[p] = pads[p].errno;
+            }
+        }
+    }
+    D_800ABF82_main = (D_800ABF82_main + n) & 7;
+    D_800ABF80_main = 0;
+    osSendMesg(D_800ABFA0_main, 0, 1);
+
+    start = n - NP_READS;
+    for (p = 0; p < 4; p++) {
+        for (k = 0; k < NP_READS; k++) {
+            s32 i = start + k;
+            if (i >= 0) {
+                sLastRead[p] = got[i][p];
+            }
+            sLocal.read[p][k] = sLastRead[p];
+        }
+        for (k = 0; k < start; k++) {
+            sLocal.read[p][0] |= got[k][p] & 0xFFFF0000u;
+        }
+        sLocal.err[p] = sLastErr[p];
+    }
+}
+
+// Puts the agreed readings in front of whatever is waiting in the ring, so the next UpdateController calls take them.
+static void put_agreed_readings(void) {
+    s32 k, p, slot;
+    osRecvMesg(D_800ABFA0_main, 0, 1);
+    if (D_800ABF80_main > 8 - NP_READS) {
+        // Too many new readings came in while waiting for the other PCs: drop the oldest (they are only this PC's).
+        s32 drop = D_800ABF80_main - (8 - NP_READS);
+        D_800ABF82_main = (D_800ABF82_main + drop) & 7;
+        D_800ABF80_main -= drop;
+    }
+    slot = (D_800ABF82_main - NP_READS) & 7;
+    D_800ABF82_main = slot;
+    D_800ABF80_main += NP_READS;
+    for (k = 0; k < NP_READS; k++) {
+        OSContPad* pads = &D_800ABE40_main[((slot + k) & 7) * 4];
+        for (p = 0; p < 4; p++) {
+            u32 r = sAgreedPads.read[p][k];
+            pads[p].button = (u16)(r >> 16);
+            pads[p].stick_x = (s8)(r >> 8);
+            pads[p].stick_y = (s8)r;
+            pads[p].errno = (u8)sAgreedPads.err[p];
+        }
+    }
+    osSendMesg(D_800ABFA0_main, 0, 1);
+}
+
+RECOMP_PATCH s16 FlushController(void) {
+    s16 n = 0;
+    s32 p;
+    u16 pressed[4], repeat[4];
+
+    take_local_readings();
+    sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here(), &sLocal, &sAgreedPads);
     sFrame++;
+    put_agreed_readings();
+
+    // The game's FlushController from here, except that it stops after NP_READS readings (any newer ones wait in
+    // the ring for the next frame, where they become this PC's readings).
+    if (UpdateController() > 0) {
+        for (p = 0; p < 4; p++) {
+            pressed[p] = D_800D5558_main[p];
+            repeat[p] = D_800D1244_main[p];
+            D_800D056A_main[p] = D_800CBB6E_main[p];
+            D_800D1382_main[p] = D_800D20A1_main[p];
+            D_800CE2D0_main[p * 8 + n] = (u8)D_800CBB6E_main[p];
+            D_800D5418_main[p * 8 + n] = (u8)D_800D20A1_main[p];
+        }
+        n++;
+        while (n < NP_READS && UpdateController() != 0) {
+            for (p = 0; p < 4; p++) {
+                pressed[p] |= D_800D5558_main[p];
+                repeat[p] |= D_800D1244_main[p];
+                D_800D056A_main[p] += D_800CBB6E_main[p];
+                D_800D1382_main[p] += D_800D20A1_main[p];
+                D_800CE2D0_main[p * 8 + n] = (u8)D_800CBB6E_main[p];
+                D_800D5418_main[p * 8 + n] = (u8)D_800D20A1_main[p];
+            }
+            n++;
+        }
+        for (p = 0; p < 4; p++) {
+            D_800D5558_main[p] = pressed[p];
+            D_800D1244_main[p] = repeat[p];
+        }
+    }
+    D_800D5542_main = n;
+    return n;
 }
 
 static u32 det_random(u32 seed) {
@@ -133,6 +289,52 @@ RECOMP_PATCH u32 func_800034D8_main(s32 h) {
         return local != 0 ? local : 1;  // still going on some PC (or just started): not stopped here either
     }
     return 0;  // stopped on every PC
+}
+
+// ---- Process stacks ----
+// Each game process (decomp process.c) has its own stack, a block in its own small heap; Process+0x18 = that heap,
+// +0x28 = base_sp (the stack's top - 8). The part below the live stack holds whatever deeper calls left there, and
+// that depends on timing (osRecvMesg returns at once or waits, which leaves different words behind: a paired test
+// differed at frame 1067 in the setup screen's process stack, in dmaRead's request). Nothing reads it before writing
+// it, but it differs between PCs and so hides real differences. So whenever a process asks which process it is
+// (HuPrcCurrentGet: HuPrcSleep and HuPrcChildWait ask first thing, right before it sleeps until the next frame), its
+// stack below the current stack pointer is set to 0, the same on every PC. (Hooking HuPrcSleep itself crashes the
+// game at boot: the recomp replaces it.)
+typedef struct {
+    u8 pad[0x18];
+    u8* heap;
+    u8 pad2[0x0C];
+    u8* base_sp;
+} ProcessHead;
+extern ProcessHead* current_process;
+
+RECOMP_HOOK("HuPrcCurrentGet") void netplay_wipe_dead_stack(void) {
+    u8* sp;
+    ProcessHead* p = current_process;
+    u8* blk;
+    s32 k;
+    __asm__ volatile("move %0, $sp" : "=r"(sp));  // everything below this is unused right now
+    if (p == 0 || p->heap == 0) {
+        return;
+    }
+    // Find the heap block holding base_sp: node = { u32 size (with this 16-byte header), ..., next at +0x0C }.
+    blk = p->heap;
+    for (k = 0; k < 8 && blk != 0; k++) {
+        u32 size = *(u32*)blk;
+        if (p->base_sp >= blk + 16 && p->base_sp < blk + size) {
+            u32* w = (u32*)(blk + 16);
+            if (sp > (u8*)w && sp <= p->base_sp) {  // only when running on this process's own stack
+                while ((u8*)w < sp) {
+                    *w++ = 0;
+                }
+            }
+            return;
+        }
+        blk = *(u8**)(blk + 0x0C);
+        if (blk == p->heap) {
+            break;
+        }
+    }
 }
 
 // ---- Cursor blip ----
