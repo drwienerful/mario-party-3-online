@@ -1,0 +1,21 @@
+[manifest]
+id = "mp3_test_log"
+version = "0.1.0"
+display_name = "Test log (testing aid)"
+description = "Testing aid for tools/testrun.py: records what the game does (screens, minigames, players and costumes, files loaded, text shown, sounds) into a log file, and passes the test settings to Quick Start's test build. Does nothing unless started by the test tools. Needs mp3_test_log.dll next to it in the mods folder. Leave off when playing."
+short_description = "Test: event log for the test tools."
+authors = [ "You" ]
+game_id = "marioparty3"
+minimum_recomp_version = "0.2.18"
+dependencies = []
+optional_dependencies = [ "mp3_costume_swap:0.15.0" ]
+native_libraries = [
+    { name = "mp3_test_log", funcs = [ "TlogFrame", "TlogEvent", "TlogText", "TlogPlayers", "TlogConfig" ] },
+]
+
+[inputs]
+elf_path = "build/mod.elf"
+mod_filename = "mp3_test_log"
+func_reference_syms_file = "../../syms/marioparty3.us.syms.toml"
+data_reference_syms_files = [ "../../syms/marioparty3.us.datasyms.toml" ]
+additional_files = []
