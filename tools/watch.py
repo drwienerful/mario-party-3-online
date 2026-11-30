@@ -1,6 +1,6 @@
 """Let the game play itself and record the window, so animations can be checked without anyone at the controls.
 
-python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--menu | --setup] [--dump-at T1,T2]
+python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--menu | --setup] [--dump-at T1,T2] [--sndlog]
                    [--stop-after-inst N]  (stop when the minigame rules screen opens the Nth time)
                    [--stop-after-games N]  (stop when a minigame starts for the N+1th time: a quick_start -Direct
                    list of N minigames is done and its last one would repeat; counts Game Guy games and duels too,
@@ -13,6 +13,8 @@ python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--m
    with build.ps1 -Watch -Setup, which opens the party setup / character select straight after the boot logo.
    --dump-at T1,T2,...: also save all of N64 RAM (rdram-T.bin, host word order) at those seconds. Game memory: keep
    it out of git.
+   --sndlog: write every sound the game starts to sndlog.txt (time, frame, screen, sound number); needs
+   quick_start_watch (its watch build keeps the log).
 2. Starts the game with --boot (skips the launcher) in a 640x480 window, logs screen (overlay) changes like
    memwatch.py (history entry) and the running overlay (`running`, e.g. each minigame), and grabs the window every MS milliseconds for SECONDS seconds.
 3. Closes the game and writes OUT/frames/NNNN.png (full size) and OUT/sheet_NN.png (4x4 frames each, a yellow bar
@@ -117,6 +119,20 @@ def sheets(frames, out):
         png(os.path.join(out, 'sheet_%02d.png' % (s // 16)), W, H, bytes(img))
 
 
+SNDLOG_MAGIC = struct.pack('<II', 0x534E444C, 0x4F472121)
+
+
+def find_sndlog(hp, rdram):
+    """quick_start's watch build keeps a sound log in mod memory (past the game's 8 MB): find its marker words."""
+    for off in range(0, 0x10000000, 0x100000):
+        chunk = read(hp, rdram + off, 0x100000)
+        if chunk:
+            i = chunk.find(SNDLOG_MAGIC)
+            if i >= 0 and i % 4 == 0:
+                return rdram + off + i
+    return None
+
+
 def main():
     args = sys.argv[1:]
     secs = float(args[0]) if args and not args[0].startswith('--') else 120
@@ -155,6 +171,8 @@ def main():
     stop_inst = int(args[args.index('--stop-after-inst') + 1]) if '--stop-after-inst' in args else 0
     stop_games = int(args[args.index('--stop-after-games') + 1]) if '--stop-after-games' in args else 0
     inst_seen = games_seen = 0
+    sndlog = open(os.path.join(out, 'sndlog.txt'), 'w') if '--sndlog' in args else None
+    snd_at, snd_seen = None, 0
     dumps = sorted(float(x) for x in args[args.index('--dump-at') + 1].split(',')) if '--dump-at' in args else []
     try:
         while proc.poll() is None and time.time() - t0 < secs:
@@ -187,6 +205,26 @@ def main():
                             if stop_inst and inst_seen >= stop_inst:
                                 say('%6.1fs  rules screen #%d: list done, stopping' % (t, inst_seen))
                                 break
+            if rdram and sndlog is not None:
+                if snd_at is None and t > 3:
+                    snd_at = find_sndlog(hp, rdram)
+                    if snd_at:
+                        say('%6.1fs  sound log at rdram+%#x' % (t, snd_at - rdram))
+                if snd_at:
+                    hdr = read(hp, snd_at + 8, 8)
+                    if hdr:
+                        cnt, size = struct.unpack('<II', hdr)
+                        if cnt - snd_seen > size:
+                            snd_seen = cnt - size
+                        if cnt > snd_seen:
+                            raw = read(hp, snd_at + 16, 4 * size)
+                            if raw:
+                                ids = struct.unpack('<%dI' % size, raw)
+                                for k in range(snd_seen, cnt):
+                                    sndlog.write('%7.2f %04d %#04x %#05x\n' % (t, len(frames), ovl if ovl is not None else -1,
+                                                                              ids[k % size]))
+                                sndlog.flush()
+                                snd_seen = cnt
             if rdram and dumps and t >= dumps[0]:
                 data = read(hp, rdram, RDRAM_SIZE)
                 if data:
