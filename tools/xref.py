@@ -1,5 +1,6 @@
 """Find code that references absolute addresses (lui hi + addiu/lw/lh/lb/sw lo).
-python3 -I xref.py ADDR [ADDR...]  -> lines 'section:function addr'"""
+python3 -I xref.py ADDR [ADDR...] [--exact]  -> lines 'section:function addr'
+Without --exact an address also matches anything up to 0x40 bytes past it (fields of a struct)."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from paths import ROM, SYMS, DATASYMS
@@ -13,7 +14,8 @@ for s in open(SYMS).read().split('[[section]]')[1:]:
              re.finditer(r'name = "([^"]+)", vram = (0x[0-9A-Fa-f]+), size = (0x[0-9A-Fa-f]+)', s)]
     secs.append((n, int(r.group(1), 0), int(re.search(r'vram = (\S+)', s).group(1), 0),
                  int(re.search(r'size = (\S+)', s).group(1), 0), funcs))
-targets = [int(a, 0) for a in sys.argv[1:]]
+exact = '--exact' in sys.argv
+targets = [int(a, 0) for a in sys.argv[1:] if a != '--exact']
 res = collections.defaultdict(set)
 for n, r, v, z, funcs in secs:
     for fname, fv, fs in funcs:
@@ -27,7 +29,7 @@ for n, r, v, z, funcs in secs:
             elif rs in hi and op in (0x09, 0x20, 0x21, 0x23, 0x24, 0x25, 0x28, 0x29, 0x2B, 0x31, 0x35, 0x39, 0x3D):
                 full = (hi[rs] + (imm - 0x10000 if imm & 0x8000 else imm)) & 0xFFFFFFFF
                 for t in targets:
-                    if t <= full < t + 0x40:
+                    if (full == t) if exact else (t <= full < t + 0x40):
                         res[hex(t)].add(f'{n}:{fname}')
 for t in res:
     print(t, len(res[t]))

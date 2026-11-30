@@ -21,6 +21,10 @@ python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--m
    on top of each frame = time since start, overlay number at the bar's end) plus OUT/log.txt and OUT/game.log
    (the game's console output).
 Default OUT: D:\\Projects\\mp3-crashes\\watch-<time> (screenshots of the game: keep them out of git).
+
+Netplay testing: --game-dir DIR runs a portable test copy of the game (tools/np_testcopy.py; its mods.json is in
+DIR) instead of the real install; --also a,b turns on more mods (e.g. mp3_netplay). The game is started with
+MP3NET_LOG=OUT, so the netplay DLL writes its digest file there.
 """
 import ctypes, ctypes.wintypes as wt, json, os, shutil, struct, subprocess, sys, time, zlib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -145,6 +149,11 @@ def main():
         line = ' '.join(str(x) for x in a)
         print(line, flush=True); log.write(line + '\n'); log.flush()
 
+    global GAME_EXE, GAME_DIR, MODS_JSON
+    if '--game-dir' in args:
+        GAME_DIR = os.path.abspath(args[args.index('--game-dir') + 1])
+        GAME_EXE = os.path.join(GAME_DIR, 'MarioParty3Recompiled.exe')
+        MODS_JSON = os.path.join(GAME_DIR, 'mods.json')
     backup = MODS_JSON + '.watch-backup'
     shutil.copyfile(MODS_JSON, backup)
     cfg = json.load(open(MODS_JSON))
@@ -154,6 +163,8 @@ def main():
         want_off = WANT_OFF + ['mp3_quick_start_watch']
     if '--setup' in args:
         want_on = ['mp3_unlock_all', 'mp3_costume_swap', 'mp3_menu_bot', 'mp3_quick_start_watch']
+    if '--also' in args:
+        want_on = want_on + [m for m in args[args.index('--also') + 1].split(',') if m]
     cfg['enabled_mods'] = [m for m in cfg['enabled_mods'] if m not in want_off]
     for m in want_on:
         if m not in cfg['enabled_mods']:
@@ -165,7 +176,9 @@ def main():
 
     names = ovl_names()
     gamelog = open(os.path.join(out, 'game.log'), 'w')  # the game's own console output (errors before an exit)
-    proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR, stdout=gamelog, stderr=subprocess.STDOUT)
+    env = dict(os.environ, MP3NET_LOG=os.path.abspath(out))
+    proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR, stdout=gamelog,
+                            stderr=subprocess.STDOUT, env=env)
     hp = k32.OpenProcess(0x0410, False, proc.pid)
     frames, t0, rdram, hwnd, last, last_run = [], time.time(), None, None, None, None
     stop_inst = int(args[args.index('--stop-after-inst') + 1]) if '--stop-after-inst' in args else 0

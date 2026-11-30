@@ -1,0 +1,21 @@
+[manifest]
+id = "mp3_netplay"
+version = "0.1.0"
+display_name = "Netplay (in development)"
+description = "Online netplay for up to 4 players. In development: this version only records a fingerprint of game memory every frame, for the desync checker. Needs mp3_netplay.dll next to it in the mods folder."
+short_description = "Netplay (development build)."
+authors = [ "You" ]
+game_id = "marioparty3"
+minimum_recomp_version = "0.2.18"
+dependencies = []
+optional_dependencies = []
+native_libraries = [
+    { name = "mp3_netplay", funcs = [ "NetDigestFrame" ] },
+]
+
+[inputs]
+elf_path = "build/mod.elf"
+mod_filename = "mp3_netplay"
+func_reference_syms_file = "../../syms/marioparty3.us.syms.toml"
+data_reference_syms_files = [ "../../syms/marioparty3.us.datasyms.toml" ]
+additional_files = []

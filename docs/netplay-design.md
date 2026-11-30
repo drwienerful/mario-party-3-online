@@ -25,8 +25,9 @@ engine patches), the recomp's own `patches/` and `us.toml`, the decomp at `00e10
 - **Netcode library: recomp-net** (MIT licence, C, written for exactly this: lockstep netplay for recompiled
   games, 2 to 8 seats, LAN, UPnP, hole punching, lobby). Our own small lockstep is the fallback if it fights us.
 - **Where it runs:** a mod (`.nrm`) with a native DLL beside it, as the runtime allows (section 5).
-- **Biggest risks found:** the game reads the real-time screen-refresh counter in 188 functions, and 5 places mix
-  the CPU clock into random numbers. Both must be made identical on every PC, and both can be (section 6).
+- **Biggest risk found:** 5 places mix the CPU clock into random numbers; they must give the same numbers on every
+  PC, and can (section 6). (The real-time screen-refresh counter first looked like a big risk too; checked again
+  2026-11-30, it only rate-limits a cursor sound, section 6.2.)
 
 ---
 
@@ -153,7 +154,7 @@ Plan:
 
 ```
  mods folder
- ├─ mp3_netplay.nrm   game-side: hooks the controller read, the refresh counter, the clock-seeded randoms,
+ ├─ mp3_netplay.nrm   game-side: hooks the controller read, the clock-seeded randoms,
  │                    saves; calls the DLL once per game frame
  └─ mp3_netplay.dll   PC-side: recomp-net (sockets, lockstep, lobby), desync digests, mod/ROM checks, logs
 ```
@@ -179,14 +180,16 @@ Lockstep only works if four PCs given the same inputs end up in exactly the same
   clean point, once a frame, on the main thread. (menu_bot's `UpdateController` hook shows injection works.)
 - Each PC's player uses their own controller 1; the DLL maps it to their seat (port 1-4).
 
-### 6.2 The refresh counter (must fix)
+### 6.2 The refresh counter (corrected 2026-11-30: nearly harmless)
 
-- `D_800D2094_main` counts screen refreshes (60 a second, real time). **188 functions read it**, most of them in
-  minigames (found with `xref.py`). On a slow frame, or while lockstep waits, it jumps by more than 2, differently
-  on each PC. Anything that times or seeds from it would desync.
-- Fix: in netplay, the game logic sees a counter that goes up by exactly 2 per game frame; the real one is kept
-  separately for the main loop's "time for the next frame?" check. Needs a patch of the main loop function
-  (`func_800354A0_main`, not patched by the recomp) or of the place that counts; Phase 1 step 1.
+- `D_800D2094_main` counts screen refreshes (60 a second, real time), so it differs between PCs.
+- Phase 0 said 188 functions read it. **Wrong**: `xref.py` also matched anything up to 0x40 bytes past an address
+  (the stick arrays next to it). With `xref.py --exact`: 7 functions. 4 are the scheduler, graphics wait and main
+  loop (timing, not game logic). The other 3 (`func_80105A8C_koopa`, `func_800DD9A0_name_81`,
+  `MBMgCallCursorFXPlay`) are one routine: play the cursor sound 0x104 unless it played very recently, then note the
+  counter. That can change whether a click sound plays, never gameplay.
+- So: no fix needed for sync. The digest checker will see the noted counter differ (one word in each of those
+  overlays' data); if it gets in the way, patch those 3 to use the game-frame count.
 
 ### 6.3 Random numbers
 
