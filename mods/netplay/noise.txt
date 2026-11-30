@@ -1,0 +1,82 @@
+# Netplay desync checker: RDRAM ranges that may differ between PCs without changing the game.
+# The DLL leaves them out of its fingerprints (MP3NET_NOISE); rdiff.py labels them.
+# Format: 0xSTART 0xEND  # reason  (END exclusive). Add a range only with the reason it can't affect the game.
+# OSThread +0x00..+0x28: links/state saying which thread waits on what (timing), and at +0x20 the runtime's
+# (ultramodern) PC pointer to its own thread context. Game code never reads them.
+0x800a92f0 0x800a9318  # gInitThread
+0x800a94a0 0x800a94c8  # gMainThread
+0x800bbb70 0x800bbb98  # D_800BBB70_main: scheduler thread (InitScheduler)
+0x800bc120 0x800bc148  # D_800BC120_main: scheduler thread
+0x800bc6d0 0x800bc6f8  # D_800BC6D0_main: scheduler thread
+0x800bce00 0x800bce28  # D_800BCE00_main: controller (SI) thread (InitSI)
+0x800cc4e8 0x800cc510  # swapChainThread
+0x80103510 0x80103538  # D_80103510_shared_board (board overlay thread, func_800E6EC8_shared_board_000FAAE8)
+0x80103ec0 0x80103ee8  # D_80103EC0_shared_board (same)
+# Stacks of the scheduler threads (InitScheduler: stack tops 0x800bc120 / 0x800bc6d0 / 0x800bcc80): scratch.
+0x800bbd20 0x800bc120  # D_800BBB70_main's stack
+0x800bc2d0 0x800bc6d0  # D_800BC120_main's stack
+0x800bc880 0x800bcc80  # D_800BC6D0_main's stack
+0x800bcfb0 0x800bd7b0  # D_800BCE00_main's stack (InitSI: top 0x800bd7b0)
+# Real-time OS plumbing: message queues and their buffers fill and empty with the screen refresh, not with the game.
+0x800ccf38 0x800ccf50  # D_800CCF38_main: main loop's interrupt queue (refresh messages)
+0x800cfea0 0x800d02a0  # its 256-message buffer, on the main thread's stack
+# Main thread stack (gThread3Stack, top 0x800d0300) below the main loop's frame (sp 0x800cfe88): scratch that each
+# call overwrites; leftovers from real-time code (refresh waits) differ. Game state lives in globals and heaps.
+0x800ce300 0x800cfe88  # main thread stack below func_800354A0_main's frame
+0x800ad000 0x800ae000  # swap-chain thread's stack (func_8000EA10_main: top 0x800ae000; bottom guessed, unnamed down to 0x800ac7f2)
+0x800bbac8 0x800bbb00  # D_800BBAC8_main: scheduler event queue + buffer (InitScheduler)
+0x800bbb00 0x800bbb70  # D_800BBB00_main, 0x800bbb38: scheduler queues + their 8-message buffers (InitScheduler)
+0x800cc3a0 0x800cc3d8  # D_800CC3A0_main, 0x800cc3c0: scheduler (audio/graphics task) queues
+0x800bcc80 0x800bcc8c  # D_800BCC80_main: scheduler's current audio/graphics tasks (only the scheduler uses it)
+0x800bcc90 0x800bccf8  # buffers of the queues above
+0x800ce1a0 0x800ce1b8  # D_800CE1A0_main: controller/EEPROM (SI) message queue
+0x800bcd00 0x800bcd80  # its buffer
+0x800d1220 0x800d1238  # D_800D1220_main: SI request queue
+0x800b1848 0x800b1880  # gSwapChainMesgQueue + gSwapChainInitMesg
+0x800b1960 0x800b1998  # gMesgQueue + gMesgQueueInitMesg
+0x800bcd80 0x800bce00  # its buffer
+0x800d2094 0x800d2098  # D_800D2094_main refresh counter (only rate-limits a cursor sound: design doc 6.2)
+# Profiler (HuProf): clock readings for the debug performance bars; nothing reads them back.
+0x800b23e0 0x800b2578  # D_800B23E0_main .. D_800B2574_main (only func_8004D814/func_8004D888_main use them)
+0x800b2578 0x800b2700  # D_800B2578_main .. D_800B2604_main + unnamed tail: profiler state and its own draw commands
+                       # (every user is HuProf* / func_8004D7D8..func_8004D9A0_main)
+# Controller read queue: filled by the controller thread each refresh. The game only sees pads through
+# FlushController, which netplay replaces with the agreed inputs (until then: all-computer tests only).
+0x800abe40 0x800abf00  # D_800ABE40_main: 8 queued reads x 4 pads
+0x800abf80 0x800abf8a  # D_800ABF80/82/84_main: queue count / read / write positions; D_800ABF86_main: 4 per-pad
+                       # read status bytes (only UpdateController uses them)
+0x800d5540 0x800d5544  # D_800D5542_main: how many queued reads FlushController drained (only it uses it)
+# TEMPORARY - pad inputs. Each copy reads this PC's real controllers (stick drift differs moment to moment).
+# The netplay FlushController patch will make every PC use the same agreed inputs; then delete this section.
+# Ranges are word-exact, so a byte here hides the 3 bytes sharing its word.
+0x800cbb6e 0x800cbb72  # stick X raw, 4 pads (FlushController reads)
+0x800d20a1 0x800d20a5  # stick Y raw, 4 pads
+0x800d5558 0x800d5560  # buttons held, 4 pads (FlushController writes)
+0x800d1244 0x800d124c  # buttons, 4 pads
+0x800d056a 0x800d0572  # stick X, 4 pads
+0x800d1382 0x800d138a  # stick Y, 4 pads
+0x800ce2d0 0x800ce2f0  # stick X history, 8 per pad
+0x800d5418 0x800d5438  # stick Y history, 8 per pad
+# Sound. The sound manager (func_80008320..func_80008CC0_main) and its thread run on the audio clock, not the game's:
+# its memory says which sound chunk is being mixed right now. Only the sound code touches it. (What the game DOES
+# read from sound - "are the sound players idle?" - is handled by the func_80000DF0_main patch, see mod.c.)
+0x800a97d0 0x800abe40  # sound thread stack (top 0x800ab7d0), its OSThread D_800AB7F0, queues D_800AB9A0/D_800AB9D8/
+                       # D_800ABDA0, synth globals D_800ABA10..D_800ABAA0, D_800ABE38/3C
+0x802e0000 0x80360000  # sound heap (ALHeap D_800A9730_main: base 0x802e0000, 512 KB): voices, mix command lists
+# Screen swapping: how many drawn frames the graphics card hasn't shown yet, and which of the 3 screen buffers is
+# being drawn/shown. Depends on the graphics card's speed; only the drawing code reads them. (The main loop waits
+# while 3 frames are in flight, but that only delays the next game frame; the game frames themselves stay in step.)
+0x800a12a0 0x800a12a4  # D_800A12A0_main: frames in flight (main loop only)
+0x800d1f70 0x800d1f74  # D_800D1F70_main: frames the graphics card finished (main loop counts, func_8001A070 zeroes)
+0x800cb89c 0x800cb8a0  # currFrameBuffer (func_8000EA10/EBEC, func_80062A30 draws into it)
+0x800d2090 0x800d2094  # nextFrameBuffer
+0x800cc0a4 0x800cc0a8  # D_800CC0A4_main: frames drawn (func_8000EA10/EBEC only)
+0x800cc390 0x800cc3a0  # gTaskDataPointers, D_800CC394/98/9C_main: swap-chain thread's buffer pointers (func_8000EA10/EBEC only)
+0x800b1800 0x800b1848  # swapChainTask + D_800B1840_main: the swap-chain thread's current graphics task / state
+0x800cc3bc 0x800cc3c0  # gSwapChainMesgTotal: graphics tasks queued, not yet taken (the thread counts it down)
+0x80360000 0x803d0800  # the 3 screen buffers (D_800A1240_main: 0x80360000/0x80385800/0x803ab000, 320x240x2 each)
+0x803d0800 0x803f6000  # depth buffer (320x240x2, right after the screen buffers)
+0x803f6000 0x80400000  # graphics-chip work buffers (D_800A124C_main.., handed only to graphics setup func_8000EA10_main)
+# The graphics thread writes these while the game runs, so a fingerprint and a dump a moment later can disagree.
+# Cartridge-data loads: the sound thread loads sound data on its own clock through the same queue as the game.
+0x800a9718 0x800a9730  # D_800A9718_main: load-done queue (func_80000FE4 / func_800007FC_main)

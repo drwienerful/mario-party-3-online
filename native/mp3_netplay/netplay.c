@@ -1,12 +1,24 @@
 // mp3_netplay.dll: the PC-side half of the netplay mod (mods/netplay). The runtime loads it from the mods folder,
 // next to mp3_netplay.nrm, and the mod calls its functions through RECOMP_IMPORT(".", ...).
 //
-// Phase 1 step 1: the desync checker's recorder. NetDigestFrame is called once per game frame (at FlushController's
-// start, on the game's main thread) and appends one record to <MP3NET_LOG or %TEMP%>\digest-<pid>.bin:
-//   u32 frame, u32 vi (D_800D2094_main), u32 rnd_seed, s32 omovl,
-//   u64 named[4] (GwPlayer x4, GwSystem, GwCommon, GwStory), u64 bucket[256] (RDRAM in 32 KB pieces).
-// Only hashes are written, never game memory. tools/digest_cmp.py compares two files.
+// Phase 1: the desync checker. NetDigestFrame is called once per game frame (at FlushController's start, on the
+// game's main thread). It also agrees on this PC's "local flags" (a0, bit 0 = sound still playing) with the other
+// copies and returns the agreed flags (OR of every seat's) in v0, so real-time facts become the same everywhere.
+// Settings come from environment variables (tools/np_test.py sets them):
+//
+//   MP3NET_LOG      folder for the files below (default %TEMP%)
+//   MP3NET_NOISE    noise list: lines "0xSTART 0xEND reason" (end exclusive); those RDRAM ranges are left out of the
+//                   bucket hashes (screen buffers etc.). '#' starts a comment.
+//   MP3NET_PAIR     a name: pair mode. Every copy of the game with the same name (MP3NET_SEATS of them, default 2,
+//                   each with its own MP3NET_SEAT 0..3) meets in shared memory each frame: each waits until all have
+//                   finished frame N, then compares fingerprints. At the first difference every copy saves its RDRAM
+//                   at that same frame (autopsy-fN-seatS.bin) and a report (autopsy-seatS.txt).
+//   MP3NET_DUMP_AT  also save RDRAM at this frame (any mode).
+//
+// Files: digest-<pid>.bin = "MP3NDG2\0" then one record a frame (see DigestRecord); tools/digest_cmp.py reads them,
+// tools/rdiff.py compares two RDRAM files. RDRAM files are game memory: keep them out of git.
 
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,25 +51,55 @@ EXPORT uint32_t recomp_api_version = 1;
 typedef struct {
     uint32_t frame, vi, rnd_seed;
     int32_t omovl;
+    uint32_t ms;  // milliseconds since this copy's first frame
     uint64_t named[4];
     uint64_t bucket[BUCKETS];
 } DigestRecord;
 #pragma pack(pop)
 
+// ---- Pair mode: shared memory between copies of the game on one PC ----
+#define MAX_SEATS 4
+#define RING      256
+typedef struct {
+    volatile LONG progress[MAX_SEATS];  // frames finished by each seat
+    volatile LONG first_mismatch;       // frame + 1 of the first difference, 0 = none yet
+    volatile LONG flags[MAX_SEATS][RING];  // each seat's local flags for that frame
+    DigestRecord rec[MAX_SEATS][RING];
+} Shared;
+
 static FILE* g_log;
+static FILE* g_report;
+static char g_dir[MAX_PATH];
 static uint32_t g_frame;
+static DWORD g_t0;
 static DigestRecord g_rec;
+static Shared* g_shared;
+static int g_seat, g_seats = 2, g_pair_dead;
+static uint32_t g_dump_at = 0xFFFFFFFFu;
+static int g_dumped;
+static uint32_t g_mismatches;
+static uint8_t g_seen[BUCKETS];  // buckets that have differed before
+static int g_new_bucket;         // set by compare_all: a bucket differs for the first time
+static int g_dumps;              // RDRAM files saved by pair mode
+#define MAX_DUMPS 8
+
+#define MAX_NOISE 64
+static uint32_t g_noise_lo[MAX_NOISE], g_noise_hi[MAX_NOISE];  // RDRAM offsets, end exclusive, whole words
+static int g_noise_n;
 
 static uint32_t rd32(const uint8_t* rdram, uint32_t addr) {
     return *(const uint32_t*)(rdram + (addr - 0x80000000u));  // words are stored in host order
 }
 
-// Fast 64-bit hash of whole u64 words (len is a multiple of 8).
-static uint64_t hash_words(const uint8_t* p, uint32_t len) {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ len;
+static uint64_t hash_words(const uint8_t* p, uint32_t len, uint64_t h) {
     const uint64_t* w = (const uint64_t*)p;
     for (uint32_t i = 0; i < len / 8; i++) {
         h ^= w[i];
+        h *= 0xBF58476D1CE4E5B9ull;
+        h ^= h >> 31;
+    }
+    if (len & 4) {  // a last single word (noise ranges are word-exact)
+        h ^= *(const uint32_t*)(p + (len & ~7u));
         h *= 0xBF58476D1CE4E5B9ull;
         h ^= h >> 31;
     }
@@ -65,51 +107,212 @@ static uint64_t hash_words(const uint8_t* p, uint32_t len) {
 }
 
 static uint64_t hash_region(const uint8_t* rdram, uint32_t addr, uint32_t len) {
-    return hash_words(rdram + (addr - 0x80000000u), (len + 7) & ~7u);
+    len = (len + 7) & ~7u;
+    return hash_words(rdram + (addr - 0x80000000u), len, 0x9E3779B97F4A7C15ull ^ len);
 }
 
-static void open_log(void) {
-    char dir[MAX_PATH], path[MAX_PATH];
-    DWORD n = GetEnvironmentVariableA("MP3NET_LOG", dir, sizeof dir);
-    if (n == 0 || n >= sizeof dir) {
-        n = GetTempPathA(sizeof dir, dir);
-        if (n == 0 || n >= sizeof dir) return;
+// One bucket, leaving out the noise ranges.
+static uint64_t hash_bucket(const uint8_t* rdram, uint32_t b) {
+    uint32_t lo = b * BUCKET_SIZE, hi = lo + BUCKET_SIZE, cur = lo;
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ b;
+    for (int i = 0; i < g_noise_n; i++) {  // sorted, not overlapping
+        uint32_t nlo = g_noise_lo[i], nhi = g_noise_hi[i];
+        if (nhi <= cur || nlo >= hi) continue;
+        if (nlo > cur) h = hash_words(rdram + cur, nlo - cur, h);
+        cur = nhi < hi ? nhi : hi;
     }
-    snprintf(path, sizeof path, "%s\\digest-%lu.bin", dir, (unsigned long)GetCurrentProcessId());
+    if (cur < hi) h = hash_words(rdram + cur, hi - cur, h);
+    return h;
+}
+
+static void say(const char* fmt, ...) {
+    va_list ap;
+    if (!g_report) {
+        char path[MAX_PATH];
+        snprintf(path, sizeof path, "%s\\autopsy-seat%d.txt", g_dir, g_seat);
+        g_report = fopen(path, "w");
+        if (!g_report) return;
+    }
+    va_start(ap, fmt);
+    vfprintf(g_report, fmt, ap);
+    va_end(ap);
+    fflush(g_report);
+}
+
+static void load_noise(void) {
+    char path[MAX_PATH], line[512];
+    DWORD n = GetEnvironmentVariableA("MP3NET_NOISE", path, sizeof path);
+    if (n == 0 || n >= sizeof path) return;
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    while (fgets(line, sizeof line, f) && g_noise_n < MAX_NOISE) {
+        unsigned long lo, hi;
+        char* c = strchr(line, '#');
+        if (c) *c = 0;
+        if (sscanf(line, "%lx %lx", &lo, &hi) != 2 || hi <= lo || lo < 0x80000000ul || hi > 0x80800000ul) continue;
+        g_noise_lo[g_noise_n] = ((uint32_t)lo - 0x80000000u) & ~3u;  // whole words
+        g_noise_hi[g_noise_n] = ((uint32_t)hi - 0x80000000u + 3) & ~3u;
+        g_noise_n++;
+    }
+    fclose(f);
+    for (int i = 1; i < g_noise_n; i++) {  // sort by start
+        for (int j = i; j > 0 && g_noise_lo[j] < g_noise_lo[j - 1]; j--) {
+            uint32_t t = g_noise_lo[j]; g_noise_lo[j] = g_noise_lo[j - 1]; g_noise_lo[j - 1] = t;
+            t = g_noise_hi[j]; g_noise_hi[j] = g_noise_hi[j - 1]; g_noise_hi[j - 1] = t;
+        }
+    }
+}
+
+static void setup(void) {
+    char buf[MAX_PATH], path[MAX_PATH];
+    DWORD n = GetEnvironmentVariableA("MP3NET_LOG", g_dir, sizeof g_dir);
+    if (n == 0 || n >= sizeof g_dir) {
+        n = GetTempPathA(sizeof g_dir, g_dir);
+        if (n == 0 || n >= sizeof g_dir) g_dir[0] = '.', g_dir[1] = 0;
+    }
+    snprintf(path, sizeof path, "%s\\digest-%lu.bin", g_dir, (unsigned long)GetCurrentProcessId());
     g_log = fopen(path, "wb");
     if (g_log) {
-        static char buf[1 << 20];
-        setvbuf(g_log, buf, _IOFBF, sizeof buf);
-        fwrite("MP3NDG1\0", 1, 8, g_log);
+        static char vbuf[1 << 20];
+        setvbuf(g_log, vbuf, _IOFBF, sizeof vbuf);
+        fwrite("MP3NDG2\0", 1, 8, g_log);
     }
+    load_noise();
+    if (GetEnvironmentVariableA("MP3NET_DUMP_AT", buf, sizeof buf)) g_dump_at = (uint32_t)strtoul(buf, NULL, 0);
+    if (GetEnvironmentVariableA("MP3NET_SEAT", buf, sizeof buf)) g_seat = atoi(buf) & 3;
+    if (GetEnvironmentVariableA("MP3NET_SEATS", buf, sizeof buf)) g_seats = atoi(buf);
+    if (g_seats < 2 || g_seats > MAX_SEATS) g_seats = 2;
+    if (GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
+        char name[MAX_PATH];
+        snprintf(name, sizeof name, "Local\\mp3net_%s", buf);
+        HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(Shared), name);
+        if (h) g_shared = (Shared*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared));
+        say("pair '%s': seat %d of %d, %s; %d noise ranges\n", buf, g_seat, g_seats,
+            g_shared ? "shared memory ok" : "NO shared memory", g_noise_n);
+    }
+    g_t0 = GetTickCount();
+}
+
+static void save_rdram(const uint8_t* rdram, const char* why) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\autopsy-f%u-seat%d.bin", g_dir, g_rec.frame, g_seat);
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(rdram, 1, RDRAM_SIZE, f);
+    fclose(f);
+    say("frame %u: saved RDRAM (%s): %s\n", g_rec.frame, why, path);
+}
+
+static const char* NAMES[4] = {"GwPlayer", "GwSystem", "GwCommon", "GwStory"};
+
+// Compares this seat's record with every other seat's for the same frame. Returns 1 when they differ.
+static int compare_all(const DigestRecord* me, char* what, size_t cap) {
+    int diff = 0;
+    size_t len = 0;
+    what[0] = 0;
+    for (int s = 0; s < g_seats; s++) {
+        if (s == g_seat) continue;
+        const DigestRecord* o = &g_shared->rec[s][me->frame % RING];
+        if (o->frame != me->frame) continue;
+        if (o->rnd_seed != me->rnd_seed) { diff = 1; len += snprintf(what + len, cap - len, " seed(%08x/%08x)", me->rnd_seed, o->rnd_seed); }
+        if (o->omovl != me->omovl) { diff = 1; len += snprintf(what + len, cap - len, " overlay(%#x/%#x)", me->omovl, o->omovl); }
+        for (int k = 0; k < 4; k++) {
+            if (o->named[k] != me->named[k]) { diff = 1; len += snprintf(what + len, cap - len, " %s", NAMES[k]); }
+        }
+        int nb = 0;
+        for (uint32_t b = 0; b < BUCKETS; b++) {
+            if (o->bucket[b] != me->bucket[b]) {
+                diff = 1;
+                if (!g_seen[b]) g_seen[b] = 1, g_new_bucket = 1;
+                if (nb++ < 32 && len < cap - 8) len += snprintf(what + len, cap - len, " %02x", b);
+            }
+        }
+        if (nb) len += snprintf(what + len, cap - len, " (%d buckets vs seat %d)", nb, s);
+        if (len >= cap - 64) break;
+    }
+    return diff;
+}
+
+// Returns the agreed flags: the OR of every seat's local flags for this frame.
+static uint32_t pair_step(const uint8_t* rdram, uint32_t local) {
+    DigestRecord* me = &g_rec;
+    g_shared->rec[g_seat][me->frame % RING] = *me;
+    g_shared->flags[g_seat][me->frame % RING] = (LONG)local;
+    MemoryBarrier();
+    InterlockedExchange(&g_shared->progress[g_seat], (LONG)(me->frame + 1));
+    // Wait for everyone to finish this frame (the first frame waits for the other copies to start).
+    DWORD start = GetTickCount(), limit = me->frame == 0 ? 180000 : 20000;
+    for (;;) {
+        int all = 1;
+        for (int s = 0; s < g_seats; s++) {
+            if ((uint32_t)g_shared->progress[s] < me->frame + 1) all = 0;
+        }
+        if (all) break;
+        if (GetTickCount() - start > limit) {
+            say("frame %u: other copies stopped answering; going on alone\n", me->frame);
+            g_pair_dead = 1;
+            return local;
+        }
+        Sleep(0);
+    }
+    MemoryBarrier();
+    uint32_t agreed = 0;
+    for (int s = 0; s < g_seats; s++) agreed |= (uint32_t)g_shared->flags[s][me->frame % RING];
+    if (me->frame % 900 == 899) say("frame %u (%u ms): %u different so far\n", me->frame, me->ms, g_mismatches);
+    char what[1024];
+    g_new_bucket = 0;
+    if (compare_all(me, what, sizeof what)) {
+        g_mismatches++;
+        if (g_mismatches <= 20 || (g_mismatches % 300) == 0 || g_new_bucket) {
+            say("frame %u (overlay %#x, %u ms): DIFFERENT:%s%s\n", me->frame, me->omovl, me->ms, what,
+                g_new_bucket ? " [new area]" : "");
+        }
+        // Save memory at the first difference, and again each time a new area starts to differ, so a slow spread
+        // can be followed. With 2 seats both copies see the same buckets, so they save at the same frames.
+        if (!g_dumped || (g_new_bucket && g_dumps < MAX_DUMPS)) {
+            g_dumps++;
+            InterlockedCompareExchange(&g_shared->first_mismatch, (LONG)(me->frame + 1), 0);
+            save_rdram(rdram, g_dumped ? "new area differs" : "first difference");
+            g_dumped = 1;
+        }
+    }
+    return agreed;
 }
 
 EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
-    (void)ctx;
-    if (g_frame == 0) open_log();
+    uint32_t local = (uint32_t)ctx->r[4], agreed = local;
+    if (g_frame == 0) setup();
     DigestRecord* r = &g_rec;
     r->frame = g_frame++;
     r->vi = rd32(rdram, A_VI);
     r->rnd_seed = rd32(rdram, A_RND_SEED);
     r->omovl = (int32_t)rd32(rdram, A_OMOVL);
+    r->ms = GetTickCount() - g_t0;
     r->named[0] = hash_region(rdram, A_GWPLAYER, 4 * 0x38);
     r->named[1] = hash_region(rdram, A_GWSYSTEM, 0xA4);
     r->named[2] = hash_region(rdram, A_GWCOMMON, 0xA4);
     r->named[3] = hash_region(rdram, A_GWSTORY, 0x74);
     for (uint32_t b = 0; b < BUCKETS; b++) {
-        r->bucket[b] = hash_words(rdram + b * BUCKET_SIZE, BUCKET_SIZE);
+        r->bucket[b] = hash_bucket(rdram, b);
     }
     if (g_log) {
         fwrite(r, sizeof *r, 1, g_log);
         if ((g_frame & 31) == 0) fflush(g_log);
     }
+    if (r->frame == g_dump_at) save_rdram(rdram, "MP3NET_DUMP_AT");
+    if (g_shared && !g_pair_dead) agreed = pair_step(rdram, local);
+    ctx->r[2] = agreed;
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)inst; (void)reserved;
-    if (reason == DLL_PROCESS_DETACH && g_log) {
-        fclose(g_log);
-        g_log = NULL;
+    if (reason == DLL_PROCESS_DETACH) {
+        if (g_log) fclose(g_log);
+        if (g_report) {
+            fprintf(g_report, "end: %u frames, %u different\n", g_frame, g_mismatches);
+            fclose(g_report);
+        }
+        g_log = g_report = NULL;
     }
     return TRUE;
 }

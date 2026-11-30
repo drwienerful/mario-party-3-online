@@ -9,20 +9,27 @@ differ all the time (screen buffers, audio) can go on an --ignore list. --detail
 """
 import struct, sys
 
-HDR = b'MP3NDG1\0'
-REC = struct.Struct('<IIIi4Q256Q')
+REC1 = struct.Struct('<IIIi4Q256Q')   # MP3NDG1: frame, vi, seed, overlay, named[4], bucket[256]
+REC2 = struct.Struct('<IIIiI4Q256Q')  # MP3NDG2: + ms after overlay
 NAMES = ['GwPlayer', 'GwSystem', 'GwCommon', 'GwStory']
 
 
 def load(path):
     data = open(path, 'rb').read()
-    if not data.startswith(HDR):
+    if data.startswith(b'MP3NDG1\0'):
+        rec, v2 = REC1, False
+    elif data.startswith(b'MP3NDG2\0'):
+        rec, v2 = REC2, True
+    else:
         sys.exit('%s: not a digest file' % path)
-    n = (len(data) - len(HDR)) // REC.size
+    n = (len(data) - 8) // rec.size
     out = []
     for i in range(n):
-        v = REC.unpack_from(data, len(HDR) + i * REC.size)
-        out.append({'frame': v[0], 'vi': v[1], 'seed': v[2], 'ovl': v[3], 'named': v[4:8], 'bucket': v[8:]})
+        v = rec.unpack_from(data, 8 + i * rec.size)
+        if v2:
+            out.append({'frame': v[0], 'vi': v[1], 'seed': v[2], 'ovl': v[3], 'ms': v[4], 'named': v[5:9], 'bucket': v[9:]})
+        else:
+            out.append({'frame': v[0], 'vi': v[1], 'seed': v[2], 'ovl': v[3], 'ms': 0, 'named': v[4:8], 'bucket': v[8:]})
     return out
 
 
