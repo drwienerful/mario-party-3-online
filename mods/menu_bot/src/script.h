@@ -3,6 +3,8 @@
 //   1 = player 1 Toad on Wario's square; computers Mario, Luigi, Peach
 //   2 = player 1 Wario; a computer Toad (on Luigi's square); computers Peach, Daisy   (Wario alongside Toad)
 //   3 = player 1 Wario; computers Luigi, Toad (on Waluigi's square), Mario
+//   4 = as 1, then INDIVIDUAL skill levels and (stick up between the A presses) a handicap: the setup screens that
+//       show per-character pictures (Milestone 5 step 2)
 // Frames count from when msetup starts (~60 a second); the character select opens at about 1470. After the picks, A
 // every 150 frames goes through skill level, handicap, board, mini-games, bonuses and on to the board.
 #ifndef MB_SCRIPT
@@ -22,6 +24,12 @@ static const Step SCRIPT[] = {
     { 0x78, STK_DOWN, 1850, 8 }, { 0x78, STK_RIGHT, 1950, 8 }, AS(2100),  // Wario
     AS(2400), { 0x78, BTN_Z, 2550, 4 }, { 0x78, STK_RIGHT, 2650, 8 }, AS(2800),  // computer: Toad (Luigi's square)
     { 0x78, BTN_Z, 2950, 4 }, AS(3100), AS(3250),  // computers: Peach, Daisy
+#elif MB_SCRIPT == 4
+    { 0x78, BTN_Z, 1650, 4 }, { 0x78, STK_DOWN, 1850, 8 }, { 0x78, STK_RIGHT, 1950, 8 }, AS(2100),  // Toad
+    AS(2400), { 0x78, BTN_Z, 2550, 4 }, AS(2700), AS(2850), AS(3000),  // computers: Mario, Luigi, Peach
+    { 0x78, STK_DOWN, 3680, 8 },  // INDIVIDUAL (after the A at 3600 ends the message)
+    { 0x78, STK_UP, 4125, 8 }, { 0x78, STK_UP, 4275, 8 }, { 0x78, STK_UP, 4425, 8 }, { 0x78, STK_UP, 4575, 8 },
+    { 0x78, STK_UP, 4725, 8 },  // "use a handicap?": Yes (whichever A it falls before)
 #else
     { 0x78, STK_DOWN, 1850, 8 }, { 0x78, STK_RIGHT, 1950, 8 }, AS(2100),  // Wario
     AS(2400), { 0x78, STK_RIGHT, 2550, 8 }, AS(2700),  // computer: Luigi (cursor then moves on to Peach)

@@ -13,7 +13,8 @@ python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--m
    with build.ps1 -Watch -Setup, which opens the party setup / character select straight after the boot logo.
    --dump-at T1,T2,...: also save all of N64 RAM (rdram-T.bin, host word order) at those seconds. Game memory: keep
    it out of git.
-   --sndlog: write every sound the game starts to sndlog.txt (time, frame, screen, sound number); needs
+   --sndlog: write every sound the game starts to sndlog.txt (time, frame, screen, sound number) and every picture
+   it loads ('pic folder:file'); needs
    quick_start_watch (its watch build keeps the log).
 2. Starts the game with --boot (skips the launcher) in a 640x480 window, logs screen (overlay) changes like
    memwatch.py (history entry) and the running overlay (`running`, e.g. each minigame), and grabs the window every MS milliseconds for SECONDS seconds.
@@ -23,7 +24,8 @@ python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--m
 Default OUT: D:\\Projects\\mp3-crashes\\watch-<time> (screenshots of the game: keep them out of git).
 
 Netplay testing: --game-dir DIR runs a portable test copy of the game (tools/np_testcopy.py; its mods.json is in
-DIR) instead of the real install; --also a,b turns on more mods (e.g. mp3_netplay). The game is started with
+DIR) instead of the real install; --also a,b turns on more mods (e.g. mp3_netplay); --only a,b turns on exactly
+those mods and turns every other one off. The game is started with
 MP3NET_LOG=OUT, so the netplay DLL writes its digest file there.
 """
 import ctypes, ctypes.wintypes as wt, json, os, shutil, struct, subprocess, sys, time, zlib
@@ -165,6 +167,9 @@ def main():
         want_on = ['mp3_unlock_all', 'mp3_costume_swap', 'mp3_menu_bot', 'mp3_quick_start_watch']
     if '--also' in args:
         want_on = want_on + [m for m in args[args.index('--also') + 1].split(',') if m]
+    if '--only' in args:  # exactly these mods on, every other one off
+        want_on = [m for m in args[args.index('--only') + 1].split(',') if m]
+        want_off = [m for m in cfg['enabled_mods'] if m not in want_on]
     cfg['enabled_mods'] = [m for m in cfg['enabled_mods'] if m not in want_off]
     for m in want_on:
         if m not in cfg['enabled_mods']:
@@ -234,8 +239,11 @@ def main():
                             if raw:
                                 ids = struct.unpack('<%dI' % size, raw)
                                 for k in range(snd_seen, cnt):
-                                    sndlog.write('%7.2f %04d %#04x %#05x\n' % (t, len(frames), ovl if ovl is not None else -1,
-                                                                              ids[k % size]))
+                                    v = ids[k % size]
+                                    what = ('pic %02x:%03x' % ((v >> 16) & 0x7FFF, v & 0xFFFF)) if v & 0x80000000 \
+                                        else '%#05x' % v
+                                    sndlog.write('%7.2f %04d %#04x %s\n' % (t, len(frames), ovl if ovl is not None else -1,
+                                                                           what))
                                 sndlog.flush()
                                 snd_seen = cnt
             if rdram and dumps and t >= dumps[0]:
