@@ -44,7 +44,8 @@ for d, files in [(0x13, (0x0B7, 0x0B4, 0x0B9)), (0x13, (0x0CB, 0x0C8, 0x0CD)), (
                  (0x21, (0x014, 0x011, 0x016))]:
     for b, f in zip(BASES, files):
         SWAPPED[b].add(_f(d, f))
-# Per-character minigame models with no Toad version yet (known issues, the user's call).
+# Per-character minigame models costume_swap rebuilds with the costume's parts (0.17.0, graft.c): their loading is a
+# key moment (pictures a few seconds later, to see the rebuilt model), not a fault.
 KNOWN = {b: {} for b in BASES}
 for d, files, what in [(0x22, (0x010, 0x00D, 0x012), "Hand, Line and Sinker fish"),
                        (0x25, (0x008, 0x005, 0x00A), "Boulder Ball ball"),
@@ -54,8 +55,7 @@ for d, files, what in [(0x22, (0x010, 0x00D, 0x012), "Hand, Line and Sinker fish
     for b, f in zip(BASES, files):
         KNOWN[b][_f(d, f)] = what
 # Minigames with a known costume problem the file log can't show (list number -> what), reported as known issues.
-KNOWN_MG = {0x47: "Dizzy Dinghies: a costumed player's boat shows the boat's built-in Mario rider (the costume model "
-                  "loads but isn't attached) and the HUD shows the base's face (found 2026-11-30)"}
+KNOWN_MG = {}  # 0x47 Dizzy Dinghies (rider + HUD face) fixed in costume_swap 0.16.0
 # The base's voice clips (sample numbers, CLAUDE.md Milestone 5 step 1).
 VOICE = {4: set(range(0x101, 0x108)) | {0x128, 0x12E}, 1: set(range(0xEB, 0xF2)) | {0x126, 0x12C},
          6: set(range(0x108, 0x10F)) | {0x129, 0x12F}}
@@ -191,8 +191,8 @@ class Checker:
                 elif b in SWAPPED and fid in SWAPPED[b]:
                     f = self.flag('base-file', "%s's file %s loaded (should be the stand-in)" % (CHR[b], fid), ev)
                 elif b in KNOWN and fid in KNOWN[b]:
-                    f = self.flag('known-issue', "%s's %s (%s): no %s version yet" % (CHR[b], KNOWN[b][fid], fid, cname),
-                                  ev, 'known')
+                    f = self.flag('grafted', "%s's %s (%s) loaded: rebuilt with %s's parts" % (CHR[b], KNOWN[b][fid], fid,
+                                  cname), ev, 'key', (3, 8, 15))
                 else:
                     f = None
                 f and new.append(f)
