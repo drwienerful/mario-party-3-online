@@ -3,6 +3,10 @@
 //   1 = player 1 Toad on Wario's square; computers Mario, Luigi, Peach
 //   2 = player 1 Wario; a computer Toad (on Luigi's square); computers Peach, Daisy   (Wario alongside Toad)
 //   3 = player 1 Wario; computers Luigi, Toad (on Waluigi's square), Mario
+//   5 = Duel (msetup event 1), 6 = Mini-Game House (event 5): counted from the select screen; player 1 Toad on
+//       Wario's square, computers from the game's page
+//   7 = from boot, A every 150 frames through title, file select, mode select (resume test, part 5)
+//   9 = A every 150 frames on any msetup screen (exploring the other setup modes, part 5)
 //   4 = as 1, then INDIVIDUAL skill levels and (stick up between the A presses) a handicap: the setup screens that
 //       show per-character pictures (Milestone 5 step 2)
 // Frames count from when msetup starts (~60 a second); the character select opens at about 1470. After the picks, A
@@ -11,12 +15,18 @@
 #define MB_SCRIPT 1
 #endif
 #define AS(f) { 0x78, BTN_A, f, 4 }
+#define MG_AS(f) { 0x69, BTN_A, f, 4 }
+#define BA(f) { SEL_BEFORE, BTN_A, f, 4 }
+#define SA(f) { SEL_AFTER, BTN_A, f, 4 }
+#define BOOT_A(f) { -1, BTN_A, f, 4 }
 #define LATER_AS \
     AS(3600), AS(3750), AS(3900), AS(4050), AS(4200), AS(4350), AS(4500), AS(4650), AS(4800), AS(4950), AS(5100), \
     AS(5250), AS(5400), AS(5550), AS(5700), AS(5850), AS(6000), AS(6150), AS(6300), AS(6450), AS(6600), AS(6750), \
     AS(6900), AS(7050), AS(7200), AS(7350), AS(7500)
 static const Step SCRIPT[] = {
+#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7
     AS(300), AS(450), AS(600), AS(1400),  // greeting, "1 Player and 3 Computer Characters"
+#endif
 #if MB_SCRIPT == 1
     { 0x78, BTN_Z, 1650, 4 }, { 0x78, STK_DOWN, 1850, 8 }, { 0x78, STK_RIGHT, 1950, 8 }, AS(2100),  // Toad
     AS(2400), { 0x78, BTN_Z, 2550, 4 }, AS(2700), AS(2850), AS(3000),  // computers: Mario, Luigi, Peach
@@ -30,11 +40,63 @@ static const Step SCRIPT[] = {
     { 0x78, STK_DOWN, 3680, 8 },  // INDIVIDUAL (after the A at 3600 ends the message)
     { 0x78, STK_UP, 4125, 8 }, { 0x78, STK_UP, 4275, 8 }, { 0x78, STK_UP, 4425, 8 }, { 0x78, STK_UP, 4575, 8 },
     { 0x78, STK_UP, 4725, 8 },  // "use a handicap?": Yes (whichever A it falls before)
+#elif MB_SCRIPT == 5 || MB_SCRIPT == 6
+    // Duel (msetup event 1) or Mini-Game House (event 5): A every 150 frames until the select opens, then counted
+    // from the select (its timing varies): Toad on Wario's square for player 1, then the game's page for the
+    // computers (script 6: three computer picks), then A every 150 frames.
+    BA(300), BA(450), BA(600), BA(750), BA(900), BA(1050), BA(1200), BA(1350), BA(1500), BA(1650), BA(1800), BA(1950),
+    BA(2100), BA(2250), BA(2400), BA(2550), BA(2700), BA(2850), BA(3000),
+    { SEL_AFTER, BTN_Z, 250, 4 }, { SEL_AFTER, STK_DOWN, 400, 8 }, { SEL_AFTER, STK_RIGHT, 500, 8 }, SA(650),  // Toad
+    SA(800), { SEL_AFTER, BTN_Z, 950, 4 }, SA(1100), SA(1250), SA(1400), SA(1550), SA(1700), SA(1850), SA(2000),
+    SA(2150), SA(2300), SA(2450), SA(2600), SA(2750), SA(2900), SA(3050), SA(3200), SA(3350), SA(3500), SA(3650),
+    SA(3800), SA(3950), SA(4100), SA(4250), SA(4400), SA(4550), SA(4700), SA(4850), SA(5000),
+#elif MB_SCRIPT == 7
+    // Resume test (part 5): from boot, Start then A every 150 frames (title, file select, mode select).
+    { -1, BTN_START, 600, 4 }, { -1, BTN_A, 750, 4 }, { -1, BTN_START, 900, 4 }, { -1, BTN_A, 1050, 4 },
+    { -1, BTN_START, 1200, 4 }, { -1, BTN_A, 1350, 4 }, { -1, BTN_START, 1500, 4 }, { -1, BTN_A, 1650, 4 },
+    { -1, BTN_START, 1800, 4 }, { -1, BTN_A, 1950, 4 }, { -1, BTN_START, 2100, 4 }, { -1, BTN_A, 2250, 4 },
+    { -1, BTN_START, 2400, 4 }, { -1, BTN_A, 2550, 4 }, { -1, BTN_START, 2700, 4 }, { -1, BTN_A, 2850, 4 },
+    { -1, BTN_START, 3000, 4 }, { -1, BTN_A, 3150, 4 }, { -1, BTN_START, 3300, 4 }, { -1, BTN_A, 3450, 4 },
+    { -1, BTN_START, 3600, 4 }, { -1, BTN_A, 3750, 4 }, { -1, BTN_START, 3900, 4 }, { -1, BTN_A, 4050, 4 },
+    { -1, BTN_START, 4200, 4 }, { -1, BTN_A, 4350, 4 }, { -1, BTN_START, 4500, 4 }, { -1, BTN_A, 4650, 4 },
+    { -1, BTN_START, 4800, 4 }, { -1, BTN_A, 4950, 4 }, { -1, BTN_START, 5100, 4 }, { -1, BTN_A, 5250, 4 },
+    { -1, BTN_START, 5400, 4 }, { -1, BTN_A, 5550, 4 }, { -1, BTN_START, 5700, 4 }, { -1, BTN_A, 5850, 4 },
+    { -1, BTN_START, 6000, 4 }, { -1, BTN_A, 6150, 4 }, { -1, BTN_START, 6300, 4 }, { -1, BTN_A, 6450, 4 },
+    { -1, BTN_START, 6600, 4 }, { -1, BTN_A, 6750, 4 }, { -1, BTN_START, 6900, 4 }, { -1, BTN_A, 7050, 4 },
+    { -1, BTN_START, 7200, 4 }, { -1, BTN_A, 7350, 4 }, { -1, BTN_START, 7500, 4 }, { -1, BTN_A, 7650, 4 },
+    { -1, BTN_START, 7800, 4 }, { -1, BTN_A, 7950, 4 }, { -1, BTN_START, 8100, 4 }, { -1, BTN_A, 8250, 4 },
+    { -1, BTN_START, 8400, 4 }, { -1, BTN_A, 8550, 4 }, { -1, BTN_START, 8700, 4 }, { -1, BTN_A, 8850, 4 },
+    { -1, BTN_START, 9000, 4 }, { -1, BTN_A, 9150, 4 }, { -1, BTN_START, 9300, 4 }, { -1, BTN_A, 9450, 4 },
+    { -1, BTN_START, 9600, 4 }, { -1, BTN_A, 9750, 4 }, { -1, BTN_START, 9900, 4 }, { -1, BTN_A, 10050, 4 },
+    { -1, BTN_START, 10200, 4 }, { -1, BTN_A, 10350, 4 }, { -1, BTN_START, 10500, 4 }, { -1, BTN_A, 10650, 4 },
+    { -1, BTN_START, 10800, 4 }, { -1, BTN_A, 10950, 4 }, { -1, BTN_START, 11100, 4 }, { -1, BTN_A, 11250, 4 },
+    { -1, BTN_START, 11400, 4 }, { -1, BTN_A, 11550, 4 }, { -1, BTN_START, 11700, 4 }, { -1, BTN_A, 11850, 4 },
+    { -1, BTN_START, 12000, 4 }, { -1, BTN_A, 12150, 4 }, { -1, BTN_START, 12300, 4 }, { -1, BTN_A, 12450, 4 },
+    { -1, BTN_START, 12600, 4 }, { -1, BTN_A, 12750, 4 }, { -1, BTN_START, 12900, 4 }, { -1, BTN_A, 13050, 4 },
+    { -1, BTN_START, 13200, 4 }, { -1, BTN_A, 13350, 4 }, { -1, BTN_START, 13500, 4 }, { -1, BTN_A, 13650, 4 },
+    { -1, BTN_START, 13800, 4 }, { -1, BTN_A, 13950, 4 }, { -1, BTN_START, 14100, 4 }, { -1, BTN_A, 14250, 4 },
+    { -1, BTN_START, 14400, 4 }, { -1, BTN_A, 14550, 4 }, { -1, BTN_START, 14700, 4 }, { -1, BTN_A, 14850, 4 },
+    { -1, BTN_START, 15000, 4 }, { -1, BTN_A, 15150, 4 }, { -1, BTN_START, 15300, 4 }, { -1, BTN_A, 15450, 4 },
+#elif MB_SCRIPT == 9
+    // Exploring the other setup modes (Toad's remaining work, part 5): A every 150 frames on whatever msetup shows.
+    AS(1550), AS(1700), AS(1850), AS(2000), AS(2150), AS(2300), AS(2450), AS(2600), AS(2750), AS(2900), AS(3050),
+    AS(3200), AS(3350), AS(3500),
 #else
     { 0x78, STK_DOWN, 1850, 8 }, { 0x78, STK_RIGHT, 1950, 8 }, AS(2100),  // Wario
     AS(2400), { 0x78, STK_RIGHT, 2550, 8 }, AS(2700),  // computer: Luigi (cursor then moves on to Peach)
     { 0x78, BTN_Z, 2850, 4 }, { 0x78, STK_DOWN, 2950, 8 }, { 0x78, STK_RIGHT, 3050, 8 }, AS(3200),  // Toad (Waluigi's)
     { 0x78, BTN_Z, 3350, 4 }, AS(3450),  // computer: the next free square (Mario)
 #endif
+#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7
     LATER_AS,
+#endif
+#if MB_SCRIPT == 1 || MB_SCRIPT == 6
+    // Mini-Game House (msetup event 5/6 goes on to mgmode, 0x69): A every 150 frames there too (part 5).
+    MG_AS(300), MG_AS(450), MG_AS(600), MG_AS(750), MG_AS(900), MG_AS(1050), MG_AS(1200), MG_AS(1350), MG_AS(1500),
+    MG_AS(1650), MG_AS(1800), MG_AS(1950), MG_AS(2100), MG_AS(2250), MG_AS(2400), MG_AS(2550), MG_AS(2700),
+#endif
+#if MB_SCRIPT == 6
+    // Its rules screen (inst, 0x70) starts the mini-game with Start.
+    { 0x70, BTN_START, 300, 4 }, { 0x70, BTN_START, 450, 4 }, { 0x70, BTN_START, 600, 4 }, { 0x70, BTN_START, 750, 4 },
+#endif
 };

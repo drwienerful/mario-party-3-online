@@ -59,6 +59,7 @@ NETPLAY_MODS = [
 MODS = [  # (source file, mod id or None for a DLL)
     (os.path.join(APPDATA, 'mods', 'mp3_unlock_all.nrm'), 'mp3_unlock_all'),
     (os.path.join(REPO, 'mods', 'costume_swap', 'build', 'mp3_costume_swap.nrm'), 'mp3_costume_swap'),
+    (os.path.join(REPO, 'mods', 'costume_swap', 'build', 'mp3_costume_swap.dll'), None),
     (os.path.join(REPO, 'mods', 'test_log', 'build', 'mp3_test_log.nrm'), 'mp3_test_log'),
     (os.path.join(REPO, 'mods', 'test_log', 'build', 'mp3_test_log.dll'), None),
     (os.path.join(REPO, 'mods', 'quick_start', 'build', 'mp3_quick_start_test.nrm'), 'mp3_quick_start_test'),

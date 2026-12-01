@@ -44,7 +44,8 @@ extern s16 D_800ABF82_main;  // ring slot to read next
 #define STK_MASK  0x000F
 
 typedef struct {
-    s16 ovl;     // the screen (overlay id, CLAUDE.md "Testing aids") this step belongs to; -1 = from boot
+    s16 ovl;     // the screen (overlay id, CLAUDE.md "Testing aids") this step belongs to; -1 = from boot;
+                 // SEL_BEFORE = msetup before its character select opens; SEL_AFTER = since the select opened
     u16 button;
     u32 frame;   // controller frame, counted from when that screen started, the press starts on
     u16 hold;    // frames to hold it
@@ -58,7 +59,17 @@ typedef struct {
 extern omOvlHisData omovlhis[12];
 extern s16 omovlhisidx;
 
+#define SEL_BEFORE 0x101
+#define SEL_AFTER  0x100
 #include "script.h"  // static const Step SCRIPT[] = { ... };
+
+// The character select's timing varies between runs and modes (part 5), so scripts can count from it.
+static s32 selOpen;
+static u32 selFrame;
+RECOMP_HOOK("func_80111650_msetup") void menu_bot_select_open(void *arg) {
+    selOpen = 1;
+    selFrame = 0;
+}
 
 static u32 frame, ovlFrame;
 static s32 lastOvl = -1;
@@ -75,7 +86,9 @@ RECOMP_HOOK("UpdateController") void menu_bot_update(void) {
         ovlFrame = 0;
     }
     for (i = 0; i < sizeof(SCRIPT) / sizeof(SCRIPT[0]); i++) {
-        u32 f = SCRIPT[i].ovl < 0 ? frame : (SCRIPT[i].ovl == ovl ? ovlFrame : 0xFFFFFFFF);
+        u32 f = SCRIPT[i].ovl < 0 ? frame : SCRIPT[i].ovl == ovl ? ovlFrame
+              : SCRIPT[i].ovl == SEL_AFTER ? (selOpen ? selFrame : 0xFFFFFFFF)
+              : SCRIPT[i].ovl == SEL_BEFORE ? (!selOpen && ovl == 0x78 ? ovlFrame : 0xFFFFFFFF) : 0xFFFFFFFF;
         if (f != 0xFFFFFFFF && f >= SCRIPT[i].frame && f < SCRIPT[i].frame + SCRIPT[i].hold) {
             b |= SCRIPT[i].button;
         }
@@ -96,4 +109,5 @@ RECOMP_HOOK("UpdateController") void menu_bot_update(void) {
     }
     frame++;
     ovlFrame++;
+    selFrame++;
 }
