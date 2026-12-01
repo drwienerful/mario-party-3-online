@@ -4,6 +4,7 @@ python -I testrun.py [--minigames all|01,02,...] [--chars 4,0,1,2] [--costumes 0
                      [--level 1] [--board N --turns N] [--per-game SECS=240] [--out DIR] [--copy DIR] [--refresh]
                      [--shot-delay SECS=4]  (a flagged moment's screenshot is taken this long after the flag)
                      [--speed K=1]  (fast-forward: the game's clock runs K times faster, see test_log.c speed_install)
+                     [--parallel N=1]  (N game copies at once, copy0..copyN-1 next to --copy; the list is dealt out)
 
 - Runs in its own portable test copy of the game (default D:\\Projects\\mp3-test\\copy0; made on first use or with
   --refresh, like np_testcopy.py), with exactly these mods on: unlock_all (installed), costume_swap, test_log and
@@ -11,13 +12,16 @@ python -I testrun.py [--minigames all|01,02,...] [--chars 4,0,1,2] [--costumes 0
 - Writes config.txt for mp3_test_log.dll (chars, computer players, costumes: -1 = none, 0 = Toad; minigame numbers
   = overlay numbers 0x01-0x46, 'all' leaves out 0x41 and 0x46, which can't start from the rules screen).
 - Starts the game, follows its event log (events.jsonl) as it is written and checks it (testcheck.py). The window is
-  grabbed a few times a second but only saved when the checker flags something. A minigame that makes no progress
-  for --per-game seconds is 'stuck'; a game that closes without finishing is a 'crash'. Either way the runner starts
-  the game again with the rest of the list.
+  grabbed a few times a second but only saved when the checker flags something. A minigame still running after
+  --per-game game seconds (counted in game frames, so it holds at any speed) is 'stuck'; a log that stops for 60 real
+  seconds is 'frozen'; a game that closes without finishing is a 'crash'. Each way the runner starts the game again
+  with the rest of the list. Lists over 64 minigames go in batches of 64 (one launch each).
+- --parallel N: N copies at once (own mods.json, saves and logs each), the list dealt out round-robin, one report.
+  On this PC (i7-10700, RTX 4070 Super) 3-4 at --speed 16 is the sweet spot (~13-14x real time combined).
 - Output (game screenshots and logs: never git): D:\\Projects\\mp3-crashes\\test-<time>\\ report.html, run-NN\\
   (config.txt, events.jsonl, game.log), shots\\.
 """
-import json, os, shutil, subprocess, sys, time
+import json, os, shutil, subprocess, sys, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -36,6 +40,8 @@ MODS = [  # (source file, mod id or None for a DLL)
 ]
 SHOT_DELAY = float(sys.argv[sys.argv.index('--shot-delay') + 1]) if '--shot-delay' in sys.argv else 4.0
 SPEED = float(sys.argv[sys.argv.index('--speed') + 1]) if '--speed' in sys.argv else 1.0
+FPS = 30  # game frames (FlushController calls) per game second
+FROZEN = 60  # real seconds without a new log line = the game froze
 MAX_LIST = 64  # minigames per launch (test_log.c TlogConfig: words 2-65)
 ALL_MINIGAMES = [n for n in range(0x01, 0x47) if n not in (0x41, 0x46)]
 
@@ -85,7 +91,7 @@ def write_config(run_dir, mgs, opts):
     open(os.path.join(run_dir, 'config.txt'), 'w').write('\n'.join(lines) + '\n')
 
 
-def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
+def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say, tag=''):
     """One launch of the game. Returns the minigames still to play (after a crash or a stuck one), or []."""
     os.makedirs(run_dir, exist_ok=True)
     later, mgs = mgs[MAX_LIST:], mgs[:MAX_LIST]  # config.txt holds 64 minigames: the rest go in the next launch
@@ -96,7 +102,11 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
     gamelog = open(os.path.join(run_dir, 'game.log'), 'w')
     proc = subprocess.Popen([os.path.join(copy, EXE), '--boot', '--window', '640x480'], cwd=copy, stdout=gamelog,
                             stderr=subprocess.STDOUT, env=env)
-    t0 = last_progress = time.time()
+    # Timers in game frames (FlushController calls, ~30 a game second), so they hold at any speed and under load:
+    # a minigame running longer than per_game game seconds is stuck; a log that stops moving for FROZEN real
+    # seconds is a frozen game.
+    t0 = last_event = time.time()
+    cur_f = progress_f = 0
     hwnd, frame, pos, started, buf, pending = None, None, 0, [], b'', []
     ev_file = open(ev_path, 'rb')
     try:
@@ -110,15 +120,17 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
                     ev = json.loads(raw)
                 except ValueError:
                     continue
+                last_event = time.time()
+                cur_f = max(cur_f, ev.get('f', 0))
                 if ev.get('ev') == 'running' and 0x01 <= ev.get('ovl', 0) <= 0x46:
                     started.append(ev.get('mg') or ev['ovl'])  # list numbers = minigame index (testcheck)
-                    last_progress = time.time()
+                    progress_f = cur_f
                     say('  %5.0fs  minigame %02X %s' % (time.time() - t0, started[-1], testcheck.mg_name(started[-1])))
                 elif ev.get('ev') == 'running':
-                    last_progress = time.time()
+                    progress_f = cur_f
                 for f in checker.feed(ev):
                     say('  %5.0fs  FLAG %s: %s' % (time.time() - t0, f['rule'], f['msg']))
-                    pending.append((time.time() + SHOT_DELAY / max(SPEED, 1), f))  # files load before they're drawn
+                    pending.append((cur_f + int(SHOT_DELAY * FPS), f))  # files load before they're drawn
             if not alive and not chunk:
                 break
             if hwnd is None and alive:
@@ -126,17 +138,19 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
             if hwnd and alive:
                 g = watch.grab(hwnd)
                 frame = g if g else frame
-                while pending and pending[0][0] <= time.time():
+                while pending and (pending[0][0] <= cur_f or not alive):
                     _, f = pending.pop(0)
                     g = watch.grab(hwnd, half=False)
                     if g:
-                        name = 'shot-%03d.png' % len(os.listdir(shots))
+                        name = 'shot-%s%03d.png' % (tag, len(os.listdir(shots)))
                         watch.png(os.path.join(shots, name), *g)
                         f['shot'] = 'shots/' + name
-            if alive and time.time() - last_progress > per_game:
-                f = checker.crash('stuck: no progress for %d s' % per_game)
+            frozen = time.time() - last_event > FROZEN
+            if alive and (cur_f - progress_f > per_game * FPS or frozen):
+                f = checker.crash('frozen: the game stopped for %d s' % FROZEN if frozen else
+                                  'stuck: no new screen for %d game seconds' % per_game)
                 if f and frame:
-                    name = 'shot-%03d.png' % len(os.listdir(shots))
+                    name = 'shot-%s%03d.png' % (tag, len(os.listdir(shots)))
                     watch.png(os.path.join(shots, name), *frame)
                     f['shot'] = 'shots/' + name
                 say('  stuck, closing the game')
@@ -161,43 +175,76 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
     return rest + later
 
 
+def run_lane(copy, out, shots, mgs, opts, per_game, say, tag, results):
+    """One copy of the game working through its share of the list, relaunching after a crash or a stuck one."""
+    expect = [int(x) for x in opts['costumes'].split(',')]
+    todo, k = list(mgs), 0
+    while True:
+        k += 1
+        ch = testcheck.Checker(expect)
+        results.append(('%srun %d' % (tag and tag + ' ', k), ch))
+        say('run %d: %s' % (k, ' '.join('%02X' % x for x in todo) or 'board'))
+        rest = run_once(copy, os.path.join(out, '%srun-%02d' % (tag and tag + '-', k)), shots, todo, opts, ch,
+                        per_game, say, tag)
+        if not rest or rest == todo or k >= 60:  # finished, or no minigame got started this time
+            return k
+        todo = rest
+
+
 def main():
     opts = {'chars': arg('--chars', '4,0,1,2'), 'cpu': arg('--cpu', '1,1,1,1'), 'level': arg('--level', '1'),
             'costumes': arg('--costumes', '0,-1,-1,-1'), 'board': arg('--board', '0'), 'turns': arg('--turns', '20')}
     m = arg('--minigames', 'all')
     mgs = ALL_MINIGAMES if m == 'all' else ([] if m == 'board' else ints(m) if 'x' in m else [int(x, 16) for x in m.split(',')])
-    per_game = float(arg('--per-game', '240')) / max(SPEED, 1)  # game seconds -> real seconds
+    per_game = float(arg('--per-game', '240'))  # game seconds
     copy = arg('--copy', r'D:\Projects\mp3-test\copy0')
+    lanes = max(1, int(arg('--parallel', '1')))
+    if not mgs:
+        lanes = 1  # a board game can't be split
     out = arg('--out', os.path.join(r'D:\Projects\mp3-crashes', 'test-' + time.strftime('%Y%m%d-%H%M%S')))
     shots = os.path.join(out, 'shots')
     os.makedirs(shots, exist_ok=True)
     log = open(os.path.join(out, 'runner.txt'), 'w')
+    lock = threading.Lock()
 
-    def say(*a):
-        s = ' '.join(str(x) for x in a)
-        print(s, flush=True)
-        log.write(s + '\n')
-        log.flush()
+    def sayer(tag):
+        def say(*a):
+            s = ' '.join(str(x) for x in a)
+            s = '[%s] %s' % (tag, s) if tag else s
+            with lock:
+                print(s, flush=True)
+                log.write(s + '\n')
+                log.flush()
+        return say
 
-    prepare_copy(copy, '--refresh' in sys.argv)
-    say('test copy:', copy)
+    say = sayer('')
+    copies = [copy] if lanes == 1 else [os.path.join(os.path.dirname(copy), 'copy%d' % i) for i in range(lanes)]
+    for c in copies:
+        prepare_copy(c, '--refresh' in sys.argv)
+    say('test copies:', ', '.join(copies))
     say('minigames:', ' '.join('%02X' % x for x in mgs) or 'board')
-    expect = [int(x) for x in opts['costumes'].split(',')]
     t0 = time.time()
-    checkers, todo, k = [], list(mgs), 0
-    while True:
-        k += 1
-        ch = testcheck.Checker(expect)
-        checkers.append(('run %d' % k, ch))
-        say('run %d: %s' % (k, ' '.join('%02X' % x for x in todo) or 'board'))
-        rest = run_once(copy, os.path.join(out, 'run-%02d' % k), shots, todo, opts, ch, per_game, say)
-        if not rest or rest == todo or k >= 60:  # finished, or no minigame got started this time
-            break
-        todo = rest
-    info = 'chars %s, costumes %s, computer %s, %d minigame(s), %.1f min, %d launch(es), speed %g' % (
-        opts['chars'], opts['costumes'], opts['cpu'], len(mgs), (time.time() - t0) / 60, k, SPEED)
+    shares = [mgs[i::lanes] for i in range(lanes)] if mgs else [[]]
+    results = [[] for _ in range(lanes)]
+    launches = [0] * lanes
+
+    def lane(i):
+        tag = 'c%d' % i if lanes > 1 else ''
+        launches[i] = run_lane(copies[i], out, shots, shares[i], opts, per_game, sayer(tag), tag, results[i])
+
+    threads = [threading.Thread(target=lane, args=(i,)) for i in range(lanes)]
+    for i, t in enumerate(threads):
+        t.start()
+        time.sleep(1.0)  # stagger the launches a little
+    for t in threads:
+        t.join()
+    checkers = [c for r in results for c in r]
+    info = ('chars %s, costumes %s, computer %s, %d minigame(s), %.1f min, %d launch(es), speed %g, %d at once'
+            % (opts['chars'], opts['costumes'], opts['cpu'], len(mgs), (time.time() - t0) / 60, sum(launches),
+               SPEED, lanes))
     rep = os.path.join(out, 'report.html')
     testcheck.write_report(rep, checkers, info)
+    say('done in %.0f s' % (time.time() - t0))
     say('report:', rep)
 
 
