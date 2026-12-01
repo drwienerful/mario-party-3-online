@@ -62,6 +62,9 @@ VOICE = {4: set(range(0x101, 0x108)) | {0x128, 0x12E}, 1: set(range(0xEB, 0xF2))
 # Key moments. Names of costumes' own voice clips the user named (sample -> name; others show as 'clip 0x...'), and
 # the voice lines that play them (CLAUDE.md Milestone 5 step 1).
 COSTUME_CLIPS = {0x115: 'Yeah!', 0x116: 'Ya ho!', 0x117: 'Wowowowo!', 0x118: 'Okay!'}
+# costume_swap's VOICE_SILENT points a line at sound 0x1F, whose sample 0x147 is all zeros (checked 2026-12-01):
+# silence as set, not a voice clip, so no key moment.
+SILENT_SAMPLE = 0x147
 VOICE_LINES = {0x274: 'dice hit', 0x27D: 'dice hit (2)', 0x28F: 'win cheer', 0x286: '"A...Jump" / action',
                0x26B: 'Chance Time reaction', 0x2AB: 'hit reaction', 0x262: 'Genie ride line 1',
                0x2B4: 'line 0x2B4', 0x2BD: 'Genie ride line 2', 0x2C6: 'story line 0x2C6', 0x1F: 'minigame shout',
@@ -199,7 +202,7 @@ class Checker:
         elif e == 'sound' and 'sample' in ev:
             s = int(ev['sample'], 16)
             blk, c = voice_line(int(ev['se'], 16) if isinstance(ev.get('se'), str) else ev.get('se', 0))
-            if blk is not None and c in self.costumed and s not in VOICE.get(c, ()):
+            if blk is not None and c in self.costumed and s not in VOICE.get(c, ()) and s != SILENT_SAMPLE:
                 # Any costume: a voice line in a costumed seat that didn't play the base's clip played the costume's.
                 clip = COSTUME_CLIPS.get(s)
                 f = self.flag('voice', "%s's %s played %s in %s's seat" % (

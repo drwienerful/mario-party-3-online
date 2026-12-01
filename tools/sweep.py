@@ -1,7 +1,7 @@
 """Full check of one costume (part 8d): every minigame and one board game on each base, leak checks, one report.
 
 python -I sweep.py --costume K [--minigames all|01,02,...] [--turns 20] [--speed 16] [--parallel 3]
-                   [--no-minigames] [--no-boards] [--out DIR] [--refresh]
+                   [--no-minigames] [--no-boards] [--out DIR] [--refresh] [--report-only --out DIR]
 
 K = the costume's number in gCostumes[] (costume.c; Toad = 0). Uses the mods as they are in the repo's build folders
 (build costume_swap first). Runs tools/testrun.py with the costume worn on each of the three bases:
@@ -73,6 +73,9 @@ def load(folder, label):
     for run_ in r['runs']:
         for s in run_['scen']:
             started.add(s['key'])
+            # Runs made before testcheck knew the silent placeholder: drop its voice key moments.
+            s['flags'] = [f for f in s['flags'] if not (f['rule'] == 'voice' and
+                          str(f['event'].get('sample', '')).lower() == hex(testcheck.SILENT_SAMPLE))]
             for f in s['flags']:
                 f['shot'] = f['shot'] and sub + '/' + f['shot']
                 f['shots'] = [sub + '/' + x for x in f.get('shots') or []]
@@ -116,7 +119,14 @@ def main():
     refresh = ['--refresh'] if '--refresh' in sys.argv else []
     t0 = time.time()
     parts = []  # (folder, label)
-    if '--no-minigames' not in sys.argv:
+    report_only = '--report-only' in sys.argv  # rebuild report.html from the run folders already in --out
+    if report_only:
+        for name, *_ in BASES:
+            for kind, what in (('mg', 'minigames'), ('board', 'board game')):
+                folder = os.path.join(out, '%s-%s' % (kind, name.lower()))
+                if os.path.isdir(folder):
+                    parts.append((folder, "%s's seat, %s" % (name, what)))
+    if '--no-minigames' not in sys.argv and not report_only:
         for name, chars, seat, board, seed in BASES:
             folder = os.path.join(out, 'mg-' + name.lower())
             say('minigames on %s\'s seat (P%d): %s' % (name, seat + 1, mgs))
@@ -125,7 +135,7 @@ def main():
                  '--out', folder] + refresh, name, say)
             refresh = []
             parts.append((folder, "%s's seat, minigames" % name))
-    if '--no-boards' not in sys.argv:
+    if '--no-boards' not in sys.argv and not report_only:
         say('board games (%s turns), all three at once' % turns)
         threads = []
         for i, (name, chars, seat, board, seed) in enumerate(BASES):
@@ -162,8 +172,9 @@ def main():
                         cname = p['costume_name']
         rows.append((label, folder, counts))
     rep = os.path.join(out, 'report.html')
-    info = ('costume %d%s, speed %s, %.0f min. Each base: the costume in that seat for all minigames and one %s-turn '
-            'board game.' % (k, ' (%s)' % cname if cname else '', speed, (time.time() - t0) / 60, turns))
+    mins = '' if report_only else ', %.0f min' % ((time.time() - t0) / 60)
+    info = ('costume %d%s, speed %s%s. Each base: the costume in that seat for all minigames and one %s-turn '
+            'board game.' % (k, ' (%s)' % cname if cname else '', speed, mins, turns))
     testcheck.write_report(rep, checkers, info)
     # The overview table goes right under the title.
     table = ['<h2>Runs</h2><table style="border-collapse:collapse"><tr>'
