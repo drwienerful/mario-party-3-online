@@ -330,6 +330,42 @@ EXPORT void TlogEvent(uint8_t *rdram, recomp_context *ctx) {
 }
 
 // TlogText(window, slot, address): text the game just put in a window (slot -1 = the message, 0-3 = inserted string).
+// Debug aid (MP3TEST_SCAN=WORD): the first time a text string contains WORD, log every place WORD is in game memory
+// ("scan" events: address + the 16 bytes before it), to find where a string came from.
+static void scan_memory(uint8_t *rdram, uint32_t a) {
+    static int done;
+    const char *w = getenv("MP3TEST_SCAN");
+    char buf[64];
+    uint32_t i, n, k, hits = 0;
+    if (done || !w || !*w || !valid(a, 1)) {
+        return;
+    }
+    n = (uint32_t)strlen(w);
+    for (i = 0; i < 60; i++) {
+        buf[i] = (char)rd8(rdram, a + i);
+        if (!buf[i]) break;
+    }
+    buf[i] = 0;
+    if (!strstr(buf, w)) {
+        return;
+    }
+    done = 1;
+    for (i = 0; i + n < 0x800000 && hits < 64; i++) {
+        for (k = 0; k < n && rd8(rdram, 0x80000000u + i + k) == (uint8_t)w[k]; k++) {
+        }
+        if (k == n) {
+            begin("scan");
+            fprintf(g_log, ",\"at\":\"%#x\",\"before\":\"", 0x80000000u + i);
+            for (k = i >= 16 ? i - 16 : 0; k < i + n + 4; k++) {
+                fprintf(g_log, "%02x", rd8(rdram, 0x80000000u + k));
+            }
+            fputs("\"", g_log);
+            end();
+            hits++;
+        }
+    }
+}
+
 EXPORT void TlogText(uint8_t *rdram, recomp_context *ctx) {
     int32_t win = (int32_t)ctx->r[4], slot = (int32_t)ctx->r[5];
     uint32_t a = (uint32_t)ctx->r[6];
@@ -337,9 +373,10 @@ EXPORT void TlogText(uint8_t *rdram, recomp_context *ctx) {
         return;
     }
     begin("text");
-    fprintf(g_log, ",\"win\":%d,\"slot\":%d", win, slot);
+    fprintf(g_log, ",\"win\":%d,\"slot\":%d,\"addr\":\"%#x\"", win, slot, a);
     put_text(rdram, a, "text");
     end();
+    scan_memory(rdram, a);
 }
 
 // TlogPlayers(address of 4 x {chr, cpu, costume, group} words, address of the costume names (4 x char*, 0 = none)).
@@ -370,8 +407,10 @@ EXPORT void TlogPlayers(uint8_t *rdram, recomp_context *ctx) {
 
 // TlogConfig(address of TestConfig in the mod's memory): fills it from config.txt. Returns 1 if a config was read.
 // Layout (u32 words): 0 valid, 1 minigame count, 2..65 minigames, 66..69 chr, 70..73 cpu, 74 cpu level,
-// 75..78 costume wanted (-1 none), 79 board, 80 turns, 81 flags (bit 0 = fast text).
-#define CFG_WORDS 82
+// 75..78 costume wanted (-1 none), 79 board, 80 turns, 81 flags (bit 0 = fast text), 82 seed (0 = the game's own),
+// 83 items (1 = at each turn start that player's slot 1 gets the next item, 0-18 in turn), 84 coins (each
+// turn start tops every player up to at least this many; 0 = off). Words 82-84 are test-only event helpers.
+#define CFG_WORDS 85
 EXPORT void TlogConfig(uint8_t *rdram, recomp_context *ctx) {
     uint32_t a = (uint32_t)ctx->r[4];
     int32_t cfg[CFG_WORDS];
@@ -412,9 +451,12 @@ EXPORT void TlogConfig(uint8_t *rdram, recomp_context *ctx) {
         else if (!strcmp(line, "board")) { base = 79; max = 1; }
         else if (!strcmp(line, "turns")) { base = 80; max = 1; }
         else if (!strcmp(line, "flags")) { base = 81; max = 1; }
+        else if (!strcmp(line, "seed")) { base = 82; max = 1; }
+        else if (!strcmp(line, "items")) { base = 83; max = 1; }
+        else if (!strcmp(line, "coins")) { base = 84; max = 1; }
         else continue;
         for (tok = strtok(v, ", \t\r\n"); tok && n < max; tok = strtok(NULL, ", \t\r\n")) {
-            cfg[base + n++] = (int32_t)strtol(tok, NULL, 0);
+            cfg[base + n++] = (int32_t)strtoul(tok, NULL, 0);
         }
         if (base == 2) {
             cfg[1] = n;
@@ -426,7 +468,7 @@ EXPORT void TlogConfig(uint8_t *rdram, recomp_context *ctx) {
         *(uint32_t *)(rdram + (a - 0x80000000u) + 4 * i) = (uint32_t)cfg[i];
     }
     begin("config");
-    fprintf(g_log, ",\"minigames\":%d", cfg[1]);
+    fprintf(g_log, ",\"minigames\":%d,\"seed\":%u,\"items\":%d,\"coins\":%d", cfg[1], (unsigned)cfg[82], cfg[83], cfg[84]);
     end();
     ctx->r[2] = 1;
 }

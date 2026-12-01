@@ -11,7 +11,7 @@ Prints the first difference per minigame, a summary line, and the real time each
 import glob, json, os, sys
 
 KEYS = {'ovl_call', 'ovl_goto', 'ovl_return', 'running', 'players', 'text', 'note', 'done'}
-SKIP_FIELDS = {'t', 'f', 'text_raw', 'pid'}
+SKIP_FIELDS = {'t', 'f', 'text_raw', 'pid', 'addr'}
 
 
 def load(path):

@@ -11,6 +11,11 @@ Rules ("the base character leaked" = something of the character Toad borrows sho
   base-name    the base's name in text shown on screen
   no-costume   a costume was asked for but no slot wears it
   crash        the game closed without finishing; stuck = no progress for too long (testrun.py)
+Key moments (screenshots only, never a failure; the report's "Key moments" section):
+  voice        a costumed seat's voice line played one of the costume's own clips (which line, which clip)
+  screen       a special board screen started (Chance Time, the Genie lamp, Last 5 Turns, Koopa's event), or with
+               testrun --mg-shots any minigame (pictures a few seconds in)
+  event        a board event's text (Boo, Game Guy, the Koopa Bank, Bowser) or an item's name was shown
 Pictures costume_swap redraws as they load (board panel, portraits, banners, rules-screen stars, Chance Time faces)
 load as the base's file and are not flagged. Only folder/file and sound numbers here, nothing from the ROM.
 """
@@ -44,23 +49,67 @@ KNOWN = {b: {} for b in BASES}
 for d, files, what in [(0x22, (0x010, 0x00D, 0x012), "Hand, Line and Sinker fish"),
                        (0x25, (0x008, 0x005, 0x00A), "Boulder Ball ball"),
                        (0x38, (0x010, 0x00D, 0x012), "Aces High plane"),
-                       (0x44, (0x00D, 0x00A, 0x00F), "boat (Dizzy Dinghies / Water Whirled)"),
+                       (0x44, (0x00D, 0x00A, 0x00F), "Water Whirled boat"),
                        (0x4D, (0x005, 0x002, 0x00C), "Rockin' Raceway horse rider")]:
     for b, f in zip(BASES, files):
         KNOWN[b][_f(d, f)] = what
+# Minigames with a known costume problem the file log can't show (list number -> what), reported as known issues.
+KNOWN_MG = {0x47: "Dizzy Dinghies: a costumed player's boat shows the boat's built-in Mario rider (the costume model "
+                  "loads but isn't attached) and the HUD shows the base's face (found 2026-11-30)"}
 # The base's voice clips (sample numbers, CLAUDE.md Milestone 5 step 1).
 VOICE = {4: set(range(0x101, 0x108)) | {0x128, 0x12E}, 1: set(range(0xEB, 0xF2)) | {0x126, 0x12C},
          6: set(range(0x108, 0x10F)) | {0x129, 0x12F}}
+# Key moments. The costumes' own voice clips (sample -> name; the user named them) and the voice lines that play
+# them (CLAUDE.md Milestone 5 step 1).
+COSTUME_CLIPS = {0x115: 'Yeah!', 0x116: 'Ya ho!', 0x117: 'Wowowowo!', 0x118: 'Okay!'}
+VOICE_LINES = {0x274: 'dice hit', 0x27D: 'dice hit (2)', 0x28F: 'win cheer', 0x286: '"A...Jump" / action',
+               0x26B: 'Chance Time reaction', 0x2AB: 'hit reaction', 0x262: 'story line 0x262',
+               0x2B4: 'line 0x2B4', 0x2BD: 'story line 0x2BD', 0x2C6: 'story line 0x2C6', 0x1F: 'minigame shout',
+               0x28: 'minigame grunt'}
+# Screens worth pictures (overlay -> name, delays in game seconds after it starts).
+KEY_SCREENS = {0x6A: ('Chance Time', (4, 8, 12, 16, 20)), 0x52: ('Genie / Magic Lamp', (3, 7)),
+               0x51: ('Last 5 Turns event', (4, 10)), 0x50: ("Koopa's event", (4, 10))}
+ITEMS = ['Mushroom', 'Skeleton Key', 'Poison Mushroom', 'Reverse Mushroom', 'Cellular Shopper', 'Warp Block',
+         'Plunder Chest', 'Bowser Phone', 'Duel Glove', 'Lucky Lamp', 'Golden Mushroom', 'Boo Bell', 'Boo Repellent',
+         'Bowser Suit', 'Magic Lamp', 'Koopa Kard', 'Barter Box', 'Lucky Charm', 'Wacky Watch']
+# Board event words in text (checked after the item names are taken out, so "Boo Bell" isn't Boo).
+EVENT_WORDS = [('Boo', r'\bBoo\b'), ('Game Guy', r'Game\s*Guy'), ('Koopa Bank', r'\bBank\b'),
+               ('Bowser', r'\bBowser\b'), ('Star (Toad / Baby Bowser)', r'\bstar\b.*\bcoins\b')]
+KEY_TEXT_DELAY = 1.0
+KEY_VOICE_DELAY = 0.3
+
+
+def voice_line(se):
+    """(line block, chr) for a sound number inside a per-character voice block, or (None, None)."""
+    for b in VOICE_LINES:
+        if b + 1 <= se <= b + 8:
+            return b, se - b - 1
+    return None, None
+
+
 # Text that may mention a base by name without being about the player (board names etc.).
-NAME_OK = [r"Waluigi'?s Island"]
+NAME_OK = [r"Waluigi'?s Island", r"color is\s+Wario"]  # a board; MPIQ's quiz question (sentences stay as written)
+
+
+def mg_ovl(n):
+    """The overlay a minigame-list number runs. The game's list (GwSystem +0x10, D_800A6D44_main) has an entry for
+    Chance Time at 0x41 (no overlay of its own), so from 0x42 on the list number is the overlay + 1: 0x42 Stardust
+    Battle (overlay 0x41), 0x43-0x46 Game Guy's four games, 0x47 Dizzy Dinghies (overlay 0x46). Seen 2026-11-30: the
+    board picked 0x46 and Game Guy's Sweet Surprise (overlay 0x45) ran."""
+    return n if n <= 0x40 else None if n == 0x41 else n - 1
 
 
 def mg_name(n):
-    return OVL[n].replace('_', ' ').title() if 0 < n < len(OVL) else 'overlay %#x' % n
+    if n == 0x41:
+        return 'Chance Time (list entry, not a minigame)'
+    o = mg_ovl(n)
+    return OVL[o].replace('_', ' ').title() if o and 0 < o < len(OVL) else 'minigame %#x' % n
 
 
 class Checker:
     """Feed events in order; collects scenarios (one per minigame, or 'board') and their flags."""
+
+    mg_shots = ()  # testrun --mg-shots: pictures of every minigame this many game seconds after it starts
 
     def __init__(self, expect_costumes=None):
         self.expect = [c for c in (expect_costumes or []) if c is not None and c >= 0]
@@ -76,7 +125,7 @@ class Checker:
         self.cur = {'key': key, 'title': title, 'flags': [], 'lines': [], 'status': 'pass', 'players': None}
         self.scen.append(self.cur)
 
-    def flag(self, rule, msg, ev, severity='fail'):
+    def flag(self, rule, msg, ev, severity='fail', delays=None):
         k = (self.cur['key'], rule, msg)
         if k in self.seen:
             for f in self.cur['flags']:
@@ -85,7 +134,7 @@ class Checker:
             return None
         self.seen.add(k)
         f = {'rule': rule, 'msg': msg, 'severity': severity, 'count': 1, 'event': ev,
-             'context': list(self.cur['lines'][-6:]), 'shot': None}
+             'context': list(self.cur['lines'][-6:]), 'shot': None, 'shots': [], 'delays': delays}
         self.cur['flags'].append(f)
         if severity == 'fail' and self.cur['status'] != 'crash':
             self.cur['status'] = 'flagged'
@@ -102,12 +151,26 @@ class Checker:
             o = ev.get('ovl', 0)
             if 0x01 <= o <= 0x46:
                 # Named by the minigame-table index (GwSystem +0x10), which is what the test lists use: it equals
-                # the overlay up to 0x40, but index 0x42-0x45 (Game Guy's games) run overlays 0x41-0x44.
+                # the overlay up to 0x40; from 0x42 on it is the overlay + 1 (mg_ovl).
                 m = ev.get('mg') or o
                 self.start('mg%02x' % m, '%02X %s' % (m, mg_name(m)))
+                if m in KNOWN_MG:
+                    self.pending_known = KNOWN_MG[m]
+                if self.mg_shots:
+                    f = self.flag('screen', 'in the minigame', ev, 'key', self.mg_shots)
+                    f and new.append(f)
             elif 0x48 <= o <= 0x4D and self.cur['key'] != 'board':  # a board overlay
                 self.start('board', 'Board')
         self.cur['lines'].append(line)
+        if e == 'running' and ev.get('ovl') in KEY_SCREENS:
+            name, delays = KEY_SCREENS[ev['ovl']]
+            f = self.flag('screen', name, ev, 'key', delays)
+            f and new.append(f)
+        if e == 'players' and getattr(self, 'pending_known', None):
+            if any(p.get('costume', -1) >= 0 for p in ev['p']):
+                f = self.flag('known-issue', self.pending_known, ev, 'known')
+                f and new.append(f)
+            self.pending_known = None
         if e == 'players':
             self.players = ev['p']
             self.costumed = {}
@@ -135,6 +198,11 @@ class Checker:
                 f and new.append(f)
         elif e == 'sound' and 'sample' in ev:
             s = int(ev['sample'], 16)
+            blk, c = voice_line(int(ev['se'], 16) if isinstance(ev.get('se'), str) else ev.get('se', 0))
+            if s in COSTUME_CLIPS and blk is not None and c in self.costumed:
+                f = self.flag('voice', "%s's %s played %s (clip %#x) in %s's seat" % (
+                    self.costumed[c], VOICE_LINES[blk], COSTUME_CLIPS[s], s, CHR[c]), ev, 'key', (KEY_VOICE_DELAY,))
+                f and new.append(f)
             for b, cname in self.costumed.items():
                 if s in VOICE.get(b, ()):
                     f = self.flag('base-voice', "%s's voice (sound %s, clip %s) while %s wears the slot"
@@ -142,6 +210,16 @@ class Checker:
                     f and new.append(f)
         elif e == 'text' and ev.get('text'):
             t = ev['text']
+            rest = t if self.cur['key'] == 'board' else ''  # board events only (rules screens name Boo, Bowser...)
+            for it in sorted(ITEMS, key=len, reverse=True):
+                if re.search(re.escape(it), rest, re.I):
+                    rest = re.sub(re.escape(it), ' ', rest, flags=re.I)
+                    f = self.flag('event', 'item: ' + it, ev, 'key', (KEY_TEXT_DELAY,))
+                    f and new.append(f)
+            for name, pat in EVENT_WORDS:
+                if re.search(pat, rest, re.I | re.S):
+                    f = self.flag('event', name, ev, 'key', (KEY_TEXT_DELAY,))
+                    f and new.append(f)
             for pat in NAME_OK:
                 t = re.sub(pat, '', t, flags=re.I)
             for b, cname in self.costumed.items():
@@ -227,12 +305,23 @@ white-space:nowrap}
 .flag{margin:10px 0 0}.flag b{font-weight:600}
 .shot{display:block;max-width:100%;width:560px;border-radius:6px;margin:8px 0}.thumb{width:240px}
 pre{white-space:pre-wrap;word-break:break-word;font-size:12px;margin:6px 0 0;color:var(--mute)}
-.passed{display:flex;flex-wrap:wrap;gap:6px}
+.passed{display:flex;flex-wrap:wrap;gap:6px}.shots{display:flex;flex-wrap:wrap;gap:8px}.shots .shot{margin:4px 0}
 .passed span{background:var(--card);border-radius:6px;padding:3px 8px;font-size:13px}
 details summary{cursor:pointer}a{color:inherit}
 """
 STATUS_NAMES = {'crash': 'crashed or stuck', 'flagged': 'flagged', 'notrun': 'not run', 'known': 'known issue only',
                 'pass': 'passed', 'skipped': "can't test here"}
+
+
+def _key_card(label, s, f):
+    shots = f.get('shots') or ([f['shot']] if f.get('shot') else [])
+    imgs = ''.join('<a href="%s"><img class="shot thumb" src="%s" loading="lazy" alt="screenshot"></a>' % (
+        html.escape(x), html.escape(x)) for x in shots)
+    return ('<div class="card"><h3>%s<small>%s &middot; %s%s</small></h3>%s<div class="shots">%s</div>'
+            '<details><summary class="mute">log line</summary><pre>%s</pre></details></div>') % (
+        html.escape(f['msg']), html.escape(s['title']), html.escape(label),
+        ' &middot; %d times' % f['count'] if f['count'] > 1 else '', '', imgs or '<span class="mute">no picture</span>',
+        html.escape(describe(f['event'])))
 
 
 def _card(label, s, big):
@@ -243,6 +332,8 @@ def _card(label, s, big):
     elif s['status'] == 'skipped':
         h.append('<div class="mute">Not played: %s</div>' % html.escape(s.get('why', '')))
     for f in s['flags']:
+        if f['severity'] == 'key':
+            continue
         img = ''
         if f.get('shot'):
             img = '<a href="%s"><img class="shot%s" src="%s" loading="lazy" alt="screenshot"></a>' % (
@@ -279,6 +370,8 @@ def write_report(path, checkers, info, planned=None, links=None, reasons=None):
             scen.append(('', {'key': 'mg%02x' % m, 'title': '%02X %s' % (m, mg_name(m)),
                               'status': 'skipped' if why else 'notrun', 'why': why, 'flags': [], 'players': None}))
 
+    keys = [(l, s, f) for l, s in scen for f in s['flags'] if f['severity'] == 'key']
+
     def order(item):
         k = item[1]['key']
         return -1 if k == 'boot' else int(k[2:], 16) if k.startswith('mg') else 999
@@ -311,6 +404,10 @@ def write_report(path, checkers, info, planned=None, links=None, reasons=None):
     if skipped:
         out.append("<h2>Can't test here</h2>")
         out += [_card(l, s, False) for l, s in skipped]
+    if keys:
+        out.append('<h2>Key moments</h2><div class="mute">Not problems: pictures of moments worth seeing (a costume\'s '
+                   'voice playing, special screens, board events and items). Click a picture for full size.</div>')
+        out += [_key_card(l, s, f) for l, s, f in keys]
     passed = [s for _, s in scen if s['status'] == 'pass']
     if passed:
         out.append('<h2>Passed</h2><div class="passed">%s</div>' % ''.join(
