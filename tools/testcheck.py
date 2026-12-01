@@ -61,7 +61,7 @@ VOICE = {4: set(range(0x101, 0x108)) | {0x128, 0x12E}, 1: set(range(0xEB, 0xF2))
          6: set(range(0x108, 0x10F)) | {0x129, 0x12F}}
 # Key moments. Names of costumes' own voice clips the user named (sample -> name; others show as 'clip 0x...'), and
 # the voice lines that play them (CLAUDE.md Milestone 5 step 1).
-COSTUME_CLIPS = {0x115: 'Yeah!', 0x116: 'Ya ho!', 0x117: 'Wowowowo!', 0x118: 'Okay!'}
+COSTUME_CLIPS = {0x115: 'Yeah!', 0x116: 'Ya ho!', 0x117: 'Wowowowo!', 0x118: 'Okay!', 0x11D: 'Koopa Kid growl'}
 # costume_swap's VOICE_SILENT points a line at sound 0x1F, whose sample 0x147 is all zeros (checked 2026-12-01):
 # silence as set, not a voice clip, so no key moment.
 SILENT_SAMPLE = 0x147
