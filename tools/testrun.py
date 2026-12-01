@@ -5,6 +5,7 @@ python -I testrun.py [--minigames all|01,02,...] [--chars 4,0,1,2] [--costumes 0
                      [--shot-delay SECS=4]  (a flagged moment's screenshot is taken this long after the flag)
                      [--speed K=1]  (fast-forward: the game's clock runs K times faster, see test_log.c speed_install)
                      [--parallel N=1]  (N game copies at once, copy0..copyN-1 next to --copy; the list is dealt out)
+                     [--record] [--replay RUN_DIR|FILE] [--fake-pad]  (record / replay inputs, see below)
 
 - Runs in its own portable test copy of the game (default D:\\Projects\\mp3-test\\copy0; made on first use or with
   --refresh, like np_testcopy.py), with exactly these mods on: unlock_all (installed), costume_swap, test_log and
@@ -31,6 +32,19 @@ import testcheck
 from np_testcopy import PROGRAM, SETTINGS, SETTING_DIRS, GAME_DIR, APPDATA, copy_any
 
 EXE = 'MarioParty3Recompiled.exe'
+# Record / replay (step 7): the netplay mod makes the game deterministic and owns the input point, so both go
+# through it. --record saves each launch's inputs + seed to run-NN/inputs.rec; --replay plays one back (a file, or a
+# run folder: its run-01/inputs.rec). --fake-pad = player 1 is a person whose controller plays a fixed pattern
+# (MP3NET_FAKE_PAD), so a recording has real inputs in it. These runs are one copy, one launch.
+RECORD = '--record' in sys.argv
+REPLAY = sys.argv[sys.argv.index('--replay') + 1] if '--replay' in sys.argv else None
+if REPLAY and os.path.isdir(REPLAY):
+    REPLAY = os.path.join(REPLAY, 'run-01', 'inputs.rec')
+FAKE_PAD = '--fake-pad' in sys.argv
+NETPLAY_MODS = [
+    (os.path.join(REPO, 'mods', 'netplay', 'build', 'mp3_netplay.nrm'), 'mp3_netplay'),
+    (os.path.join(REPO, 'mods', 'netplay', 'build', 'mp3_netplay.dll'), None),
+]
 MODS = [  # (source file, mod id or None for a DLL)
     (os.path.join(APPDATA, 'mods', 'mp3_unlock_all.nrm'), 'mp3_unlock_all'),
     (os.path.join(REPO, 'mods', 'costume_swap', 'build', 'mp3_costume_swap.nrm'), 'mp3_costume_swap'),
@@ -69,7 +83,7 @@ def prepare_copy(dest, refresh):
     for f in os.listdir(md):  # only our test mods in a test copy
         os.remove(os.path.join(md, f))
     ids = []
-    for src, mid in MODS:
+    for src, mid in MODS + (NETPLAY_MODS if RECORD or REPLAY else []):
         shutil.copy2(src, md)
         if mid:
             ids.append(mid)
@@ -104,6 +118,15 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say, tag=''):
     ev_path = os.path.join(run_dir, 'events.jsonl')
     open(ev_path, 'w').close()
     env = dict(os.environ, MP3TEST_DIR=os.path.abspath(run_dir), MP3TEST_SPEED=str(SPEED))
+    if RECORD or REPLAY:
+        env['MP3NET_LOG'] = os.path.abspath(run_dir)
+        env['MP3NET_NOISE'] = os.path.join(REPO, 'mods', 'netplay', 'noise.txt')
+    if RECORD:
+        env['MP3NET_RECORD'] = os.path.join(os.path.abspath(run_dir), 'inputs.rec')
+    if REPLAY:
+        env['MP3NET_REPLAY'] = os.path.abspath(REPLAY)
+    if FAKE_PAD and not REPLAY:
+        env['MP3NET_FAKE_PAD'] = '2'  # pattern + Start on the rules screen
     gamelog = open(os.path.join(run_dir, 'game.log'), 'w')
     proc = subprocess.Popen([os.path.join(copy, EXE), '--boot', '--window', '640x480'], cwd=copy, stdout=gamelog,
                             stderr=subprocess.STDOUT, env=env)
@@ -191,7 +214,7 @@ def run_lane(copy, out, shots, mgs, opts, per_game, say, tag, results):
         say('run %d: %s' % (k, ' '.join('%02X' % x for x in todo) or 'board'))
         rest = run_once(copy, os.path.join(out, '%srun-%02d' % (tag and tag + '-', k)), shots, todo, opts, ch,
                         per_game, say, tag)
-        if not rest or rest == todo or k >= 60:  # finished, or no minigame got started this time
+        if not rest or rest == todo or k >= 60 or RECORD or REPLAY:  # finished, no progress, or a recording
             return k
         todo = rest
 
@@ -209,6 +232,11 @@ def main():
     per_game = float(arg('--per-game', '240'))  # game seconds
     copy = arg('--copy', r'D:\Projects\mp3-test\copy0')
     lanes = max(1, int(arg('--parallel', '1')))
+    if RECORD or REPLAY:
+        lanes = 1  # a recording is one game from start to end
+    if FAKE_PAD or REPLAY:
+        c = opts['cpu'].split(',')
+        opts['cpu'] = ','.join(['0'] + c[1:])  # player 1 is the person (the recorded / fake controller)
     if not mgs:
         lanes = 1  # a board game can't be split
     out = arg('--out', os.path.join(r'D:\Projects\mp3-crashes', 'test-' + time.strftime('%Y%m%d-%H%M%S')))

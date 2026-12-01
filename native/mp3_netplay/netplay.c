@@ -14,8 +14,15 @@
 //                   finished frame N, then compares fingerprints. At the first difference every copy saves its RDRAM
 //                   at that same frame (autopsy-fN-seatS.bin) and a report (autopsy-seatS.txt).
 //   MP3NET_DUMP_AT  also save RDRAM at this frame (any mode).
-//   MP3NET_FAKE_PAD 1: this copy's controller 1 plays itself on a fixed pattern (A and B taps, stick left/right),
+//   MP3NET_FAKE_PAD 1: this copy's controller 1 plays itself on a fixed pattern (A and B taps, stick left/right);
+//                   2: the same plus Start taps on the minigame rules screen (tools/testrun.py --fake-pad),
 //                   for testing input without a person.
+//   MP3NET_RECORD   a file: record the run. Every frame, the agreed packet (the same one netplay copies agree on:
+//                   flags + 4 controller ports) and the random seed are written (see RecFrame).
+//   MP3NET_REPLAY   a file made by MP3NET_RECORD: play it back. Each frame uses the recorded flags and controllers
+//                   instead of this PC's (pair mode and the fake pad are off) and checks the random seed; the seed is
+//                   set from the recording at frame 0 and the first frame it differs is written to replay.txt in
+//                   MP3NET_LOG. When the recording ends, the game goes on with this PC's controllers.
 //
 // Controllers: the mod passes this PC's readings of its 4 controller ports (a1) and gets back the agreed readings
 // (a2). Pair mode: seat N's controller 1 is player N's port on every copy; ports with no seat have no controller.
@@ -92,6 +99,17 @@ static uint32_t g_dump_at = 0xFFFFFFFFu;
 static int g_fake_pad;
 static int g_dumped;
 static uint32_t g_mismatches;
+
+// ---- Record / replay: "MP3REC1\0", then one RecFrame per game frame ----
+typedef struct {
+    uint32_t frame, rnd_seed, flags;
+    uint32_t pads[PAD_WORDS];
+} RecFrame;
+static FILE* g_rec_out;
+static RecFrame* g_play;
+static uint32_t g_play_n;
+static int g_play_bad = -1;  // first frame whose seed differed, -1 = none
+static FILE* g_play_report;
 static uint8_t g_seen[BUCKETS];  // buckets that have differed before
 static int g_new_bucket;         // set by compare_all: a bucket differs for the first time
 static int g_dumps;              // RDRAM files saved by pair mode
@@ -197,7 +215,31 @@ static void setup(void) {
     if (GetEnvironmentVariableA("MP3NET_SEAT", buf, sizeof buf)) g_seat = atoi(buf) & 3;
     if (GetEnvironmentVariableA("MP3NET_SEATS", buf, sizeof buf)) g_seats = atoi(buf);
     if (g_seats < 2 || g_seats > MAX_SEATS) g_seats = 2;
-    if (GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
+    if (GetEnvironmentVariableA("MP3NET_RECORD", buf, sizeof buf)) {
+        g_rec_out = fopen(buf, "wb");
+        if (g_rec_out) fwrite("MP3REC1\0", 1, 8, g_rec_out);
+    }
+    if (GetEnvironmentVariableA("MP3NET_REPLAY", buf, sizeof buf)) {
+        FILE* f = fopen(buf, "rb");
+        char magic[8];
+        snprintf(path, sizeof path, "%s\\replay.txt", g_dir);
+        g_play_report = fopen(path, "w");
+        if (f && fread(magic, 1, 8, f) == 8 && memcmp(magic, "MP3REC1\0", 8) == 0) {
+            fseek(f, 0, SEEK_END);
+            long len = ftell(f) - 8;
+            fseek(f, 8, SEEK_SET);
+            g_play_n = (uint32_t)(len / (long)sizeof(RecFrame));
+            g_play = (RecFrame*)malloc(g_play_n * sizeof(RecFrame) + 1);
+            if (g_play) g_play_n = (uint32_t)fread(g_play, sizeof(RecFrame), g_play_n, f);
+        }
+        if (f) fclose(f);
+        if (g_play_report) {
+            fprintf(g_play_report, "replay %s: %u frames\n", buf, g_play ? g_play_n : 0);
+            fflush(g_play_report);
+        }
+        g_fake_pad = 0;  // the recording's controllers, nothing else
+    }
+    if (!g_play && GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
         char name[MAX_PATH];
         snprintf(name, sizeof name, "Local\\mp3net_%s", buf);
         HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(Shared), name);
@@ -315,9 +357,19 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     uint32_t local = (uint32_t)ctx->r[4], agreed = local;
     uint32_t* pads_in = (uint32_t*)(rdram + ((uint32_t)ctx->r[5] - 0x80000000u));
     uint32_t* pads_out = (uint32_t*)(rdram + ((uint32_t)ctx->r[6] - 0x80000000u));
-    if (g_frame == 0) setup();
+    if (g_frame == 0) {
+        setup();
+        if (g_play && g_play_n && rd32(rdram, A_RND_SEED) != g_play[0].rnd_seed) {  // start from the recorded seed
+            *(uint32_t*)(rdram + (A_RND_SEED - 0x80000000u)) = g_play[0].rnd_seed;
+            if (g_play_report) fprintf(g_play_report, "frame 0: seed set from the recording\n");
+        }
+    }
     if (g_fake_pad) {
-        for (int k = 0; k < NP_READS; k++) pads_in[0 * NP_READS + k] = fake_read(g_frame);
+        uint32_t rd = fake_read(g_frame);
+        // Mode 2 (test runs with a person in seat 1): also taps Start on the minigame rules screen (overlay 0x70),
+        // which waits for a person to press it. Mode 1 is unchanged (the netplay tests use it).
+        if (g_fake_pad == 2 && rd32(rdram, A_OMOVL) == 0x70 && g_frame % 60 < 2) rd |= 0x1000u << 16;
+        for (int k = 0; k < NP_READS; k++) pads_in[0 * NP_READS + k] = rd;
         pads_in[PAD_ERR(0)] = 0;
     }
     DigestRecord* r = &g_rec;
@@ -338,10 +390,36 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         if ((g_frame & 31) == 0) fflush(g_log);
     }
     if (r->frame == g_dump_at) save_rdram(rdram, "MP3NET_DUMP_AT");
-    if (g_shared && !g_pair_dead) {
+    if (g_play && r->frame < g_play_n) {  // replay: the recorded packet
+        const RecFrame* p = &g_play[r->frame];
+        if (p->rnd_seed != r->rnd_seed && g_play_bad < 0) {
+            g_play_bad = (int)r->frame;
+            if (g_play_report) {
+                fprintf(g_play_report, "frame %u: DIFFERENT random seed %08x (recorded %08x)\n", r->frame, r->rnd_seed,
+                        p->rnd_seed);
+                fflush(g_play_report);
+            }
+        }
+        agreed = p->flags;
+        memcpy(pads_out, p->pads, PAD_WORDS * 4);
+        if (r->frame + 1 == g_play_n && g_play_report) {
+            fprintf(g_play_report, "frame %u: recording ended; seed %s\n", r->frame,
+                    g_play_bad < 0 ? "matched on every frame" : "differed (see above)");
+            fflush(g_play_report);
+        }
+    } else if (g_shared && !g_pair_dead) {
         agreed = pair_step(rdram, local, pads_in, pads_out);
     } else {
         memcpy(pads_out, pads_in, PAD_WORDS * 4);  // on its own: this PC's controllers as they are
+    }
+    if (g_rec_out) {  // what this frame ran with (agreed, so a netplay seat records the shared run)
+        RecFrame rf;
+        rf.frame = r->frame;
+        rf.rnd_seed = r->rnd_seed;
+        rf.flags = agreed;
+        memcpy(rf.pads, pads_out, PAD_WORDS * 4);
+        fwrite(&rf, sizeof rf, 1, g_rec_out);
+        if ((g_frame & 31) == 0) fflush(g_rec_out);
     }
     ctx->r[2] = agreed;
 }
@@ -350,6 +428,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)inst; (void)reserved;
     if (reason == DLL_PROCESS_DETACH) {
         if (g_log) fclose(g_log);
+        if (g_rec_out) fclose(g_rec_out);
+        if (g_play_report) {
+            fprintf(g_play_report, "end: %u frames played, recording had %u\n", g_frame, g_play_n);
+            fclose(g_play_report);
+        }
+        g_rec_out = g_play_report = NULL;
         if (g_report) {
             fprintf(g_report, "end: %u frames, %u different\n", g_frame, g_mismatches);
             fclose(g_report);

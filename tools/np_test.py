@@ -7,6 +7,10 @@ python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--ou
 controller is player N on every copy.
 --mods a,b: exactly these mods on (plus mp3_netplay); default: watch.py's usual set (unlock_all, costume_swap,
 quick_start_watch) plus mp3_netplay.
+--record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
+frame); the report checks that all seats' recordings are the same.
+--replay FILE: no pairing; one copy (A) plays FILE back (MP3NET_REPLAY) for SECONDS, into DIR\\replay. Compare its
+digest with the recording run's: tools/digest_cmp.py.
 
 1. --build: rebuilds mods/netplay (mod + DLL).
 2. Makes or refreshes the portable test copies D:\\Projects\\mp3-netplay-test\\A, B, ... (tools/np_testcopy.py).
@@ -18,7 +22,7 @@ quick_start_watch) plus mp3_netplay.
 Output: DIR (default D:\\Projects\\mp3-crashes\\nptest-<time>)\\seat0, seat1, ... and report.txt. Holds game memory and
 screenshots: never in git.
 """
-import glob, os, re, subprocess, sys, time
+import glob, json, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -57,14 +61,37 @@ def main():
         extra = ['--mods-only'] if os.path.exists(os.path.join(c, 'MarioParty3Recompiled.exe')) else []
         subprocess.run([sys.executable, '-I', os.path.join(HERE, 'np_testcopy.py'), c] + extra, check=True,
                        capture_output=True)
+    for c in copies:  # test copies play muted (the user's ask); the fingerprints don't include the sound output
+        sp = os.path.join(c, 'sound.json')
+        if os.path.exists(sp):
+            snd = json.load(open(sp))
+            snd['main_volume'] = 0
+            json.dump(snd, open(sp, 'w'), indent=4)
     pair = 'nptest%d' % os.getpid()
     procs = []
+    if '--replay' in args:
+        rec = os.path.abspath(args[args.index('--replay') + 1])
+        d = os.path.join(out, 'replay')
+        os.makedirs(d, exist_ok=True)
+        env = dict(os.environ, MP3NET_REPLAY=rec, MP3NET_LOG=os.path.abspath(d))
+        if '--no-noise' not in args and os.path.exists(NOISE):
+            env['MP3NET_NOISE'] = NOISE
+        say('replaying %s in copy %s for %s s ...' % (rec, copies[0], secs))
+        subprocess.run([sys.executable, '-I', os.path.join(HERE, 'watch.py'), secs, '--every', every, '--game-dir',
+                        copies[0], '--out', d] + mods, env=env, stdout=open(os.path.join(out, 'replay.log'), 'w'),
+                       stderr=subprocess.STDOUT)
+        rt = os.path.join(d, 'replay.txt')
+        for line in (open(rt).read().splitlines() if os.path.exists(rt) else ['no replay.txt (did the game start?)']):
+            say('   ', line)
+        return
     for s, c in enumerate(copies):
         d = os.path.join(out, 'seat%d' % s)
         os.makedirs(d, exist_ok=True)
         env = dict(os.environ, MP3NET_PAIR=pair, MP3NET_SEAT=str(s), MP3NET_SEATS=str(seats))
         if str(s) in fake:
             env['MP3NET_FAKE_PAD'] = '1'
+        if '--record' in args:
+            env['MP3NET_RECORD'] = os.path.join(os.path.abspath(d), 'inputs.rec')
         if '--no-noise' not in args and os.path.exists(NOISE):
             env['MP3NET_NOISE'] = NOISE
         log = open(os.path.join(out, 'seat%d.log' % s), 'w')
@@ -95,6 +122,13 @@ def main():
     if not all(frames):
         say('FAIL: a copy recorded nothing (did the game start? see seatN.log and seatN/game.log)')
         return
+    if '--record' in args:
+        recs = [open(os.path.join(out, 'seat%d' % s, 'inputs.rec'), 'rb').read() for s in range(seats)
+                if os.path.exists(os.path.join(out, 'seat%d' % s, 'inputs.rec'))]
+        n = min(len(r) for r in recs) if recs else 0
+        same = len(recs) == seats and all(r[:n] == recs[0][:n] for r in recs)
+        say('recordings: %d seat(s), %d common frames, %s' % (len(recs), (n - 8) // 60 if n else 0,
+                                                             'identical' if same else 'DIFFERENT'))
     if first is None:
         say('PASS: all copies identical on every compared frame')
         return
