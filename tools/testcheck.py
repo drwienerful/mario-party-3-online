@@ -2,10 +2,10 @@
 
 python -I testcheck.py RUN_DIR [RUN_DIR...] [--out REPORT_DIR]   (re-check finished runs; tools/testrun.py does this live)
 
-Rules ("the base character leaked" = something of the character Toad borrows shows while Toad wears that slot):
+Rules ("the base character leaked" = something of the base character shows while a costume wears its slot):
   base-model   the base's own model (its folder's files 0xA0-0xA2) loaded
   base-file    a per-character file of the base outside its folder that costume_swap swaps for a stand-in
-  known-issue  a per-character minigame model with no Toad version yet (CLAUDE.md Milestone 4 step 1): reported,
+  known-issue  a per-character minigame model with no costume version yet (CLAUDE.md Milestone 4 step 1): reported,
                not counted as a failure
   base-voice   a sound whose sample is one of the base's voice clips
   base-name    the base's name in text shown on screen
@@ -59,8 +59,8 @@ KNOWN_MG = {}  # 0x47 Dizzy Dinghies (rider + HUD face) fixed in costume_swap 0.
 # The base's voice clips (sample numbers, CLAUDE.md Milestone 5 step 1).
 VOICE = {4: set(range(0x101, 0x108)) | {0x128, 0x12E}, 1: set(range(0xEB, 0xF2)) | {0x126, 0x12C},
          6: set(range(0x108, 0x10F)) | {0x129, 0x12F}}
-# Key moments. The costumes' own voice clips (sample -> name; the user named them) and the voice lines that play
-# them (CLAUDE.md Milestone 5 step 1).
+# Key moments. Names of costumes' own voice clips the user named (sample -> name; others show as 'clip 0x...'), and
+# the voice lines that play them (CLAUDE.md Milestone 5 step 1).
 COSTUME_CLIPS = {0x115: 'Yeah!', 0x116: 'Ya ho!', 0x117: 'Wowowowo!', 0x118: 'Okay!'}
 VOICE_LINES = {0x274: 'dice hit', 0x27D: 'dice hit (2)', 0x28F: 'win cheer', 0x286: '"A...Jump" / action',
                0x26B: 'Chance Time reaction', 0x2AB: 'hit reaction', 0x262: 'Genie ride line 1',
@@ -199,9 +199,12 @@ class Checker:
         elif e == 'sound' and 'sample' in ev:
             s = int(ev['sample'], 16)
             blk, c = voice_line(int(ev['se'], 16) if isinstance(ev.get('se'), str) else ev.get('se', 0))
-            if s in COSTUME_CLIPS and blk is not None and c in self.costumed:
-                f = self.flag('voice', "%s's %s played %s (clip %#x) in %s's seat" % (
-                    self.costumed[c], VOICE_LINES[blk], COSTUME_CLIPS[s], s, CHR[c]), ev, 'key', (KEY_VOICE_DELAY,))
+            if blk is not None and c in self.costumed and s not in VOICE.get(c, ()):
+                # Any costume: a voice line in a costumed seat that didn't play the base's clip played the costume's.
+                clip = COSTUME_CLIPS.get(s)
+                f = self.flag('voice', "%s's %s played %s in %s's seat" % (
+                    self.costumed[c], VOICE_LINES[blk], '%s (clip %#x)' % (clip, s) if clip else 'clip %#x' % s,
+                    CHR[c]), ev, 'key', (KEY_VOICE_DELAY,))
                 f and new.append(f)
             for b, cname in self.costumed.items():
                 if s in VOICE.get(b, ()):

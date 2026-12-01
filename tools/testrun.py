@@ -27,7 +27,7 @@ python -I testrun.py [--minigames all|01,02,...] [--chars 4,0,1,2] [--costumes 0
 - --parallel N: N copies at once (own mods.json, saves and logs each), the list dealt out round-robin, one report.
   On this PC (i7-10700, RTX 4070 Super) 3-4 at --speed 16 is the sweet spot (~13-14x real time combined).
 - Output (game screenshots and logs: never git): D:\\Projects\\mp3-crashes\\test-<time>\\ report.html, run-NN\\
-  (config.txt, events.jsonl, game.log), shots\\.
+  (config.txt, events.jsonl, game.log), shots\\, results.json (the report as data, for sweep.py).
 """
 import json, os, shutil, subprocess, sys, threading, time
 
@@ -325,6 +325,10 @@ def main():
     links = [('runner log', 'runner.txt')] + sorted(
         (d + ' events', d + '/events.jsonl') for d in os.listdir(out) if 'run-' in d and os.path.isdir(os.path.join(out, d)))
     testcheck.write_report(rep, checkers, info, planned=planned, links=links, reasons=skipped)
+    # The same results as data (tools/sweep.py merges several runs into one report).
+    json.dump({'info': info, 'opts': opts, 'planned': planned, 'skipped': {'%02x' % k: v for k, v in skipped.items()},
+               'runs': [{'label': l, 'scen': c.scen} for l, c in checkers]},
+              open(os.path.join(out, 'results.json'), 'w'), default=list)
     say('done in %.0f s' % (time.time() - t0))
     say('report:', rep)
 
