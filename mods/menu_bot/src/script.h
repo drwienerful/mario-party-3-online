@@ -77,6 +77,14 @@ static const Step SCRIPT[] = {
     { -1, BTN_START, 13800, 4 }, { -1, BTN_A, 13950, 4 }, { -1, BTN_START, 14100, 4 }, { -1, BTN_A, 14250, 4 },
     { -1, BTN_START, 14400, 4 }, { -1, BTN_A, 14550, 4 }, { -1, BTN_START, 14700, 4 }, { -1, BTN_A, 14850, 4 },
     { -1, BTN_START, 15000, 4 }, { -1, BTN_A, 15150, 4 }, { -1, BTN_START, 15300, 4 }, { -1, BTN_A, 15450, 4 },
+#elif MB_SCRIPT == 10
+    // Koopa Kid step 4: player 1 Wario; the guest page (Toad on Luigi's square, Koopa Kid on Waluigi's), the cursor
+    // rests on each so its description shows, then picks the second; back for Peach and Daisy.
+    { 0x78, STK_DOWN, 1850, 8 }, { 0x78, STK_RIGHT, 1950, 8 }, AS(2100),  // Wario
+    // Grid: top Mario Luigi Peach Daisy, bottom Yoshi Wario DK Waluigi. Toad (Luigi's square), then right, right,
+    // down to Koopa Kid (Waluigi's square), a rest for his description, A at 3550; LATER_AS picks the rest.
+    AS(2400), { 0x78, BTN_Z, 2550, 4 }, { 0x78, STK_RIGHT, 2650, 8 }, { 0x78, STK_RIGHT, 2950, 8 },
+    { 0x78, STK_RIGHT, 3050, 8 }, { 0x78, STK_DOWN, 3150, 8 }, AS(3550),
 #elif MB_SCRIPT == 9
     // Exploring the other setup modes (Toad's remaining work, part 5): A every 150 frames on whatever msetup shows.
     AS(1550), AS(1700), AS(1850), AS(2000), AS(2150), AS(2300), AS(2450), AS(2600), AS(2750), AS(2900), AS(3050),
