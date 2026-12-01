@@ -159,48 +159,165 @@ class Checker:
         return f
 
 
-def write_report(path, checkers, info):
-    """checkers: list of (run label, Checker). Screenshots are paths relative to the report."""
-    rows, counts = [], {'pass': 0, 'known': 0, 'flagged': 0, 'crash': 0}
+def chr_name(c):
+    return CHR[c] if isinstance(c, int) and 0 <= c < len(CHR) else 'chr %s' % c
+
+
+def describe(ev):
+    """One log event as a short readable line (for the report)."""
+    e = ev.get('ev', '?')
+    head = 'frame %6s  ' % ev.get('f', '')
+    if e == 'file':
+        extra = ''
+        if 'chr' in ev:
+            extra = '  (%s %s)' % (chr_name(ev['chr']), ev.get('kind', ''))
+        return head + 'file %s loaded%s' % (ev.get('file', '?'), extra)
+    if e == 'sound':
+        return head + 'sound %s plays sample %s' % (ev.get('se'), ev.get('sample'))
+    if e == 'charfx':
+        return head + 'character sound %s for %s' % (ev.get('se'), chr_name(ev.get('chr')))
+    if e == 'text':
+        return head + 'text in window %s: "%s"' % (ev.get('win'), ev.get('text', '')[:100].replace('\n', ' / '))
+    if e == 'running':
+        mg = ''
+        if 0 < ev.get('ovl', 0) <= 0x46 and ev.get('mg'):
+            mg = ' (minigame %02X %s)' % (ev['mg'], mg_name(ev['mg']))
+        return head + 'screen %02X running%s' % (ev.get('ovl', 0), mg)
+    if e in ('ovl_call', 'ovl_goto'):
+        return head + '%s screen %02X' % ('call' if e == 'ovl_call' else 'go to', ev.get('ovl', 0))
+    if e == 'ovl_return':
+        return head + 'return from screen'
+    if e == 'players':
+        return head + 'players: ' + players_text(ev.get('p', []))
+    if e == 'crash':
+        return 'the game closed or stopped here'
+    return head + json.dumps({k: v for k, v in ev.items() if k not in ('f', 't')})
+
+
+def players_text(ps):
+    out = []
+    for i, p in enumerate(ps or []):
+        who = p.get('name', '?')
+        if p.get('costume', -1) >= 0:
+            who = "%s in %s's seat" % (p.get('costume_name') or 'costume %d' % p['costume'], who)
+        out.append('P%d %s%s' % (i + 1, who, ' (computer)' if p.get('cpu') else ''))
+    return ', '.join(out)
+
+
+REPORT_CSS = """
+:root{--bg:#fff;--fg:#1b1d22;--mute:#636a75;--line:#e2e5ea;--card:#f6f7f9;--pass:#1f8a4c;--known:#a26b00;
+--flag:#c4312b;--crash:#7d2bc4;--notrun:#5b6472}
+@media (prefers-color-scheme:dark){:root{--bg:#15171b;--fg:#e8eaee;--mute:#9aa1ab;--line:#2c3038;--card:#1d2026;
+--pass:#4cc17f;--known:#e0a530;--flag:#f0675f;--crash:#b77cf0;--notrun:#9aa1ab}}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif;margin:0 auto;padding:24px 16px;
+max-width:1100px}
+h1{font-size:22px;margin:0 0 6px}h2{font-size:17px;margin:28px 0 10px}.mute{color:var(--mute)}
+.verdict{font-size:18px;font-weight:600;margin:14px 0 6px}.ok{color:var(--pass)}.bad{color:var(--flag)}
+.chip{display:inline-block;padding:1px 8px;border-radius:10px;font-size:13px;font-weight:600;color:#fff;
+white-space:nowrap}
+.pass{background:var(--pass)}.known{background:var(--known)}.flagged{background:var(--flag)}
+.crash{background:var(--crash)}.notrun,.skipped{background:var(--notrun)}
+.sum{display:flex;flex-wrap:wrap;gap:6px 16px;margin:8px 0}
+.card{background:var(--card);border-radius:8px;padding:12px 14px;margin:10px 0;border-left:4px solid var(--line)}
+.card.flagged{border-left-color:var(--flag)}.card.crash{border-left-color:var(--crash)}
+.card.notrun,.card.skipped{border-left-color:var(--notrun)}.card.known{border-left-color:var(--known)}
+.card h3{font-size:16px;margin:0 0 6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.card h3 small{font-weight:400;font-size:13px;color:var(--mute)}
+.flag{margin:10px 0 0}.flag b{font-weight:600}
+.shot{display:block;max-width:100%;width:560px;border-radius:6px;margin:8px 0}.thumb{width:240px}
+pre{white-space:pre-wrap;word-break:break-word;font-size:12px;margin:6px 0 0;color:var(--mute)}
+.passed{display:flex;flex-wrap:wrap;gap:6px}
+.passed span{background:var(--card);border-radius:6px;padding:3px 8px;font-size:13px}
+details summary{cursor:pointer}a{color:inherit}
+"""
+STATUS_NAMES = {'crash': 'crashed or stuck', 'flagged': 'flagged', 'notrun': 'not run', 'known': 'known issue only',
+                'pass': 'passed', 'skipped': "can't test here"}
+
+
+def _card(label, s, big):
+    h = ['<div class="card %s"><h3><span class="chip %s">%s</span>%s<small>%s</small></h3>' % (
+        s['status'], s['status'], STATUS_NAMES[s['status']], html.escape(s['title']), html.escape(label))]
+    if s['status'] == 'notrun':
+        h.append('<div class="mute">This minigame never started (the run ended or kept failing before it).</div>')
+    elif s['status'] == 'skipped':
+        h.append('<div class="mute">Not played: %s</div>' % html.escape(s.get('why', '')))
+    for f in s['flags']:
+        img = ''
+        if f.get('shot'):
+            img = '<a href="%s"><img class="shot%s" src="%s" loading="lazy" alt="screenshot"></a>' % (
+                html.escape(f['shot']), '' if big else ' thumb', html.escape(f['shot']))
+        lines = []
+        for raw in f['context'][-5:]:
+            try:
+                lines.append(describe(json.loads(raw)))
+            except ValueError:
+                pass
+        lines.append(describe(f['event']) + '   <- flagged')
+        log = '<pre>%s</pre>' % html.escape('\n'.join(lines))
+        what = '<div class="flag"><b>%s</b>%s<br><span class="mute">rule: %s</span></div>' % (
+            html.escape(f['msg']), ' (%d times)' % f['count'] if f['count'] > 1 else '', html.escape(f['rule']))
+        h.append(what + img + (log if big else '<details><summary class="mute">log lines</summary>%s</details>' % log))
+    h.append('</div>')
+    return ''.join(h)
+
+
+def write_report(path, checkers, info, planned=None, links=None, reasons=None):
+    """checkers: list of (run label, Checker); planned: the minigame numbers asked for (ones that never started are
+    listed as 'not run'); links: [(label, relative path)] to raw logs. Screenshot paths are relative to the report.
+    Order: what needs a look (crash, flagged, not run; open, big screenshots), known issues, then the passed list."""
+    scen = []
     for label, ch in checkers:
         for s in ch.scen:
             if s['key'] == 'boot' and not s['flags']:
                 continue
-            counts[s['status']] = counts.get(s['status'], 0) + 1
-            rows.append((label, s))
-    css = """
-:root{--bg:#fff;--fg:#1b1d22;--mute:#636a75;--line:#e2e5ea;--card:#f6f7f9;--pass:#1f8a4c;--known:#a26b00;--flag:#c4312b;--crash:#7d2bc4}
-@media (prefers-color-scheme:dark){:root{--bg:#15171b;--fg:#e8eaee;--mute:#9aa1ab;--line:#2c3038;--card:#1d2026;--pass:#4cc17f;--known:#e0a530;--flag:#f0675f;--crash:#b77cf0}}
-body{background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif;margin:0;padding:24px 16px;max-width:1100px;margin:auto}
-h1{font-size:22px;margin:0 0 4px} .mute{color:var(--mute)} table{border-collapse:collapse;width:100%;margin-top:16px}
-th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
-.chip{display:inline-block;padding:1px 8px;border-radius:10px;font-size:13px;font-weight:600;color:#fff}
-.pass{background:var(--pass)}.known{background:var(--known)}.flagged{background:var(--flag)}.crash{background:var(--crash)}
-.sum span{margin-right:14px} details{margin:6px 0;background:var(--card);border-radius:6px;padding:6px 10px}
-pre{white-space:pre-wrap;font-size:12px;margin:6px 0;color:var(--mute)} img{max-width:320px;border-radius:4px;display:block;margin:6px 0}
-"""
+            scen.append((label, s))
+    started = {s['key'] for _, s in scen}
+    for m in planned or []:
+        if 'mg%02x' % m not in started:
+            why = (reasons or {}).get(m)
+            scen.append(('', {'key': 'mg%02x' % m, 'title': '%02X %s' % (m, mg_name(m)),
+                              'status': 'skipped' if why else 'notrun', 'why': why, 'flags': [], 'players': None}))
+
+    def order(item):
+        k = item[1]['key']
+        return -1 if k == 'boot' else int(k[2:], 16) if k.startswith('mg') else 999
+    scen.sort(key=order)
+    counts = {k: sum(1 for _, s in scen if s['status'] == k) for k in STATUS_NAMES}
+    bad = counts['crash'] + counts['flagged'] + counts['notrun']
+    players = next((s['players'] for _, s in scen if s.get('players')), None)
     out = ['<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">',
-           '<title>Test run report</title><style>%s</style>' % css, '<h1>Test run report</h1>',
-           '<div class="mute">%s</div>' % html.escape(info),
-           '<p class="sum">' + ''.join('<span><span class="chip %s">%s</span> %d</span>' % (k, k, v)
-                                       for k, v in counts.items()) + '</p>',
-           '<table><tr><th>Scenario</th><th>Players</th><th>Result</th><th>Details</th></tr>']
-    for label, s in rows:
-        ps = ''
-        if s['players']:
-            ps = ', '.join(('%s%s' % (p.get('costume_name') + ' on ' if p.get('costume', -1) >= 0 and p.get('costume_name')
-                                       else '', p['name'])) for p in s['players'])
-        det = []
-        for f in s['flags']:
-            img = '<img src="%s">' % html.escape(f['shot']) if f.get('shot') else ''
-            ctx = '\n'.join(f['context'][-4:] + [json.dumps(f['event'])])
-            det.append('<details%s><summary>%s %s%s</summary>%s<pre>%s</pre></details>'
-                       % (' open' if f['severity'] == 'fail' else '', html.escape(f['rule']), html.escape(f['msg']),
-                          ' (x%d)' % f['count'] if f['count'] > 1 else '', img, html.escape(ctx)))
-        out.append('<tr><td>%s<div class="mute">%s</div></td><td>%s</td><td><span class="chip %s">%s</span></td><td>%s</td></tr>'
-                   % (html.escape(s['title']), html.escape(label), html.escape(ps), s['status'], s['status'],
-                      ''.join(det) or '<span class="mute">nothing flagged</span>'))
-    out.append('</table>')
+           '<title>Test run report</title><style>%s</style>' % REPORT_CSS, '<h1>Test run report</h1>',
+           '<div class="mute">%s</div>' % html.escape(info)]
+    if players:
+        out.append('<div>%s</div>' % html.escape(players_text(players)))
+    if bad:
+        out.append('<div class="verdict bad">%d need%s a look</div>' % (bad, 's' if bad == 1 else ''))
+    else:
+        out.append('<div class="verdict ok">Nothing new to look at%s</div>' % (
+            ' (only known issues)' if counts['known'] else ''))
+    out.append('<div class="sum">' + ''.join(
+        '<span><span class="chip %s">%d</span> %s</span>' % (k, v, STATUS_NAMES[k])
+        for k, v in counts.items() if v or k in ('flagged', 'crash')) + '</div>')
+    need = [(l, s) for l, s in scen if s['status'] in ('crash', 'flagged', 'notrun')]
+    if need:
+        out.append('<h2>Needs a look</h2>')
+        out += [_card(l, s, True) for l, s in need]
+    known = [(l, s) for l, s in scen if s['status'] == 'known']
+    if known:
+        out.append('<h2>Known issues</h2>')
+        out += [_card(l, s, False) for l, s in known]
+    skipped = [(l, s) for l, s in scen if s['status'] == 'skipped']
+    if skipped:
+        out.append("<h2>Can't test here</h2>")
+        out += [_card(l, s, False) for l, s in skipped]
+    passed = [s for _, s in scen if s['status'] == 'pass']
+    if passed:
+        out.append('<h2>Passed</h2><div class="passed">%s</div>' % ''.join(
+            '<span>%s</span>' % html.escape(s['title']) for s in passed))
+    if links:
+        out.append('<h2>Raw logs</h2><div class="mute">%s</div>' % ' &middot; '.join(
+            '<a href="%s">%s</a>' % (html.escape(p), html.escape(l)) for l, p in links))
     open(path, 'w', encoding='utf-8').write('\n'.join(out))
 
 

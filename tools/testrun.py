@@ -43,7 +43,7 @@ SPEED = float(sys.argv[sys.argv.index('--speed') + 1]) if '--speed' in sys.argv 
 FPS = 30  # game frames (FlushController calls) per game second
 FROZEN = 60  # real seconds without a new log line = the game froze
 MAX_LIST = 64  # minigames per launch (test_log.c TlogConfig: words 2-65)
-ALL_MINIGAMES = [n for n in range(0x01, 0x47) if n not in (0x41, 0x46)]
+ALL_MINIGAMES = list(range(0x01, 0x47))  # 0x41 and 0x46 are listed as can't-test (main)
 
 
 def arg(name, default=None):
@@ -81,6 +81,11 @@ def prepare_copy(dest, refresh):
     g = json.load(open(gp)) if os.path.exists(gp) else {}
     g.update({'res_option': 'Original', 'msaa_option': 'None', 'rr_option': 'Original'})
     json.dump(g, open(gp, 'w'), indent=4)
+    # Muted (the user's ask: fast runs are loud). The event log still has every sound: it hooks the game's calls.
+    sp = os.path.join(dest, 'sound.json')
+    snd = json.load(open(sp)) if os.path.exists(sp) else {}
+    snd['main_volume'] = 0
+    json.dump(snd, open(sp, 'w'), indent=4)
 
 
 def write_config(run_dir, mgs, opts):
@@ -163,8 +168,8 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say, tag=''):
         proc.wait()
         ev_file.close()
     code = proc.returncode
-    if checker.done:
-        return later
+    if checker.done:  # finished; anything on the list that never started gets another launch (run_lane stops
+        return [m for m in mgs if m not in set(started)] + later  # when a launch makes no progress)
     if code != 0 or not checker.done:
         if checker.cur['status'] != 'crash':
             checker.crash('game closed without finishing (exit code %#x)' % (code & 0xFFFFFFFF))
@@ -196,6 +201,11 @@ def main():
             'costumes': arg('--costumes', '0,-1,-1,-1'), 'board': arg('--board', '0'), 'turns': arg('--turns', '20')}
     m = arg('--minigames', 'all')
     mgs = ALL_MINIGAMES if m == 'all' else ([] if m == 'board' else ints(m) if 'x' in m else [int(x, 16) for x in m.split(',')])
+    planned = list(mgs)
+    # 0x41 Stardust Battle and 0x46 Dizzy Dinghies can't start from the rules screen, and trying one also uses up the
+    # next list entry (CLAUDE.md, Milestone 4 step 2): left out, and listed in the report as not run with the reason.
+    skipped = {m: "can't start from the rules screen (story / special modes only)" for m in mgs if m in (0x41, 0x46)}
+    mgs = [m for m in mgs if m not in skipped]
     per_game = float(arg('--per-game', '240'))  # game seconds
     copy = arg('--copy', r'D:\Projects\mp3-test\copy0')
     lanes = max(1, int(arg('--parallel', '1')))
@@ -243,7 +253,9 @@ def main():
             % (opts['chars'], opts['costumes'], opts['cpu'], len(mgs), (time.time() - t0) / 60, sum(launches),
                SPEED, lanes))
     rep = os.path.join(out, 'report.html')
-    testcheck.write_report(rep, checkers, info)
+    links = [('runner log', 'runner.txt')] + sorted(
+        (d + ' events', d + '/events.jsonl') for d in os.listdir(out) if 'run-' in d and os.path.isdir(os.path.join(out, d)))
+    testcheck.write_report(rep, checkers, info, planned=planned, links=links, reasons=skipped)
     say('done in %.0f s' % (time.time() - t0))
     say('report:', rep)
 
