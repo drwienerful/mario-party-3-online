@@ -63,8 +63,8 @@ VOICE = {4: set(range(0x101, 0x108)) | {0x128, 0x12E}, 1: set(range(0xEB, 0xF2))
 # them (CLAUDE.md Milestone 5 step 1).
 COSTUME_CLIPS = {0x115: 'Yeah!', 0x116: 'Ya ho!', 0x117: 'Wowowowo!', 0x118: 'Okay!'}
 VOICE_LINES = {0x274: 'dice hit', 0x27D: 'dice hit (2)', 0x28F: 'win cheer', 0x286: '"A...Jump" / action',
-               0x26B: 'Chance Time reaction', 0x2AB: 'hit reaction', 0x262: 'story line 0x262',
-               0x2B4: 'line 0x2B4', 0x2BD: 'story line 0x2BD', 0x2C6: 'story line 0x2C6', 0x1F: 'minigame shout',
+               0x26B: 'Chance Time reaction', 0x2AB: 'hit reaction', 0x262: 'Genie ride line 1',
+               0x2B4: 'line 0x2B4', 0x2BD: 'Genie ride line 2', 0x2C6: 'story line 0x2C6', 0x1F: 'minigame shout',
                0x28: 'minigame grunt'}
 # Screens worth pictures (overlay -> name, delays in game seconds after it starts).
 KEY_SCREENS = {0x6A: ('Chance Time', (4, 8, 12, 16, 20)), 0x52: ('Genie / Magic Lamp', (3, 7)),
