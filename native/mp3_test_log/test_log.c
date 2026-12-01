@@ -30,6 +30,8 @@ typedef struct {
 EXPORT uint32_t recomp_api_version = 1;
 
 static FILE *g_log;
+static double g_speed = 1.0;  // fast-forward factor (MP3TEST_SPEED), see speed_install
+static int g_patched;         // import slots repointed for it
 static int g_tried;
 static uint32_t g_frame;
 static DWORD g_t0;
@@ -146,7 +148,8 @@ static int open_log(void) {
     g_t0 = GetTickCount();
     load_rom_dir();
     if (g_log) {
-        fprintf(g_log, "{\"f\":0,\"t\":0,\"ev\":\"start\",\"pid\":%lu,\"romfiles\":%u}\n", GetCurrentProcessId(), g_nfiles);
+        fprintf(g_log, "{\"f\":0,\"t\":0,\"ev\":\"start\",\"pid\":%lu,\"romfiles\":%u,\"speed\":%g,\"patched\":%d}\n",
+                GetCurrentProcessId(), g_nfiles, g_speed, g_patched);
         fflush(g_log);
     }
     return g_log != NULL;
@@ -428,8 +431,171 @@ EXPORT void TlogConfig(uint8_t *rdram, recomp_context *ctx) {
     ctx->r[2] = 1;
 }
 
+// ---- Fast-forward (MP3TEST_SPEED = k, e.g. 4) ----
+// The runtime paces the game with a 60 Hz VI thread: next VI = start + n/60 s on QueryPerformanceCounter's clock,
+// then Sleep(milliseconds until then) (ultramodern timer.cpp; its own speed multiplier is a built-in 1). Every loaded
+// module's imports of QueryPerformanceCounter and Sleep/SleepEx are pointed here: the clock runs k times faster and
+// sleeps are k times shorter, so VIs, timers and game frames all come k times as often. Only the test tools set it.
+#include <tlhelp32.h>
+static LARGE_INTEGER g_qpc0;
+static BOOL(WINAPI *real_qpc)(LARGE_INTEGER *);
+static void(WINAPI *real_sleep)(DWORD);
+static DWORD(WINAPI *real_sleepex)(DWORD, BOOL);
+static SRWLOCK g_qpc_lock = SRWLOCK_INIT;
+static LONGLONG g_qpc_last;
+
+static volatile LONG g_nqpc, g_nsleep;
+static BOOL WINAPI fast_qpc(LARGE_INTEGER *out) {
+    LARGE_INTEGER now;
+    LONGLONG v;
+    BOOL ok = real_qpc(&now);
+    InterlockedIncrement(&g_nqpc);
+    v = g_qpc0.QuadPart + (LONGLONG)((double)(now.QuadPart - g_qpc0.QuadPart) * g_speed);
+    AcquireSRWLockExclusive(&g_qpc_lock);  // never goes backwards between threads (rounding)
+    if (v < g_qpc_last) {
+        v = g_qpc_last;
+    }
+    g_qpc_last = v;
+    ReleaseSRWLockExclusive(&g_qpc_lock);
+    out->QuadPart = v;
+    return ok;
+}
+static DWORD shorter(DWORD ms) {
+    InterlockedIncrement(&g_nsleep);
+    // Never below 1 ms: something in the runtime polls with Sleep(1), and turning that into Sleep(0) freezes the game.
+    DWORD s;
+    if (ms == INFINITE || ms <= 1) {
+        return ms;
+    }
+    s = (DWORD)((double)ms / g_speed + 0.5);
+    return s < 1 ? 1 : s;
+}
+static void WINAPI fast_sleep(DWORD ms) {
+    real_sleep(shorter(ms));
+}
+static DWORD WINAPI fast_sleepex(DWORD ms, BOOL alertable) {
+    return real_sleepex(shorter(ms), alertable);
+}
+
+// Repoint a module's import slots that hold one of from[] to the matching to[]; returns how many.
+static int patch_module(HMODULE m, void **from, void **to, int n) {
+    uint8_t *base = (uint8_t *)m;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY dir;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+    int done = 0;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return 0;
+    }
+    nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) {
+        return 0;
+    }
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); imp->Name; imp++) {
+        void **thunk = (void **)(base + imp->FirstThunk);
+        for (; *thunk; thunk++) {
+            int k;
+            for (k = 0; k < n; k++) {
+                DWORD old;
+                if (*thunk == from[k] && VirtualProtect(thunk, sizeof(void *), PAGE_READWRITE, &old)) {
+                    *thunk = to[k];
+                    VirtualProtect(thunk, sizeof(void *), old, &old);
+                    done++;
+                }
+            }
+        }
+    }
+    return done;
+}
+
+static void speed_install(HMODULE self) {
+    const char *env = getenv("MP3TEST_SPEED");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll"), kb = GetModuleHandleA("kernelbase.dll"),
+            nt = GetModuleHandleA("ntdll.dll");
+    void *from[8], *to[8];
+    int n = 0;
+    HANDLE snap;
+    MODULEENTRY32 me;
+    BOOL ok;
+    int hooks;
+    if (!env || atof(env) <= 1.0) {
+        return;
+    }
+    g_speed = atof(env);
+    hooks = getenv("MP3TEST_SPEED_HOOKS") ? atoi(getenv("MP3TEST_SPEED_HOOKS")) : 3;  // 1 clock, 2 sleeps (testing)
+    // The real ones from the bottom layer (kernel32's own versions forward through its imports to these).
+    real_qpc = (BOOL(WINAPI *)(LARGE_INTEGER *))(void *)GetProcAddress(nt, "RtlQueryPerformanceCounter");
+    real_sleep = (void(WINAPI *)(DWORD))(void *)GetProcAddress(kb ? kb : k32, "Sleep");
+    real_sleepex = (DWORD(WINAPI *)(DWORD, BOOL))(void *)GetProcAddress(kb ? kb : k32, "SleepEx");
+    real_qpc(&g_qpc0);
+    g_qpc_last = g_qpc0.QuadPart;
+#define ADD(mod, name, fn)                                    \
+    do {                                                      \
+        void *a = mod ? (void *)GetProcAddress(mod, name) : 0; \
+        if (a && n < 8) {                                     \
+            from[n] = a;                                      \
+            to[n] = (void *)fn;                               \
+            n++;                                              \
+        }                                                     \
+    } while (0)
+    if (hooks & 1) {
+        ADD(k32, "QueryPerformanceCounter", fast_qpc);
+        ADD(kb, "QueryPerformanceCounter", fast_qpc);
+        ADD(nt, "RtlQueryPerformanceCounter", fast_qpc);
+    }
+    if (hooks & 2) {
+        ADD(k32, "Sleep", fast_sleep);
+        ADD(kb, "Sleep", fast_sleep);
+        ADD(k32, "SleepEx", fast_sleepex);
+        ADD(kb, "SleepEx", fast_sleepex);
+    }
+#undef ADD
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    me.dwSize = sizeof(me);
+    for (ok = Module32First(snap, &me); ok; ok = Module32Next(snap, &me)) {
+        // Not ourselves, and not the core DLLs whose own imports lead to the real functions (else they'd loop).
+        if (me.hModule != self && me.hModule != k32 && me.hModule != kb && me.hModule != nt) {
+            g_patched += patch_module(me.hModule, from, to, n);
+        }
+    }
+    CloseHandle(snap);
+}
+
+// Heartbeat (fast runs only): every 2 real seconds, heartbeat.txt in MP3TEST_DIR gets the frame count and how often
+// the clock and sleep hooks were called, so a frozen game shows whether frames or only the log stopped.
+static DWORD WINAPI heartbeat(LPVOID arg) {
+    char path[MAX_PATH];
+    const char *dir = getenv("MP3TEST_DIR");
+    FILE *f;
+    DWORD t0 = GetTickCount();
+    (void)arg;
+    if (!dir) {
+        return 0;
+    }
+    snprintf(path, sizeof(path), "%s\\heartbeat.txt", dir);
+    f = fopen(path, "w");
+    if (!f) {
+        return 0;
+    }
+    for (;;) {
+        real_sleep(2000);
+        fprintf(f, "%lu ms: frame %u, clock calls %ld, sleeps %ld\n", GetTickCount() - t0, g_frame, g_nqpc, g_nsleep);
+        fflush(f);
+    }
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
-    (void)h;
+    if (reason == DLL_PROCESS_ATTACH) {
+        speed_install((HMODULE)h);
+        if (g_speed > 1.0) {
+            CloseHandle(CreateThread(NULL, 0, heartbeat, NULL, 0, NULL));
+        }
+    }
     if (reason == DLL_PROCESS_DETACH && g_log) {
         begin(reserved ? "exit" : "unload");  // reserved != NULL: the process is ending
         end();

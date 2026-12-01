@@ -3,6 +3,7 @@
 python -I testrun.py [--minigames all|01,02,...] [--chars 4,0,1,2] [--costumes 0,-1,-1,-1] [--cpu 1,1,1,1]
                      [--level 1] [--board N --turns N] [--per-game SECS=240] [--out DIR] [--copy DIR] [--refresh]
                      [--shot-delay SECS=4]  (a flagged moment's screenshot is taken this long after the flag)
+                     [--speed K=1]  (fast-forward: the game's clock runs K times faster, see test_log.c speed_install)
 
 - Runs in its own portable test copy of the game (default D:\\Projects\\mp3-test\\copy0; made on first use or with
   --refresh, like np_testcopy.py), with exactly these mods on: unlock_all (installed), costume_swap, test_log and
@@ -34,6 +35,8 @@ MODS = [  # (source file, mod id or None for a DLL)
     (os.path.join(REPO, 'mods', 'quick_start', 'build', 'mp3_quick_start_test.nrm'), 'mp3_quick_start_test'),
 ]
 SHOT_DELAY = float(sys.argv[sys.argv.index('--shot-delay') + 1]) if '--shot-delay' in sys.argv else 4.0
+SPEED = float(sys.argv[sys.argv.index('--speed') + 1]) if '--speed' in sys.argv else 1.0
+MAX_LIST = 64  # minigames per launch (test_log.c TlogConfig: words 2-65)
 ALL_MINIGAMES = [n for n in range(0x01, 0x47) if n not in (0x41, 0x46)]
 
 
@@ -66,6 +69,12 @@ def prepare_copy(dest, refresh):
             ids.append(mid)
     json.dump({'enabled_mods': ids, 'latest_game_mode': '', 'mod_order': ids},
               open(os.path.join(dest, 'mods.json'), 'w'), indent=4)
+    # Light graphics: original resolution and frame rate, no anti-aliasing (less GPU work per frame, so fast runs
+    # keep up). Only the test copy's settings; the real install's are never touched.
+    gp = os.path.join(dest, 'graphics.json')
+    g = json.load(open(gp)) if os.path.exists(gp) else {}
+    g.update({'res_option': 'Original', 'msaa_option': 'None', 'rr_option': 'Original'})
+    json.dump(g, open(gp, 'w'), indent=4)
 
 
 def write_config(run_dir, mgs, opts):
@@ -79,10 +88,11 @@ def write_config(run_dir, mgs, opts):
 def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
     """One launch of the game. Returns the minigames still to play (after a crash or a stuck one), or []."""
     os.makedirs(run_dir, exist_ok=True)
+    later, mgs = mgs[MAX_LIST:], mgs[:MAX_LIST]  # config.txt holds 64 minigames: the rest go in the next launch
     write_config(run_dir, mgs, opts)
     ev_path = os.path.join(run_dir, 'events.jsonl')
     open(ev_path, 'w').close()
-    env = dict(os.environ, MP3TEST_DIR=os.path.abspath(run_dir))
+    env = dict(os.environ, MP3TEST_DIR=os.path.abspath(run_dir), MP3TEST_SPEED=str(SPEED))
     gamelog = open(os.path.join(run_dir, 'game.log'), 'w')
     proc = subprocess.Popen([os.path.join(copy, EXE), '--boot', '--window', '640x480'], cwd=copy, stdout=gamelog,
                             stderr=subprocess.STDOUT, env=env)
@@ -101,14 +111,14 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
                 except ValueError:
                     continue
                 if ev.get('ev') == 'running' and 0x01 <= ev.get('ovl', 0) <= 0x46:
-                    started.append(ev['ovl'])
+                    started.append(ev.get('mg') or ev['ovl'])  # list numbers = minigame index (testcheck)
                     last_progress = time.time()
-                    say('  %5.0fs  minigame %02X %s' % (time.time() - t0, ev['ovl'], testcheck.mg_name(ev['ovl'])))
+                    say('  %5.0fs  minigame %02X %s' % (time.time() - t0, started[-1], testcheck.mg_name(started[-1])))
                 elif ev.get('ev') == 'running':
                     last_progress = time.time()
                 for f in checker.feed(ev):
                     say('  %5.0fs  FLAG %s: %s' % (time.time() - t0, f['rule'], f['msg']))
-                    pending.append((time.time() + SHOT_DELAY, f))  # files load before they're drawn
+                    pending.append((time.time() + SHOT_DELAY / max(SPEED, 1), f))  # files load before they're drawn
             if not alive and not chunk:
                 break
             if hwnd is None and alive:
@@ -140,7 +150,7 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
         ev_file.close()
     code = proc.returncode
     if checker.done:
-        return []
+        return later
     if code != 0 or not checker.done:
         if checker.cur['status'] != 'crash':
             checker.crash('game closed without finishing (exit code %#x)' % (code & 0xFFFFFFFF))
@@ -148,7 +158,7 @@ def run_once(copy, run_dir, shots, mgs, opts, checker, per_game, say):
     # Start again after the minigame that was running (or the first not started).
     done_set = set(started)
     rest = [m for m in mgs if m not in done_set]
-    return rest
+    return rest + later
 
 
 def main():
@@ -156,7 +166,7 @@ def main():
             'costumes': arg('--costumes', '0,-1,-1,-1'), 'board': arg('--board', '0'), 'turns': arg('--turns', '20')}
     m = arg('--minigames', 'all')
     mgs = ALL_MINIGAMES if m == 'all' else ([] if m == 'board' else ints(m) if 'x' in m else [int(x, 16) for x in m.split(',')])
-    per_game = float(arg('--per-game', '240'))
+    per_game = float(arg('--per-game', '240')) / max(SPEED, 1)  # game seconds -> real seconds
     copy = arg('--copy', r'D:\Projects\mp3-test\copy0')
     out = arg('--out', os.path.join(r'D:\Projects\mp3-crashes', 'test-' + time.strftime('%Y%m%d-%H%M%S')))
     shots = os.path.join(out, 'shots')
@@ -184,8 +194,8 @@ def main():
         if not rest or rest == todo or k >= 60:  # finished, or no minigame got started this time
             break
         todo = rest
-    info = 'chars %s, costumes %s, computer %s, %d minigame(s), %.0f min, %d launch(es)' % (
-        opts['chars'], opts['costumes'], opts['cpu'], len(mgs), (time.time() - t0) / 60, k)
+    info = 'chars %s, costumes %s, computer %s, %d minigame(s), %.1f min, %d launch(es), speed %g' % (
+        opts['chars'], opts['costumes'], opts['cpu'], len(mgs), (time.time() - t0) / 60, k, SPEED)
     rep = os.path.join(out, 'report.html')
     testcheck.write_report(rep, checkers, info)
     say('report:', rep)

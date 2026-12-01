@@ -101,7 +101,10 @@ class Checker:
         if e == 'running':
             o = ev.get('ovl', 0)
             if 0x01 <= o <= 0x46:
-                self.start('mg%02x' % o, '%02X %s' % (o, mg_name(o)))
+                # Named by the minigame-table index (GwSystem +0x10), which is what the test lists use: it equals
+                # the overlay up to 0x40, but index 0x42-0x45 (Game Guy's games) run overlays 0x41-0x44.
+                m = ev.get('mg') or o
+                self.start('mg%02x' % m, '%02X %s' % (m, mg_name(m)))
             elif 0x48 <= o <= 0x4D and self.cur['key'] != 'board':  # a board overlay
                 self.start('board', 'Board')
         self.cur['lines'].append(line)
