@@ -9,6 +9,7 @@
 //   9 = A every 150 frames on any msetup screen (exploring the other setup modes, part 5)
 //   11 = select-screen catalogue, one player; 12 = the same with four players (Step.port picks the controller)
 //   13, 14 = the costume squares of their own (select brief step 2), one player / four players
+//   15, 16 = the costume pages (select brief step 4), one player / four players
 //   4 = as 1, then INDIVIDUAL skill levels and (stick up between the A presses) a handicap: the setup screens that
 //       show per-character pictures (Milestone 5 step 2)
 // Frames count from when msetup starts (~60 a second); the character select opens at about 1470. After the picks, A
@@ -134,6 +135,30 @@ static const Step SCRIPT[] = {
     { SEL_AFTER, BTN_B, 1300, 4, 0 }, { SEL_AFTER, BTN_Z, 1450, 4, 0 }, { SEL_AFTER, BTN_A, 1600, 4, 0 },
     SA(1950), SA(2100), SA(2250), SA(2400), SA(2550), SA(2700), SA(2850), SA(3000), SA(3150), SA(3300),
     SA(3450),
+#elif MB_SCRIPT == 15
+    // Step 4 pages, one player (2026-12-01). Counted from the select opening. Player 1: right x3 to Daisy, right again
+    // (past the edge: page 2, comes in on Toad), A. A for the host's text. Computers (start on Koopa Kid, the free
+    // one): L (page 1), R (page 2), Z (page 1), left to Mario, left past the edge (page 2 from the right: Koopa Kid),
+    // A (nothing free left on page 2: turns to page 1 by itself), A, A.
+    { SEL_AFTER, STK_RIGHT, 150, 8 }, { SEL_AFTER, STK_RIGHT, 250, 8 }, { SEL_AFTER, STK_RIGHT, 350, 8 },
+    { SEL_AFTER, STK_RIGHT, 450, 8 }, SA(600), SA(800),
+    { SEL_AFTER, 0x0020, 1050, 4 }, { SEL_AFTER, 0x0010, 1200, 4 }, { SEL_AFTER, BTN_Z, 1350, 4 },
+    { SEL_AFTER, STK_LEFT, 1500, 8 }, { SEL_AFTER, STK_LEFT, 1600, 8 }, SA(1750), SA(1900), SA(2050),
+    SA(2250), SA(2400), SA(2550), SA(2700), SA(2850), SA(3000), SA(3150), SA(3300), SA(3450), SA(3600), SA(3750),
+#elif MB_SCRIPT == 16
+    // Step 4 pages, four players (2026-12-01). P4: right past the edge (page 2, Toad), A. P2: Z (page 1). P1: L
+    // (page 2), A. P3: Z (page 1), A. P2: A.
+    { 0x78, STK_RIGHT, 1100, 8 }, { 0x78, STK_RIGHT, 1200, 8 }, { 0x78, STK_RIGHT, 1300, 8 },
+    { SEL_AFTER, STK_RIGHT, 300, 8, 3 }, { SEL_AFTER, BTN_A, 450, 4, 3 }, { SEL_AFTER, BTN_Z, 600, 4, 1 },
+    { SEL_AFTER, 0x0020, 750, 4, 0 }, { SEL_AFTER, BTN_A, 900, 4, 0 }, { SEL_AFTER, BTN_Z, 1050, 4, 2 },
+    { SEL_AFTER, BTN_A, 1200, 4, 2 }, { SEL_AFTER, BTN_A, 1350, 4, 1 },
+    SA(1950), SA(2100), SA(2250), SA(2400), SA(2550), SA(2700), SA(2850), SA(3000), SA(3150), SA(3300), SA(3450),
+#elif MB_SCRIPT == 17
+    // Step 4: backing out (2026-12-01). One player: right x4 (page 2), left (page 1), B (back to "how many will
+    // play"), then A every 150 frames (in again, Mario, computers, on to the board).
+    { SEL_AFTER, STK_RIGHT, 150, 8 }, { SEL_AFTER, STK_RIGHT, 220, 8 }, { SEL_AFTER, STK_RIGHT, 290, 8 },
+    { SEL_AFTER, STK_RIGHT, 360, 8 }, { SEL_AFTER, STK_LEFT, 500, 8 }, { SEL_AFTER, BTN_B, 650, 4 },
+    SA(900), SA(1050), SA(1200), SA(1350), SA(1500), SA(1650), SA(1800), SA(1950), SA(2100), SA(2250), SA(2400),
 #elif MB_SCRIPT == 9
     // Exploring the other setup modes (Toad's remaining work, part 5): A every 150 frames on whatever msetup shows.
     AS(1550), AS(1700), AS(1850), AS(2000), AS(2150), AS(2300), AS(2450), AS(2600), AS(2750), AS(2900), AS(3050),
@@ -144,7 +169,7 @@ static const Step SCRIPT[] = {
     { 0x78, BTN_Z, 2850, 4 }, { 0x78, STK_DOWN, 2950, 8 }, { 0x78, STK_RIGHT, 3050, 8 }, AS(3200),  // Toad (Waluigi's)
     { 0x78, BTN_Z, 3350, 4 }, AS(3450),  // computer: the next free square (Mario)
 #endif
-#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7 && MB_SCRIPT != 11 && MB_SCRIPT != 12 && MB_SCRIPT != 13 && MB_SCRIPT != 14
+#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7 && MB_SCRIPT != 11 && MB_SCRIPT != 12 && MB_SCRIPT != 13 && MB_SCRIPT != 14 && MB_SCRIPT != 15 && MB_SCRIPT != 16 && MB_SCRIPT != 17
     LATER_AS,
 #endif
 #if MB_SCRIPT == 1 || MB_SCRIPT == 6

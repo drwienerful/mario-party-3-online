@@ -83,6 +83,22 @@ def find_window(pid):
     return max(found)[1] if found else None
 
 
+def to_side_monitor(hwnd):
+    """Moves the game window onto a monitor other than the main one (if there is one), without activating it, so
+    test runs stay out of the way of whoever is using the main screen."""
+    mons = []
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)
+    def cb(hm, hdc, rc, _):
+        r = rc.contents
+        mons.append((r.left, r.top, r.right, r.bottom))
+        return True
+    u32.EnumDisplayMonitors(None, None, cb, 0)
+    side = [m for m in mons if not (m[0] <= 0 < m[2] and m[1] <= 0 < m[3])]  # the main monitor holds (0, 0)
+    if side:
+        x, y = side[0][0] + 40, side[0][1] + 40
+        u32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010)  # NOSIZE | NOZORDER | NOACTIVATE
+
+
 class BITMAPINFOHEADER(ctypes.Structure):
     _fields_ = [('biSize', wt.DWORD), ('biWidth', wt.LONG), ('biHeight', wt.LONG), ('biPlanes', wt.WORD),
                 ('biBitCount', wt.WORD), ('biCompression', wt.DWORD), ('biSizeImage', wt.DWORD),
@@ -201,8 +217,11 @@ def main():
     names = ovl_names()
     gamelog = open(os.path.join(out, 'game.log'), 'w')  # the game's own console output (errors before an exit)
     env = dict(os.environ, MP3NET_LOG=os.path.abspath(out))
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 4  # SW_SHOWNOACTIVATE: don't take the focus from whatever the user is doing
     proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR, stdout=gamelog,
-                            stderr=subprocess.STDOUT, env=env)
+                            stderr=subprocess.STDOUT, env=env, startupinfo=si)
     hp = k32.OpenProcess(0x0410, False, proc.pid)
     frames, t0, rdram, hwnd, last, last_run = [], time.time(), None, None, None, None
     stop_inst = int(args[args.index('--stop-after-inst') + 1]) if '--stop-after-inst' in args else 0
@@ -277,6 +296,8 @@ def main():
                 dumps.pop(0)
             if hwnd is None:
                 hwnd = find_window(proc.pid)
+                if hwnd:
+                    to_side_monitor(hwnd)
             if hwnd:
                 g = grab(hwnd, half=False)
                 if g:
