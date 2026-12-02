@@ -91,7 +91,7 @@ def voice_line(se):
 
 
 # Text that may mention a base by name without being about the player (board names etc.).
-NAME_OK = [r"Waluigi'?s Island", r"color is\s+Wario"]  # a board; MPIQ's quiz question (sentences stay as written)
+NAME_OK = [r"Waluigi'?s Island", r"Waluigi'?s\s+Big\s+Blast", r"color is\s+Wario"]  # a board and its event; MPIQ's quiz question (sentences stay as written)
 
 
 def mg_ovl(n):
