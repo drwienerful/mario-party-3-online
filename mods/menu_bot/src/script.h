@@ -8,6 +8,7 @@
 //   7 = from boot, A every 150 frames through title, file select, mode select (resume test, part 5)
 //   9 = A every 150 frames on any msetup screen (exploring the other setup modes, part 5)
 //   11 = select-screen catalogue, one player; 12 = the same with four players (Step.port picks the controller)
+//   13, 14 = the costume squares of their own (select brief step 2), one player / four players
 //   4 = as 1, then INDIVIDUAL skill levels and (stick up between the A presses) a handicap: the setup screens that
 //       show per-character pictures (Milestone 5 step 2)
 // Frames count from when msetup starts (~60 a second); the character select opens at about 1470. After the picks, A
@@ -112,6 +113,27 @@ static const Step SCRIPT[] = {
     { SEL_AFTER, BTN_B, 1400, 4, 0 }, { SEL_AFTER, BTN_Z, 1550, 4, 0 }, { SEL_AFTER, BTN_A, 1700, 4, 0 },
     SA(1900), SA(2050), SA(2200), SA(2350), SA(2500), SA(2650), SA(2800), SA(2950), SA(3100), SA(3250), SA(3400),
     SA(3550), SA(3700), SA(3850), SA(4000),
+#elif MB_SCRIPT == 13
+    // Step 2 test, one player (2026-12-01). Counted from the select opening. Player 1: Z, Toad. Computers: Z back,
+    // Wario, Luigi (Koopa Kid and Waluigi should now be greyed: one base left, Toad needs it), A on nothing, B (undo
+    // Luigi), Z, Koopa Kid (Luigi and Waluigi greyed now), Z, Peach. Lent: Toad -> Luigi, Koopa Kid -> Waluigi.
+    { SEL_AFTER, BTN_Z, 150, 4 }, SA(300), SA(450), { SEL_AFTER, BTN_Z, 600, 4 }, { SEL_AFTER, STK_DOWN, 700, 8 },
+    { SEL_AFTER, STK_RIGHT, 800, 8 }, SA(900), { SEL_AFTER, STK_UP, 1000, 8 }, { SEL_AFTER, STK_LEFT, 1100, 8 },
+    SA(1200), { SEL_AFTER, BTN_Z, 1350, 4 }, { SEL_AFTER, STK_LEFT, 1450, 8 }, SA(1550), { SEL_AFTER, BTN_Z, 1700, 4 },
+    { SEL_AFTER, BTN_B, 1850, 4 }, { SEL_AFTER, BTN_Z, 2000, 4 }, { SEL_AFTER, STK_LEFT, 2100, 8 }, SA(2200),
+    { SEL_AFTER, BTN_Z, 2350, 4 }, { SEL_AFTER, STK_RIGHT, 2450, 8 }, SA(2550),
+    SA(2750), SA(2900), SA(3050), SA(3200), SA(3350), SA(3500), SA(3650), SA(3800), SA(3950), SA(4100),
+#elif MB_SCRIPT == 14
+    // Step 2 test, four players (2026-12-01). P1: Z, Toad. P2: Koopa Kid (on his square at the start). P3: Z back,
+    // down, left, Wario (Luigi and Waluigi greyed now). P4: down (Waluigi is greyed: should not go there), A. P1: B,
+    // Z, Toad again. Lent: Toad -> Luigi, Koopa Kid -> Waluigi.
+    { 0x78, STK_RIGHT, 1100, 8 }, { 0x78, STK_RIGHT, 1200, 8 }, { 0x78, STK_RIGHT, 1300, 8 },
+    { SEL_AFTER, BTN_Z, 150, 4, 0 }, { SEL_AFTER, BTN_A, 300, 4, 0 }, { SEL_AFTER, BTN_A, 450, 4, 1 },
+    { SEL_AFTER, BTN_Z, 600, 4, 2 }, { SEL_AFTER, STK_DOWN, 700, 8, 2 }, { SEL_AFTER, STK_LEFT, 800, 8, 2 },
+    { SEL_AFTER, BTN_A, 900, 4, 2 }, { SEL_AFTER, STK_DOWN, 1050, 8, 3 }, { SEL_AFTER, BTN_A, 1750, 4, 3 },
+    { SEL_AFTER, BTN_B, 1300, 4, 0 }, { SEL_AFTER, BTN_Z, 1450, 4, 0 }, { SEL_AFTER, BTN_A, 1600, 4, 0 },
+    SA(1950), SA(2100), SA(2250), SA(2400), SA(2550), SA(2700), SA(2850), SA(3000), SA(3150), SA(3300),
+    SA(3450),
 #elif MB_SCRIPT == 9
     // Exploring the other setup modes (Toad's remaining work, part 5): A every 150 frames on whatever msetup shows.
     AS(1550), AS(1700), AS(1850), AS(2000), AS(2150), AS(2300), AS(2450), AS(2600), AS(2750), AS(2900), AS(3050),
@@ -122,7 +144,7 @@ static const Step SCRIPT[] = {
     { 0x78, BTN_Z, 2850, 4 }, { 0x78, STK_DOWN, 2950, 8 }, { 0x78, STK_RIGHT, 3050, 8 }, AS(3200),  // Toad (Waluigi's)
     { 0x78, BTN_Z, 3350, 4 }, AS(3450),  // computer: the next free square (Mario)
 #endif
-#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7 && MB_SCRIPT != 11 && MB_SCRIPT != 12
+#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7 && MB_SCRIPT != 11 && MB_SCRIPT != 12 && MB_SCRIPT != 13 && MB_SCRIPT != 14
     LATER_AS,
 #endif
 #if MB_SCRIPT == 1 || MB_SCRIPT == 6
