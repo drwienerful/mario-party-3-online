@@ -1,12 +1,13 @@
 // Menu Bot (testing aid) for Mario Party 3: Recompiled v0.2.18.
 //
-// Presses player 1's buttons on a script, so tools/watch.py can record the real menus (title, mode select, setup,
-// character select) without anyone at the controls. Real input still works; the script's buttons are added to it.
+// Presses the players' buttons on a script, so tools/watch.py can record the real menus (title, mode select, setup,
+// character select) without anyone at the controls. Real controllers are ignored while it is on.
 //
 // How: UpdateController (main, decomp src/pad.c) copies one frame of raw controller state from the ring buffer
 // D_800ABE40_main[slot * 4 + port] (slot = D_800ABF82_main, only when D_800ABF80_main frames are waiting) into the
 // game's button variables, working out "just pressed" and key repeat from the previous frame. This hook runs on entry
-// and ORs the script's buttons into port 0's entry, so the game sees them exactly as a real controller press.
+// and ORs the script's buttons into each port's entry (Step.port, 0 = player 1), so the game sees them exactly as a
+// real controller press.
 
 #include "modding.h"
 
@@ -49,6 +50,7 @@ typedef struct {
     u16 button;
     u32 frame;   // controller frame, counted from when that screen started, the press starts on
     u16 hold;    // frames to hold it
+    u8 port;     // controller 0-3 (0 when left out: player 1)
 } Step;
 
 typedef struct {
@@ -75,8 +77,8 @@ static u32 frame, ovlFrame;
 static s32 lastOvl = -1;
 
 RECOMP_HOOK("UpdateController") void menu_bot_update(void) {
-    u32 i;
-    u16 b = 0;
+    u32 i, p;
+    u16 bp[4] = { 0, 0, 0, 0 };
     if (D_800ABF80_main == 0) {
         return;  // nothing new this time: the game doesn't read
     }
@@ -90,12 +92,17 @@ RECOMP_HOOK("UpdateController") void menu_bot_update(void) {
               : SCRIPT[i].ovl == SEL_AFTER ? (selOpen ? selFrame : 0xFFFFFFFF)
               : SCRIPT[i].ovl == SEL_BEFORE ? (!selOpen && ovl == 0x78 ? ovlFrame : 0xFFFFFFFF) : 0xFFFFFFFF;
         if (f != 0xFFFFFFFF && f >= SCRIPT[i].frame && f < SCRIPT[i].frame + SCRIPT[i].hold) {
-            b |= SCRIPT[i].button;
+            bp[SCRIPT[i].port & 3] |= SCRIPT[i].button;
         }
     }
-    {
-        OSContPad *pad = &D_800ABE40_main[D_800ABF82_main * 4];
-        pad->button |= b & ~STK_MASK;
+    for (p = 0; p < 4; p++) {
+        u16 b = bp[p];
+        OSContPad *pad = &D_800ABE40_main[D_800ABF82_main * 4 + p];
+        // Only the script plays: real controllers are ignored (a drifting stick on the PC moved menus and paused
+        // test games, 2026-12-01), so runs repeat exactly.
+        pad->button = b & ~STK_MASK;
+        pad->stick_x = 0;
+        pad->stick_y = 0;
         if (b & STK_LEFT) {
             pad->stick_x = -80;
         } else if (b & STK_RIGHT) {

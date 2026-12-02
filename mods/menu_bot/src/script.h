@@ -7,6 +7,7 @@
 //       Wario's square, computers from the game's page
 //   7 = from boot, A every 150 frames through title, file select, mode select (resume test, part 5)
 //   9 = A every 150 frames on any msetup screen (exploring the other setup modes, part 5)
+//   11 = select-screen catalogue, one player; 12 = the same with four players (Step.port picks the controller)
 //   4 = as 1, then INDIVIDUAL skill levels and (stick up between the A presses) a handicap: the setup screens that
 //       show per-character pictures (Milestone 5 step 2)
 // Frames count from when msetup starts (~60 a second); the character select opens at about 1470. After the picks, A
@@ -85,6 +86,32 @@ static const Step SCRIPT[] = {
     // down to Koopa Kid (Waluigi's square), a rest for his description, A at 3550; LATER_AS picks the rest.
     AS(2400), { 0x78, BTN_Z, 2550, 4 }, { 0x78, STK_RIGHT, 2650, 8 }, { 0x78, STK_RIGHT, 2950, 8 },
     { 0x78, STK_RIGHT, 3050, 8 }, { 0x78, STK_DOWN, 3150, 8 }, AS(3550),
+#elif MB_SCRIPT == 11
+    // Select-screen catalogue, one player (2026-12-01). Counted from the select opening. Player 1: Z to the guest
+    // page, A on a blank square, down/right to Toad (Wario's square), up to Koopa Kid (Luigi's) and back, pick Toad,
+    // B, pick again, Z twice to see both pages; then A for the computer picks: right x4 (wrapping?), Z, up, picks.
+    { SEL_AFTER, BTN_Z, 180, 4 }, SA(300), { SEL_AFTER, STK_DOWN, 420, 8 }, { SEL_AFTER, STK_RIGHT, 540, 8 },
+    { SEL_AFTER, STK_UP, 660, 8 }, { SEL_AFTER, STK_DOWN, 780, 8 }, SA(900), { SEL_AFTER, BTN_B, 1050, 4 }, SA(1200),
+    { SEL_AFTER, BTN_Z, 1350, 4 }, { SEL_AFTER, BTN_Z, 1500, 4 }, { SEL_AFTER, BTN_Z, 1650, 4 }, SA(1800),
+    { SEL_AFTER, STK_RIGHT, 1950, 8 }, { SEL_AFTER, STK_RIGHT, 2050, 8 }, { SEL_AFTER, STK_RIGHT, 2150, 8 },
+    { SEL_AFTER, STK_RIGHT, 2250, 8 }, { SEL_AFTER, STK_LEFT, 2350, 8 }, { SEL_AFTER, STK_UP, 2450, 8 },
+    { SEL_AFTER, BTN_Z, 2600, 4 }, { SEL_AFTER, STK_UP, 2750, 8 }, SA(2900), { SEL_AFTER, BTN_Z, 3050, 4 }, SA(3200),
+    { SEL_AFTER, BTN_B, 3350, 4 }, SA(3500), SA(3650), SA(3800), SA(3950), SA(4100), SA(4250), SA(4400), SA(4550),
+    SA(4700), SA(4850), SA(5000), SA(5150), SA(5300), SA(5450),
+#elif MB_SCRIPT == 12
+    // Select-screen catalogue, four players (2026-12-01): stick right three times on "how many will play", then all
+    // four cursors at once (counted from the select opening). P1: Z, Toad (Wario's square). P2: Koopa Kid (Luigi's
+    // square on the guest page). P3: Z back, tries Wario's square, then DK. P4: Peach. P1: B, picks Toad again.
+    { 0x78, STK_RIGHT, 1100, 8 }, { 0x78, STK_RIGHT, 1200, 8 }, { 0x78, STK_RIGHT, 1300, 8 },
+    { SEL_AFTER, BTN_Z, 150, 4, 0 }, { SEL_AFTER, STK_DOWN, 300, 8, 0 }, { SEL_AFTER, STK_RIGHT, 400, 8, 0 },
+    { SEL_AFTER, BTN_A, 500, 4, 0 },
+    { SEL_AFTER, STK_RIGHT, 300, 8, 1 }, { SEL_AFTER, BTN_A, 600, 4, 1 },
+    { SEL_AFTER, BTN_Z, 700, 4, 2 }, { SEL_AFTER, STK_DOWN, 800, 8, 2 }, { SEL_AFTER, STK_RIGHT, 900, 8, 2 },
+    { SEL_AFTER, BTN_A, 1000, 4, 2 }, { SEL_AFTER, STK_RIGHT, 1100, 8, 2 }, { SEL_AFTER, BTN_A, 1200, 4, 2 },
+    { SEL_AFTER, STK_RIGHT, 800, 8, 3 }, { SEL_AFTER, STK_RIGHT, 900, 8, 3 }, { SEL_AFTER, BTN_A, 1000, 4, 3 },
+    { SEL_AFTER, BTN_B, 1400, 4, 0 }, { SEL_AFTER, BTN_Z, 1550, 4, 0 }, { SEL_AFTER, BTN_A, 1700, 4, 0 },
+    SA(1900), SA(2050), SA(2200), SA(2350), SA(2500), SA(2650), SA(2800), SA(2950), SA(3100), SA(3250), SA(3400),
+    SA(3550), SA(3700), SA(3850), SA(4000),
 #elif MB_SCRIPT == 9
     // Exploring the other setup modes (Toad's remaining work, part 5): A every 150 frames on whatever msetup shows.
     AS(1550), AS(1700), AS(1850), AS(2000), AS(2150), AS(2300), AS(2450), AS(2600), AS(2750), AS(2900), AS(3050),
@@ -95,7 +122,7 @@ static const Step SCRIPT[] = {
     { 0x78, BTN_Z, 2850, 4 }, { 0x78, STK_DOWN, 2950, 8 }, { 0x78, STK_RIGHT, 3050, 8 }, AS(3200),  // Toad (Waluigi's)
     { 0x78, BTN_Z, 3350, 4 }, AS(3450),  // computer: the next free square (Mario)
 #endif
-#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7
+#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7 && MB_SCRIPT != 11 && MB_SCRIPT != 12
     LATER_AS,
 #endif
 #if MB_SCRIPT == 1 || MB_SCRIPT == 6
