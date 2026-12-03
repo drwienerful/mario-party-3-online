@@ -289,6 +289,7 @@ static void load_noise(void) {
 }
 
 static int g_net;  // 1 = host, 2 = guest (network mode)
+static char g_join_text[80];  // guest: the host's address as typed (for the box)
 static int g_delay_auto;                 // the host picks the delay from the measured ping (no MP3NET_DELAY number)
 static void net_setup(void);
 
@@ -588,6 +589,8 @@ static void pop_say(const char* text);
 static void net_handshake(void) {
     DWORD t0 = GetTickCount(), last = 0, decided_at = 0;
     uint32_t got[MAX_SEATS] = {0}, acked[MAX_SEATS] = {0}, samples[64], ns = 0, start = 0;
+    int heard_any = 0, bad_key = 0, bad_seat = 0;  // for the box: anything from the other side; why it can't join
+    char problem[96] = "";
     char pkt[2048];
     for (;;) {
         fd_set rs;
@@ -600,9 +603,29 @@ static void net_handshake(void) {
         select(0, &rs, NULL, NULL, &tv);
         while ((n = recvfrom(g_sock, pkt, sizeof pkt, 0, (struct sockaddr*)&from, &fl)) >= (int)sizeof(NetHead)) {
             NetHead h, r;
+            char who[INET_ADDRSTRLEN] = "?";
             memcpy(&h, pkt, sizeof h);
             fl = sizeof from;
-            if (h.magic != NET_MAGIC || h.key_lo != (uint32_t)g_key || h.key_hi != (uint32_t)(g_key >> 32)) continue;
+            inet_ntop(AF_INET, &from.sin_addr, who, sizeof who);
+            if (h.magic != NET_MAGIC) continue;  // not our game's
+            heard_any = 1;
+            if (h.key_lo != (uint32_t)g_key || h.key_hi != (uint32_t)(g_key >> 32)) {  // a player with another password
+                if (!bad_key) {
+                    say("network: %s tried to join with a different room password\n", who);
+                    snprintf(problem, sizeof problem, "%s is using a different room password", who);
+                }
+                bad_key = 1;
+                continue;
+            }
+            if (g_net == 1 && (h.type == PK_HELLO || h.type == PK_INPUT) && (h.seat < 1 || h.seat >= (uint32_t)g_seats)) {
+                if (!bad_seat) {
+                    say("network: %s joined as player %u, but this game has %d players\n", who, h.seat + 1, g_seats);
+                    snprintf(problem, sizeof problem, "%s chose player %u, but this game has %d players", who,
+                             h.seat + 1, g_seats);
+                }
+                bad_seat = 1;
+                continue;
+            }
             if (g_net == 1 && (h.type == PK_HELLO || h.type == PK_INPUT) && h.seat >= 1 && h.seat < (uint32_t)g_seats) {
                 int s = (int)h.seat;
                 if (!g_peer_known[s]) say("network: seat %d said hello\n", s);
@@ -628,11 +651,17 @@ static void net_handshake(void) {
             char text[128];
             int here = 1;
             for (int s = 1; s < g_seats; s++) here += got[s] > 0;
-            if (g_net == 1) {
+            if (problem[0]) {  // someone reached us but can't join: say why
+                snprintf(text, sizeof text, "Can't join: %s", problem);
+            } else if (g_net == 1) {
                 snprintf(text, sizeof text, "Waiting for players to join: %d of %d here ...  %lu s", here, g_seats,
                          (unsigned long)((now - t0) / 1000));
+            } else if (!heard_any && now - t0 >= 5000) {
+                snprintf(text, sizeof text, "No answer from %s yet ...  %lu s  (check the address; the host's firewall)",
+                         g_join_text, (unsigned long)((now - t0) / 1000));
             } else {
-                snprintf(text, sizeof text, "Connecting to the host ...  %lu s", (unsigned long)((now - t0) / 1000));
+                snprintf(text, sizeof text, "Connecting to the host %s ...  %lu s", g_join_text,
+                         (unsigned long)((now - t0) / 1000));
             }
             pop_say(text);
         }
@@ -734,6 +763,7 @@ static void net_setup(void) {
             return;
         }
         memcpy(&g_peer[0], res->ai_addr, sizeof g_peer[0]);
+        snprintf(g_join_text, sizeof g_join_text, "%s:%s", buf, colon + 1);
         g_peer_known[0] = 1;
         freeaddrinfo(res);
         bind(g_sock, (struct sockaddr*)&me, sizeof me);  // any local port
