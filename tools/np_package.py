@@ -1,0 +1,190 @@
+"""Make the two-PC test package (netplay Phase 2 step 5): one folder to copy to every PC that plays.
+
+python -I np_package.py [OUT=D:\\Projects\\mp3-online-test\\package] [--zip]
+
+OUT gets a portable copy of the game (portable.txt: settings, saves and mods stay inside OUT), the netplay mod
+(mods/netplay/build) turned on and no other mod, this PC's game settings and saves (so every PC starts from the same
+save: a different save would put the PCs out of step), and:
+  Host a game.bat / Join a game.bat   double-click starters (they ask a few questions, then start the game)
+  How to test.txt                     the steps, in plain words
+  netplay-files\\noise.txt             the desync checker's list of memory that may differ
+  netplay-logs\\                       each run's logs (one folder per start), to send back after a test
+NO ROM: the stored ROM copy is left out on purpose. Each PC picks its own ROM file the first time the game starts
+(the game checks it is the right one). --zip also writes OUT.zip next to OUT, to copy to the other PC.
+OUT holds the game's program files: keep it out of git.
+"""
+import json, os, shutil, sys, zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+GAME_DIR = os.path.dirname(REPO)
+APPDATA = os.path.join(os.environ['LOCALAPPDATA'], 'MarioParty3Recompiled')
+PROGRAM = ['MarioParty3Recompiled.exe', 'SDL2.dll', 'dxcompiler.dll', 'dxil.dll', 'recompcontrollerdb.txt', 'assets',
+           'LICENSE']
+SETTINGS = ['controls.json', 'general.json', 'graphics.json', 'sound.json']  # NOT the stored ROM copy
+SETTING_DIRS = ['saves', 'mod_config']
+PORT = 27015
+
+HOST_BAT = r'''@echo off
+rem Mario Party 3 online test: start the game as the HOST (player 1). Made by mp3-mods tools/np_package.py.
+cd /d "%~dp0"
+title Mario Party 3 online test - host
+echo.
+echo  Mario Party 3 online test - you are the HOST (player 1)
+echo.
+rem (Answers already set beforehand, e.g. by a test, are used as they are.)
+:ask_players
+if not defined PLAYERS set /p "PLAYERS=How many players in total, you included (2, 3 or 4)? "
+if not "%PLAYERS%"=="2" if not "%PLAYERS%"=="3" if not "%PLAYERS%"=="4" (set PLAYERS=& echo  Please type 2, 3 or 4.& goto ask_players)
+:ask_room
+if not defined ROOM set /p "ROOM=Make up a room password (everyone types the same one): "
+if not defined ROOM goto ask_room
+call :logs
+set MP3NET_HOST=@PORT@
+set MP3NET_SEATS=%PLAYERS%
+set MP3NET_KEY=%ROOM%
+echo.
+echo  Tell the other players ONE of these addresses:
+echo   - on the same home network: one of these
+ipconfig | findstr /c:"IPv4"
+echo   - over the internet: your public address (search "what is my ip" in a browser),
+echo     after forwarding UDP port @PORT@ to this PC in your router
+echo.
+echo  If Windows asks whether to allow the game on networks: allow it (Private networks).
+echo  Starting the game. Press Start in its menu; it waits there until everyone has joined.
+start "" MarioParty3Recompiled.exe %MP3_EXTRA%
+exit /b
+
+:logs
+for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm-ss"') do set STAMP=%%t
+set MP3NET_LOG=%~dp0netplay-logs\%STAMP%-host
+mkdir "%MP3NET_LOG%" 2>nul
+set MP3NET_NOISE=%~dp0netplay-files\noise.txt
+set MP3NET_RECORD=%MP3NET_LOG%\inputs.rec
+set MP3NET_SNAPS=16
+exit /b
+'''
+
+JOIN_BAT = r'''@echo off
+rem Mario Party 3 online test: join a host's game. Made by mp3-mods tools/np_package.py.
+cd /d "%~dp0"
+title Mario Party 3 online test - join
+echo.
+echo  Mario Party 3 online test - JOIN a game
+echo.
+rem (Answers already set beforehand, e.g. by a test, are used as they are.)
+:ask_host
+if not defined HOSTADDR set /p "HOSTADDR=The host's address (for example 192.168.1.20): "
+if not defined HOSTADDR goto ask_host
+:ask_players
+if not defined PLAYERS set /p "PLAYERS=How many players in total (the same number the host typed)? "
+if not "%PLAYERS%"=="2" if not "%PLAYERS%"=="3" if not "%PLAYERS%"=="4" (set PLAYERS=& echo  Please type 2, 3 or 4.& goto ask_players)
+:ask_player
+if not defined PLAYER set /p "PLAYER=Which player are you (2 up to %PLAYERS%; everyone different)? "
+set OK=
+for /l %%n in (2,1,%PLAYERS%) do if "%PLAYER%"=="%%n" set OK=1
+if not defined OK (set PLAYER=& echo  Please type a number from 2 to %PLAYERS%.& goto ask_player)
+:ask_room
+if not defined ROOM set /p "ROOM=The room password: "
+if not defined ROOM goto ask_room
+call :logs
+echo %HOSTADDR% | find ":" >nul || set HOSTADDR=%HOSTADDR%:@PORT@
+set MP3NET_JOIN=%HOSTADDR%
+set /a MP3NET_SEAT=%PLAYER%-1
+set MP3NET_SEATS=%PLAYERS%
+set MP3NET_KEY=%ROOM%
+echo.
+echo  Starting the game. Press Start in its menu; it connects to the host from there.
+start "" MarioParty3Recompiled.exe %MP3_EXTRA%
+exit /b
+
+:logs
+for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm-ss"') do set STAMP=%%t
+set MP3NET_LOG=%~dp0netplay-logs\%STAMP%-player%PLAYER%
+mkdir "%MP3NET_LOG%" 2>nul
+set MP3NET_NOISE=%~dp0netplay-files\noise.txt
+set MP3NET_RECORD=%MP3NET_LOG%\inputs.rec
+set MP3NET_SNAPS=16
+exit /b
+'''
+
+GUIDE = '''Mario Party 3 online test (step 5)
+===================================
+
+This folder is a separate copy of Mario Party 3: Recompiled with only the online mod turned on. It keeps its own
+settings and save inside this folder and doesn't touch your normal game. There is NO game ROM in it: the first time
+you start it on a PC, the game asks for your own Mario Party 3 ROM file (the same US one you normally use).
+
+1. Copy this whole folder to every PC that plays (a USB stick or a shared folder is fine).
+2. On every PC: start "Host a game.bat" or "Join a game.bat" once, pick the ROM file when the game asks, then close
+   the game. (Only needed the first time on each PC.)
+3. Each player plugs in one controller (it plays as their player) and checks it works in the game's own menu.
+4. The host double-clicks "Host a game.bat", answers its questions (number of players, a room password) and tells
+   the others the address it shows. On the same home network use the "IPv4" address it lists. Over the internet,
+   the host forwards UDP port {port} to their PC in the router and gives their public address instead.
+5. Everyone else double-clicks "Join a game.bat" and types the host's address, their player number (2, 3 or 4,
+   each different), the number of players and the password.
+6. Everyone presses Start in the game's menu. A small box says "Waiting for players to join" / "Connecting to the
+   host" until everyone is in; then the game starts on every PC at once and a note in the corner shows the input
+   delay and the ping.
+7. Play as usual: the host (player 1) goes through the menus; on the character screen each player picks with their
+   own controller. Play at least one full board turn and one minigame.
+
+What you might see
+- "Waiting for Player N ... s": that player's inputs are late (slow connection or their game froze). After 60 s
+  everyone gets "Player N left: the online match has ended" and the game goes on offline.
+- Windows asks whether to let the game use networks: allow it (Private networks).
+
+Afterwards, send back from EVERY PC the newest folder in netplay-logs (it has the run's logs and a record of the
+inputs; no ROM or personal files). The host's "autopsy-seat0.txt" says whether all the games stayed the same.
+'''.format(port=PORT)
+
+
+def copy_any(src, dst):
+    if os.path.isdir(src):
+        shutil.copytree(src, dst, dirs_exist_ok=True)
+    elif os.path.exists(src):
+        shutil.copy2(src, dst)
+    else:
+        print('  missing (skipped):', src)
+
+
+def main():
+    args = sys.argv[1:]
+    pos = [a for a in args if not a.startswith('--')]
+    out = os.path.abspath(pos[0] if pos else r'D:\Projects\mp3-online-test\package')
+    os.makedirs(os.path.join(out, 'mods'), exist_ok=True)
+    for name in PROGRAM:
+        copy_any(os.path.join(GAME_DIR, name), os.path.join(out, name))
+    open(os.path.join(out, 'portable.txt'), 'w').close()
+    for name in SETTINGS + SETTING_DIRS:
+        copy_any(os.path.join(APPDATA, name), os.path.join(out, name))
+    for f in os.listdir(out):  # never a ROM copy, whatever its name
+        if f.lower().endswith(('.z64', '.n64', '.v64')):
+            os.remove(os.path.join(out, f))
+    for f in ('mp3_netplay.nrm', 'mp3_netplay.dll'):
+        shutil.copy2(os.path.join(REPO, 'mods', 'netplay', 'build', f), os.path.join(out, 'mods', f))
+    json.dump({'enabled_mods': ['mp3_netplay'], 'mod_order': ['mp3_netplay'], 'latest_game_mode': ''},
+              open(os.path.join(out, 'mods.json'), 'w'), indent=4)
+    os.makedirs(os.path.join(out, 'netplay-files'), exist_ok=True)
+    os.makedirs(os.path.join(out, 'netplay-logs'), exist_ok=True)
+    shutil.copy2(os.path.join(REPO, 'mods', 'netplay', 'noise.txt'), os.path.join(out, 'netplay-files', 'noise.txt'))
+    for name, text in (('Host a game.bat', HOST_BAT), ('Join a game.bat', JOIN_BAT)):
+        open(os.path.join(out, name), 'w', newline='\r\n').write(text.replace('@PORT@', str(PORT)))
+    open(os.path.join(out, 'How to test.txt'), 'w', newline='\r\n').write(GUIDE)
+    print('package ready:', out)
+    if '--zip' in args:
+        zpath = out.rstrip('\\/') + '.zip'
+        with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED) as z:
+            for root, _, files in os.walk(out):
+                for f in files:
+                    full = os.path.join(root, f)
+                    rel = os.path.relpath(full, out)
+                    if rel.startswith('netplay-logs' + os.sep) or f.lower().endswith(('.z64', '.n64', '.v64')):
+                        continue
+                    z.write(full, os.path.join(os.path.basename(out), rel))
+        print('zip:', zpath, '(%.0f MB)' % (os.path.getsize(zpath) / 1e6))
+
+
+if __name__ == '__main__':
+    main()

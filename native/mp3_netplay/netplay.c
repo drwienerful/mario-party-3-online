@@ -584,6 +584,7 @@ static uint32_t percentile90(const uint32_t* v, uint32_t n) {
 // (or keeps the number MP3NET_DELAY gave) and puts it in every answer and frame packet; a guest starts when it hears
 // it. Gives up after 3 minutes (a player who never came: the old way, delay as set).
 #define HS_SAMPLES 25
+static void pop_say(const char* text);
 static void net_handshake(void) {
     DWORD t0 = GetTickCount(), last = 0, decided_at = 0;
     uint32_t got[MAX_SEATS] = {0}, acked[MAX_SEATS] = {0}, samples[64], ns = 0, start = 0;
@@ -623,6 +624,18 @@ static void net_handshake(void) {
             }
         }
         now = GetTickCount();
+        if (now - t0 >= 1000) {  // the game window stays black meanwhile: say what we're doing
+            char text[128];
+            int here = 1;
+            for (int s = 1; s < g_seats; s++) here += got[s] > 0;
+            if (g_net == 1) {
+                snprintf(text, sizeof text, "Waiting for players to join: %d of %d here ...  %lu s", here, g_seats,
+                         (unsigned long)((now - t0) / 1000));
+            } else {
+                snprintf(text, sizeof text, "Connecting to the host ...  %lu s", (unsigned long)((now - t0) / 1000));
+            }
+            pop_say(text);
+        }
         if (g_net == 1) {
             int all = 1, all_acked = 1;
             for (int s = 1; s < g_seats; s++) {
@@ -671,6 +684,7 @@ static void net_handshake(void) {
             break;
         }
     }
+    pop_say("");
 }
 
 static void net_setup(void) {

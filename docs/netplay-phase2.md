@@ -48,6 +48,9 @@ done and tested on one PC before any networking, because the desync checker ther
 5. **Your real test.** Two PCs (you and a friend, or two PCs at home). Direct IP: the host forwards one UDP port,
    or both use Tailscale (works with no router setup). Exact steps when we get there. Room codes and the one-click
    launcher stay Phase 4; mod checks stay Phase 3.
+   **Set up 2026-12-03:** test package (tools/np_package.py, D:\Projects\mp3-online-test\package.zip): copy it to
+   each PC, double-click Host / Join; steps in its "How to test.txt". Rehearsed on one PC: PASS. Waiting for the
+   user's test.
 
 Same rules as Phase 1: test copies only, windows on the second monitor, fast-forward, nothing from the ROM in git,
 only hashes ever cross the network.
