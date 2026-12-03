@@ -90,3 +90,8 @@
 0x80103ec0 0x80103ee8  # shared_board decoder thread D_80103EC0
 0x801032f0 0x80103318  # name_81 loader thread D_801032F0
 0x80103ca0 0x80103cc8  # name_81 decoder thread D_80103CA0
+# The decoder threads' "current request" word (written only by func_800E6DEC_shared_board /
+# func_800E5784_name_81, read only by them; xref --exact). Their slots' buffers are left out while a tile is on its
+# way by the mod itself (pic_dyn_noise: dynamic, so rdiff doesn't know them).
+0x80102dd0 0x80102dd4 when=0  # D_80102DD0_shared_board: shared_board decoder's current request
+0x80102d40 0x80102d44 when=1  # name_81 decoder's current request (same code at 0x80102D40)

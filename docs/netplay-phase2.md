@@ -35,6 +35,9 @@ done and tested on one PC before any networking, because the desync checker ther
    D:\Projects\mp3-netplay-refs, not copied): 50 / 100 / 200 ms, jitter, 2-5% lost packets, a 3-second outage.
    Inputs are sent several times so a lost packet doesn't freeze anyone. Test: all PASS; report how often and how
    long the game had to wait.
+   **DONE 2026-12-03:** all 7 profile runs PASS (good/bad wifi, mobile tether 2 and 4 seats, transatlantic, "hell",
+   3 s outage). It found a real desync in the recomp's wide board background (tiles freed at real-time moments);
+   fixed by waiting for the tile loader before each board draw (see CLAUDE.md).
 4. **Feel.** Pick D from the measured ping at the start, show "Input delay: 2 frames (67 ms)" on screen, let the
    host change it; slow the fastest PC down slightly instead of freezing; a dropped player freezes everyone with a
    message, and the match ends after a timeout.

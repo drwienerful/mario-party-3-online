@@ -2,7 +2,7 @@
 frame where they differ is taken apart automatically.
 
 python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--fake-mode M] [--idle-pad 1] [--mods a,b]
-                  [--speed K] [--delay D] [--loose] [--net] [--break-at F]
+                  [--speed K] [--delay D] [--loose] [--net] [--break-at F] [--chaos PROFILE] [--outage S:MS]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
@@ -20,7 +20,14 @@ The netplay DLL's own waits use GetTickCount, which fast-forward leaves alone.
 up to D frames apart; differences are still found, but no memory is saved (rerun without --loose for that).
 --net: the copies talk over UDP on 127.0.0.1 instead of shared memory (MP3NET_HOST on seat 0, MP3NET_JOIN on the
 others, a random MP3NET_KEY), as they will over the internet; input delay 2 unless --delay. Copies run up to D frames
-apart; the host compares fingerprints (no memory saves: rerun without --net for those).
+apart; the host compares fingerprints, and every copy keeps its last 48 frames of memory (MP3NET_SNAPS) so that
+the first differing frame is saved everywhere for rdiff.
+--chaos PROFILE: with --net, the guests reach the host through coop-anything's chaos relay (MIT, used where it is:
+D:/Projects/mp3-netplay-refs/coop-anything/tools/chaos; profiles lan, good_wifi, bad_wifi, mobile_tether,
+transatlantic, hell: lag each way, jitter, loss, reordering, duplicates; fixed seed so runs repeat). Its delays are
+real milliseconds, so use normal speed (no --speed) to see what players would feel. The report adds the relay's
+packet counts and each seat's time spent waiting.
+--outage S:MS: with --chaos, cut the connection for MS milliseconds, S seconds after the copies start.
 --break-at F: checker test: seat 1 changes its random seed at frame F (MP3NET_BREAK_AT); the report must FAIL there.
 --record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
 frame); the report checks that all seats' recordings are the same.
@@ -40,6 +47,7 @@ screenshots: never in git.
 import glob, json, os, random, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'
 REPO = os.path.dirname(HERE)
 COPIES = r'D:\Projects\mp3-netplay-test'
 NOISE = os.path.join(REPO, 'mods', 'netplay', 'noise.txt')
@@ -96,6 +104,22 @@ def main():
     net_port = 27000 + os.getpid() % 1000
     net_key = '%016x' % random.getrandbits(64)
     procs = []
+    join_port = net_port
+    chaos = None
+    if '--chaos' in args:  # the lag box: guests -> relay -> host (one relay socket per guest, like a router)
+        info = os.path.join(out, 'chaos.json')
+        if os.path.exists(info):
+            os.remove(info)
+        chaos = subprocess.Popen([sys.executable, '-I', CHAOS, 'relay', '--target', '127.0.0.1:%d' % net_port,
+                                  '--profile', args[args.index('--chaos') + 1], '--info-file', info,
+                                  '--log', os.path.join(out, 'chaos.jsonl')],
+                                 stdout=open(os.path.join(out, 'chaos.log'), 'w'), stderr=subprocess.STDOUT)
+        for _ in range(100):
+            if os.path.exists(info) and os.path.getsize(info):
+                break
+            time.sleep(0.1)
+        chaos_info = json.load(open(info))
+        join_port = chaos_info['listen']
     if '--replay' in args:
         rec = os.path.abspath(args[args.index('--replay') + 1])
         d = os.path.join(out, 'replay')
@@ -120,10 +144,11 @@ def main():
         if '--net' in args:  # UDP on this PC instead of shared memory
             del env['MP3NET_PAIR']
             env['MP3NET_KEY'] = net_key
+            env['MP3NET_SNAPS'] = '48'  # the last 48 frames' memory, saved for rdiff when the host finds a difference
             if s == 0:
                 env.update(MP3NET_HOST=str(net_port), MP3NET_BIND='127.0.0.1')
             else:
-                env['MP3NET_JOIN'] = '127.0.0.1:%d' % net_port
+                env['MP3NET_JOIN'] = '127.0.0.1:%d' % join_port
         if '--delay' in args:
             env['MP3NET_DELAY'] = args[args.index('--delay') + 1]
         if '--loose' in args:
@@ -149,8 +174,32 @@ def main():
         seats, secs, pair, ' at speed ' + speed if speed else '',
         ', input delay ' + args[args.index('--delay') + 1] if '--delay' in args else '',
         ', loose' if '--loose' in args else '') + (' over UDP port %d' % net_port if '--net' in args else ''))
+    if chaos and '--outage' in args:  # cut the connection for MS ms, S s after the copies started
+        at, ms = args[args.index('--outage') + 1].split(':')
+        time.sleep(max(0.0, float(at) - 2 * (seats - 1)))
+        subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(chaos_info['rpc']), 'disconnect',
+                        json.dumps({'duration_ms': int(ms)})], capture_output=True)
+        say('outage: connection cut for %s ms' % ms)
     for p in procs:
         p.wait()
+    if chaos:
+        r = subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(chaos_info['rpc']), 'stats'],
+                           capture_output=True, text=True)
+        try:
+            for direction, st in json.loads(r.stdout).items():
+                say('lag box %s: %s' % (direction, ', '.join('%s %s' % kv for kv in st.items())))
+        except ValueError:
+            say('lag box: no stats (%s)' % r.stderr.strip()[-200:])
+        subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(chaos_info['rpc']), 'shutdown'],
+                       capture_output=True)
+        chaos.wait(10)
+    for s in range(seats):  # how long each copy waited for the network (network mode logs it every 900 frames)
+        path = os.path.join(out, 'seat%d' % s, 'autopsy-seat%d.txt' % s)
+        waits = re.findall(r'waited for the network on (\d+) frames, (\d+) ms in all, longest (\d+) ms',
+                           open(path).read()) if os.path.exists(path) else []
+        if waits:
+            say('seat %d waited for the network on %s frames, %s ms in all, longest %s ms (after the first 2 s, up to '
+                'its last 900-frame mark)' % ((s,) + waits[-1]))
 
     # ---- Report ----
     seat0 = os.path.join(out, 'seat0')
@@ -182,12 +231,14 @@ def main():
         say('PASS: all copies identical on every compared frame')
         return
     frame, ovl, ms, what = first
+    m = re.search(r'vs seat (\d+)', what)  # network mode names the seat that differed: compare that one
+    other = int(m.group(1)) if m else 1
     say('FAIL: first difference at frame %d (screen %s, %.1f s into the game):%s' % (frame, ovl, ms / 1000, ''))
     say('   ', what)
     dumps = [sorted(glob.glob(os.path.join(out, 'seat%d' % s, 'autopsy-f%d-seat%d.bin' % (frame, s)))) for s in range(seats)]
-    if all(dumps):
-        say('memory differences (rdiff.py, seat 0 vs seat 1):')
-        r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'rdiff.py'), dumps[0][0], dumps[1][0], '--noise',
+    if dumps[0] and dumps[other]:
+        say('memory differences (rdiff.py, seat 0 vs seat %d):' % other)
+        r = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'rdiff.py'), dumps[0][0], dumps[other][0], '--noise',
                             NOISE if os.path.exists(NOISE) else os.devnull, '--top', '30'],
                            capture_output=True, text=True)
         for line in r.stdout.splitlines():

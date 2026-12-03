@@ -147,6 +147,13 @@ static uint32_t g_noise_lo[MAX_NOISE], g_noise_hi[MAX_NOISE];  // RDRAM offsets,
 static int g_noise_when[MAX_NOISE];  // -1 = always; N = only while bit N of the mod's noise mask is set
 static int g_noise_n;
 static uint32_t g_noise_mask;        // this frame's (NetDigestFrame a3): which conditional ranges apply
+// This frame's ranges to leave out: the static ones whose condition holds, plus the mod's dynamic ones
+// (NetSetDynNoise: picture-loader buffers still being filled by its threads), sorted by start.
+#define MAX_DYN 160
+static uint32_t g_dyn_lo[MAX_DYN], g_dyn_hi[MAX_DYN];
+static int g_dyn_n;
+static uint32_t g_act_lo[MAX_NOISE + MAX_DYN], g_act_hi[MAX_NOISE + MAX_DYN];
+static int g_act_n;
 
 static uint32_t rd32(const uint8_t* rdram, uint32_t addr) {
     return *(const uint32_t*)(rdram + (addr - 0x80000000u));  // words are stored in host order
@@ -176,15 +183,68 @@ static uint64_t hash_region(const uint8_t* rdram, uint32_t addr, uint32_t len) {
 static uint64_t hash_bucket(const uint8_t* rdram, uint32_t b) {
     uint32_t lo = b * BUCKET_SIZE, hi = lo + BUCKET_SIZE, cur = lo;
     uint64_t h = 0x9E3779B97F4A7C15ull ^ b;
-    for (int i = 0; i < g_noise_n; i++) {  // sorted, not overlapping
-        uint32_t nlo = g_noise_lo[i], nhi = g_noise_hi[i];
-        if (g_noise_when[i] >= 0 && !((g_noise_mask >> g_noise_when[i]) & 1u)) continue;  // its condition is off
+    for (int i = 0; i < g_act_n; i++) {  // sorted by start (they may overlap)
+        uint32_t nlo = g_act_lo[i], nhi = g_act_hi[i];
         if (nhi <= cur || nlo >= hi) continue;
         if (nlo > cur) h = hash_words(rdram + cur, nlo - cur, h);
         cur = nhi < hi ? nhi : hi;
     }
     if (cur < hi) h = hash_words(rdram + cur, hi - cur, h);
     return h;
+}
+
+// This frame's ranges to leave out (see g_act_lo).
+static void build_active(void) {
+    g_act_n = 0;
+    for (int i = 0; i < g_noise_n; i++) {
+        if (g_noise_when[i] >= 0 && !((g_noise_mask >> g_noise_when[i]) & 1u)) continue;  // its condition is off
+        g_act_lo[g_act_n] = g_noise_lo[i];
+        g_act_hi[g_act_n++] = g_noise_hi[i];
+    }
+    for (int i = 0; i < g_dyn_n; i++) {
+        int j = g_act_n++;
+        for (; j > 0 && g_act_lo[j - 1] > g_dyn_lo[i]; j--) {  // insert in order
+            g_act_lo[j] = g_act_lo[j - 1];
+            g_act_hi[j] = g_act_hi[j - 1];
+        }
+        g_act_lo[j] = g_dyn_lo[i];
+        g_act_hi[j] = g_dyn_hi[i];
+    }
+}
+
+// NetDebug(tag, a, b, c): a trace line per call into debug-seatN.txt when MP3NET_DEBUG=1 (tests), else nothing.
+static FILE* g_debug;
+static int g_debug_on = -1;
+EXPORT void NetDebug(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    if (g_frame == 0) return;  // settings (log folder, seat) are read at the first NetDigestFrame
+    if (g_debug_on < 0) {
+        char buf[16], path[MAX_PATH];
+        g_debug_on = GetEnvironmentVariableA("MP3NET_DEBUG", buf, sizeof buf) && atoi(buf) != 0;
+        if (g_debug_on) {
+            snprintf(path, sizeof path, "%s\\debug-seat%d.txt", g_dir, g_seat);
+            g_debug = fopen(path, "w");
+        }
+    }
+    if (!g_debug) return;
+    fprintf(g_debug, "%u %u %u %u\n", (uint32_t)ctx->r[4], (uint32_t)ctx->r[5], (uint32_t)ctx->r[6],
+            (uint32_t)ctx->r[7]);
+    fflush(g_debug);  // the game is killed at the end of a test: keep every line
+}
+
+// NetSetDynNoise(list, count): the mod's dynamic noise for this frame: count pairs (address, length) at list.
+// Called right before NetDigestFrame.
+EXPORT void NetSetDynNoise(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t list = (uint32_t)ctx->r[4], n = (uint32_t)ctx->r[5];
+    g_dyn_n = 0;
+    if (n > MAX_DYN) n = MAX_DYN;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t a = *(uint32_t*)(rdram + (list + i * 8 - 0x80000000u));
+        uint32_t len = *(uint32_t*)(rdram + (list + i * 8 + 4 - 0x80000000u));
+        if (a < 0x80000000u || a >= 0x80800000u || len == 0 || len > 0x10000u || a + len > 0x80800000u) continue;
+        g_dyn_lo[g_dyn_n] = (a - 0x80000000u) & ~3u;
+        g_dyn_hi[g_dyn_n++] = (a - 0x80000000u + len + 3) & ~3u;
+    }
 }
 
 static void say(const char* fmt, ...) {
@@ -429,6 +489,7 @@ typedef struct {
     uint32_t ack_a, ack_b;  // INPUT: agreed frames the guest has. FRAME: the guest's reports / digests the host has
     uint32_t first, count;  // reports (INPUT) or agreed packets (FRAME) from frame `first`
     uint32_t dfirst, dcount;  // INPUT: digests from frame dfirst
+    uint32_t dump;            // FRAME: frame + 1 whose memory every copy should save (0 = none)
 } NetHead;
 
 static SOCKET g_sock = INVALID_SOCKET;
@@ -446,7 +507,29 @@ static uint32_t g_agreed[NET_RING][REP_WORDS];  // agreed packets by frame
 static uint32_t g_agreed_upto;                 // contiguous agreed frames (host: made; guest: received)
 static uint32_t g_guest_has[MAX_SEATS];        // host: agreed frames each guest has confirmed
 static uint32_t g_host_has_rep, g_host_has_dig;  // guest: what the host has confirmed of ours
-static uint32_t g_wait_ms, g_wait_frames;      // time spent waiting for the other side
+static uint32_t g_wait_ms, g_wait_frames;      // time spent waiting for the other side (after the first 2 s)
+static uint32_t g_wait_max;                    // longest single wait (ms)
+// MP3NET_SNAPS=K (tests): keep the last K frames' RDRAM, so that when the host finds a difference (a few frames
+// late) every copy can still save that frame's memory for rdiff. K x 8 MB of memory.
+static uint8_t* g_snap;
+static uint32_t g_snap_n, g_snap_frame[64];
+static uint32_t g_dump_req;  // host: frame + 1 to save, sent to every guest; guest: the one it saved
+static void snap_save(uint32_t f, const char* why) {
+    char path[MAX_PATH];
+    if (!g_snap || g_snap_frame[f % g_snap_n] != f) {
+        say("frame %u: memory for it is no longer kept (MP3NET_SNAPS too small)\n", f);
+        return;
+    }
+    snprintf(path, sizeof path, "%s\\autopsy-f%u-seat%d.bin", g_dir, f, g_seat);
+    FILE* fo = fopen(path, "wb");
+    if (!fo) return;
+    fwrite(g_snap + (size_t)(f % g_snap_n) * RDRAM_SIZE, 1, RDRAM_SIZE, fo);
+    fclose(fo);
+    say("frame %u: saved RDRAM (%s): %s\n", f, why, path);
+}
+#define NET_WAIT_FROM 60                       // frames before this wait for the other copies to start: not counted
+
+static const uint8_t* g_rdram;
 
 static uint64_t key_hash(const char* s) {
     uint64_t h = 0xCBF29CE484222325ull;
@@ -505,6 +588,13 @@ static void net_setup(void) {
         bind(g_sock, (struct sockaddr*)&me, sizeof me);  // any local port
         say("network: joining %s:%s as seat %d of %d, input delay %u\n", buf, colon + 1, g_seat, g_seats, g_delay);
     }
+    if (GetEnvironmentVariableA("MP3NET_SNAPS", buf, sizeof buf) && atoi(buf) > 0) {
+        g_snap_n = (uint32_t)atoi(buf);
+        if (g_snap_n > 64) g_snap_n = 64;
+        g_snap = (uint8_t*)malloc((size_t)g_snap_n * RDRAM_SIZE);
+        memset(g_snap_frame, 0xFF, sizeof g_snap_frame);
+        say("network: keeping the last %u frames of memory for autopsies%s\n", g_snap_n, g_snap ? "" : " (NO MEMORY)");
+    }
     for (int s = 0; s < MAX_SEATS; s++) g_rep_upto[s] = g_delay;  // the first report is for frame D
     g_agreed_upto = g_delay;
     g_cmp_next = 0;
@@ -540,6 +630,7 @@ static void host_send(int s) {
     head_init(&h, PK_FRAME, (uint32_t)s);
     h.ack_a = g_rep_upto[s];
     h.ack_b = g_dig_upto[s];
+    h.dump = g_dump_req;
     h.first = g_guest_has[s] < g_delay ? g_delay : g_guest_has[s];
     h.count = h.first < g_agreed_upto ? g_agreed_upto - h.first : 0;
     if (h.count > NET_BATCH) h.count = NET_BATCH;
@@ -601,6 +692,10 @@ static void host_compare(void) {
                     say("frame %u (overlay %#x, %u ms): DIFFERENT: fingerprint vs seat %d (overlay %#x there)%s\n", f,
                         mine->omovl, mine->ms, s, o->omovl, g_mismatches == 1 ? " [new area]" : "");
                 }
+                if (!g_dump_req) {  // the first difference: this copy's memory now, the guests' when they hear
+                    g_dump_req = f + 1;
+                    snap_save(f, "first difference");
+                }
                 break;
             }
         }
@@ -645,6 +740,10 @@ static void net_receive(void) {
                    n >= (int)(sizeof h + h.count * REP_WORDS * 4)) {
             if (h.ack_a > g_host_has_rep) g_host_has_rep = h.ack_a;
             if (h.ack_b > g_host_has_dig) g_host_has_dig = h.ack_b;
+            if (h.dump && !g_dump_req) {
+                g_dump_req = h.dump;
+                snap_save(h.dump - 1, "first difference, asked by the host");
+            }
             for (uint32_t i = 0; i < h.count; i++) {
                 uint32_t f = h.first + i;
                 if (f == g_agreed_upto) {
@@ -676,6 +775,10 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
     g_rep[g_seat][use % NET_RING][0] = local;
     memcpy(g_rep[g_seat][use % NET_RING] + 1, pads_in, PAD_WORDS * 4);
     g_rep_upto[g_seat] = use + 1;
+    if (g_snap) {  // this frame's memory, as the fingerprint below sees it
+        memcpy(g_snap + (size_t)(n % g_snap_n) * RDRAM_SIZE, g_rdram, RDRAM_SIZE);
+        g_snap_frame[n % g_snap_n] = n;
+    }
     NetDigest* d = &g_dig[g_seat][n % NET_RING];
     d->sum = digest_sum(&g_rec);
     d->frame = n;
@@ -692,7 +795,7 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
         return 0xFFFFFFFFu;
     }
     DWORD start = GetTickCount(), last = start, limit = n < 2 + g_delay ? 180000 : 20000;
-    if (g_agreed_upto <= n) g_wait_frames++;
+    if (g_agreed_upto <= n && n >= NET_WAIT_FROM) g_wait_frames++;
     while (g_agreed_upto <= n) {
         fd_set rs;
         struct timeval tv = {0, 10000};
@@ -712,10 +815,14 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
             return local;
         }
     }
-    g_wait_ms += GetTickCount() - start;
+    if (n >= NET_WAIT_FROM) {
+        DWORD w = GetTickCount() - start;
+        g_wait_ms += w;
+        if (w > g_wait_max) g_wait_max = w;
+    }
     if (n % 900 == 899) {
-        say("frame %u (%u ms): waited for the network on %u frames, %u ms in all; %u different so far\n", n, g_rec.ms,
-            g_wait_frames, g_wait_ms, g_mismatches);
+        say("frame %u (%u ms): waited for the network on %u frames, %u ms in all, longest %u ms; %u different so far\n",
+            n, g_rec.ms, g_wait_frames, g_wait_ms, g_wait_max, g_mismatches);
         if (g_net == 1) say("    fingerprints compared for frames 0-%u\n", g_cmp_next ? g_cmp_next - 1 : 0);
     }
     const uint32_t* a = g_agreed[n % NET_RING];
@@ -770,6 +877,7 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     r->named[1] = hash_region(rdram, A_GWSYSTEM, 0xA4);
     r->named[2] = hash_region(rdram, A_GWCOMMON, 0xA4);
     r->named[3] = hash_region(rdram, A_GWSTORY, 0x74);
+    build_active();
     for (uint32_t b = 0; b < BUCKETS; b++) {
         r->bucket[b] = hash_bucket(rdram, b);
     }
@@ -798,6 +906,7 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     } else if (g_shared && !g_pair_dead) {
         agreed = pair_step(rdram, local, pads_in, pads_out);
     } else if (g_net && g_sock != INVALID_SOCKET && !g_net_dead) {
+        g_rdram = rdram;
         agreed = net_step(local, pads_in, pads_out);
     } else {
         memcpy(pads_out, pads_in, PAD_WORDS * 4);  // on its own: this PC's controllers as they are

@@ -31,6 +31,12 @@ typedef struct {
 RECOMP_IMPORT(".", u32 NetDigestFrame(u32 local_flags, NetPads* local_pads, NetPads* agreed_pads, u32 noise_mask));
 // Input delay D (frames): what this PC reports at frame N is used by every PC at frame N + D. 0 = no delay.
 RECOMP_IMPORT(".", u32 NetGetDelay(void));
+// The desync checker's dynamic noise for this frame: count (address, length) pairs (see pic_dyn_noise).
+RECOMP_IMPORT(".", void NetSetDynNoise(u32* list, u32 count));
+// Debug trace (MP3NET_DEBUG=1 in the DLL; otherwise it does nothing): one line "tag a b c" per call.
+RECOMP_IMPORT(".", void NetDebug(u32 tag, u32 a, u32 b, u32 c));
+static u32 pic_dyn_noise(u32* list);
+static u32 sDyn[2 * (36 * 2 + 1) * 2];
 #define NP_FLAG_SOUND_BUSY 1
 
 extern u8 rand8(void);
@@ -159,6 +165,7 @@ RECOMP_PATCH s16 FlushController(void) {
     u16 pressed[4], repeat[4];
 
     take_local_readings();
+    NetSetDynNoise(sDyn, pic_dyn_noise(sDyn));
     sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here() | voice_flags_here() |
                              pic_flags_here(),
                            &sLocal, &sAgreedPads, noise_mask());
@@ -591,6 +598,7 @@ static u32 pic_flags_here(void) {
     s32 i, have = sPicQueue != 0 ? sPicQueue->validCount : 0;
     sPicAt[sFrame % NP_PIC_RING].taken = sPicTaken;
     sPicAt[sFrame % NP_PIC_RING].epoch = sPicEpoch;
+    NetDebug(3, sFrame, have, sPicTaken | (sPicEpoch << 16));
     for (i = 0; i < NP_PIC_MAX; i++) {
         if (have <= i) {
             f |= NP_FLAG_PIC_MISSING(i);
@@ -616,22 +624,67 @@ static void pic_take_agreed(void) {
         n -= (s32)(sPicTaken - sPicAt[then].taken);
     }
     sPicAllow = n > 0 ? n : 0;
+    NetDebug(1, sFrame, (sAgreed >> 29) | (sPicTaken << 8), sPicAllow | (sPicEpoch << 8) | (sPicAt[then].taken << 16));
 }
 
 // The desync checker's noise mask (noise.txt "when=N"): bit 0 = shared_board's tile loader running, bit 1 =
 // name_81's, i.e. its drain ran in the last 60 frames (it runs every frame the board background is drawn). Its two
 // threads' stacks and queues are overlay memory that other overlays use for real data, so they are left out only
 // then. Game code decides when the drain runs, so the mask is the same on every PC.
+// Running = from its start (hook below) until the board closes it (MBBackClose / MBDBackClose), and 60 frames after
+// its last drain or its close (the game can stop drawing the background for a while, e.g. an event scene over the
+// board, while the decoder still finishes tiles: a mask from drains alone dropped then, 2026-12-02 chaos tests).
 static u32 sPicSeen[2] = {NP_NEVER, NP_NEVER};
+static u32 sPicAlive[2];
 static u32 noise_mask(void) {
     u32 m = 0;
     s32 i;
     for (i = 0; i < 2; i++) {
-        if (sPicSeen[i] != NP_NEVER && sFrame - sPicSeen[i] <= 60) {
+        if (sPicAlive[i] || (sPicSeen[i] != NP_NEVER && sFrame - sPicSeen[i] <= 60)) {
             m |= 1u << i;
         }
     }
     return m;
+}
+
+// The desync checker's dynamic noise: a tile on its way fills its slot's packed bytes (loader thread, from the ROM)
+// and then its pixels (decoder thread) at real-time moments, so for a while one PC has them and another not yet;
+// they end the same everywhere, and the game only takes the tile at the agreed drain. So while a slot's tile is on
+// its way (packed bytes still held, on the game's heap) both buffers are left out of the fingerprints. Slots: 36 of
+// 0x14 bytes (+4 pixels, 0x1800 bytes; +8 packed bytes; +0x10 their size), shared_board's at 0x80102DD8 and
+// name_81's at 0x80102D48, read only while that loader runs (noise mask), as other overlays use that memory.
+// (The recomp's 88 extra slots hold theirs outside the compared memory, unless its buffer was too small.)
+// Also the decoder's 0x300-byte work buffer, which the board's opening code takes from the heap (pointer at
+// 0x80102DCC / name_81 0x80102D3C; func_800E6630_shared_board / func_800E4F50_name_81) and only the decoder thread
+// uses until the board closes (MBBackClose / MBDBackClose free it).
+static u32 pic_dyn_noise(u32* list) {
+    u32 n = 0, mask = noise_mask();
+    s32 l, i;
+    for (l = 0; l < 2; l++) {
+        u8* base = (u8*)(l == 0 ? 0x80102DD8 : 0x80102D48);
+        u32 work = *(u32*)(l == 0 ? 0x80102DCC : 0x80102D3C);
+        if (!(mask & (1u << l))) {
+            continue;
+        }
+        if (work >= 0x80000000u && work < 0x80800000u) {
+            list[n++] = work;
+            list[n++] = 0x300;
+        }
+        for (i = 0; i < 36; i++) {
+            u8* e = base + i * 0x14;
+            u32 pix = *(u32*)(e + 4), data = *(u32*)(e + 8), size = *(u32*)(e + 0x10);
+            if (data == 0 || data >= 0x80800000u) {
+                continue;
+            }
+            list[n++] = data;
+            list[n++] = size;
+            if (pix != 0 && pix < 0x80800000u) {
+                list[n++] = pix;
+                list[n++] = 0x1800;
+            }
+        }
+    }
+    return n / 2;
 }
 
 static void pic_drain(NpMesgQueue* q) {
@@ -642,9 +695,11 @@ static void pic_drain(NpMesgQueue* q) {
         sPicAllow = 0;
         sPicEpoch++;
     }
+    NetDebug(2, sFrame, q->validCount, sPicAllow | (sPicTaken << 8));
     while (sPicAllow > 0 && osRecvMesg(q, &req, 0) == 0) {
         sPicAllow--;
         sPicTaken++;
+        NetDebug(4, sFrame, (u32)req, req != 0 ? req[2] : 0);
         if (req != 0) {
             if (req[2] < 0x80800000u) {  // not the recomp's own buffer (see above)
                 HuMemMemoryFreePerm((void*)req[2]);
@@ -655,16 +710,76 @@ static void pic_drain(NpMesgQueue* q) {
 }
 
 RECOMP_FORCE_PATCH void func_800E7018_shared_board_000FAC38(void) { pic_drain((NpMesgQueue*)0x80104928); }
+
+// Boards (shared_board) never reach the drain above: the recomp's widescreen background (its patches/background.c)
+// draws them with its own func_800E86CC, which calls its own func_800E7018 directly, and that one takes every tile the
+// decoder has finished by then, a real-time amount (2026-12-02 chaos tests: one PC had freed a tile's packed bytes,
+// another still held them). So before that draw, this PC waits until the loader has finished every tile it was sent;
+// then the draw takes all of them, on every PC alike. Only the game thread sends tiles (from that same draw), so
+// "everything sent is done" holds still while we wait. Normally the loader finished long ago (it has had a whole
+// frame) and nothing waits. The wait is short sleeps on a timer (so the loader threads get to run), and gives up after
+// about 2 s (a loader that was stopped; then this frame is the old way).
+static u32 np_queue_total(NpMesgQueue* q) {  // messages ever sent to q, counted round its length
+    s32 valid = *(volatile s32*)&q->validCount;  // read before first: a receive moves first, then validCount,
+    s32 first = *(volatile s32*)&q->first;       // so a receive in between can only make this one too many
+    return (u32)(first + valid) % (u32)q->msgCount;
+}
+extern s32 osCreateMesgQueue(void* mq, void* msgs, s32 count);
+extern s32 osSetTimer(void* t, unsigned long long countdown, unsigned long long interval, void* mq, void* msg);
+static NpMesgQueue sNapQueue;
+static void* sNapMsgs[1];
+static unsigned long long sNapTimer[4];  // an OSTimer (32 bytes)
+static void np_nap(void) {  // about 1 ms, letting lower-priority game threads run
+    if (sNapQueue.msgCount == 0) {
+        osCreateMesgQueue(&sNapQueue, sNapMsgs, 1);
+    }
+    osSetTimer(sNapTimer, 46875, 0, &sNapQueue, (void*)1);  // the N64's count runs at 46.875 MHz
+    osRecvMesg(&sNapQueue, 0, 1);
+}
+RECOMP_HOOK("func_800E86CC_shared_board_000FC2EC") void netplay_board_tiles_settle(void) {
+    NpMesgQueue* sent = (NpMesgQueue*)0x80103468;  // the loader thread's queue: every tile sent
+    NpMesgQueue* done = (NpMesgQueue*)0x80104928;  // the decoder's: every tile finished
+    s32 naps = 0, same = 0;
+    if (!sPicAlive[0] || sent->msgCount <= 0 || sent->msgCount != done->msgCount) {
+        return;
+    }
+    while (same < 2) {  // twice in a row, to be sure
+        if (np_queue_total(sent) == np_queue_total(done)) {
+            same++;
+            continue;
+        }
+        same = 0;
+        if (naps++ >= 2000) {
+            NetDebug(5, sFrame, np_queue_total(sent), np_queue_total(done));
+            return;
+        }
+        np_nap();
+    }
+    if (naps > 0) {
+        NetDebug(6, sFrame, naps, 0);
+    }
+}
 RECOMP_FORCE_PATCH void func_800E59B0_name_81_000CD780(void) { pic_drain((NpMesgQueue*)0x80104740); }
 // The loaders' threads start (and run) before the first drain: their memory counts as "loader running" from here.
 // A (re)started loader has a fresh done queue: reports from before it are about the old one (new epoch).
 RECOMP_HOOK("func_800E6EC8_shared_board_000FAAE8") void netplay_board_loader_start(void) {
     sPicSeen[0] = sFrame;
+    sPicAlive[0] = 1;
     sPicEpoch++;
     sPicAllow = 0;
 }
 RECOMP_HOOK("func_800E5860_name_81_000CD630") void netplay_duel_loader_start(void) {
     sPicSeen[1] = sFrame;
+    sPicAlive[1] = 1;
     sPicEpoch++;
     sPicAllow = 0;
+}
+// The board closing its background (the game's; the recomp leaves these alone): the loader stops.
+RECOMP_HOOK("MBBackClose") void netplay_board_loader_close(void) {
+    sPicAlive[0] = 0;
+    sPicSeen[0] = sFrame;
+}
+RECOMP_HOOK("MBDBackClose") void netplay_duel_loader_close(void) {
+    sPicAlive[1] = 0;
+    sPicSeen[1] = sFrame;
 }
