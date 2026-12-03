@@ -20,7 +20,7 @@ SETTING_DIRS = ['saves', 'mod_config']
 # Mod builds to put in the copy: (build folder, files).
 MODS = [
     ('unlock_all', ['mp3_unlock_all.nrm']),
-    ('costume_swap', ['mp3_costume_swap.nrm']),
+    ('costume_swap', ['mp3_costume_swap.nrm', 'mp3_costume_swap.dll']),  # 0.18.0+ has a native library
     ('quick_start', ['mp3_quick_start.nrm', 'mp3_quick_start_watch.nrm']),
     ('menu_bot', ['mp3_menu_bot.nrm']),
     ('netplay', ['mp3_netplay.nrm', 'mp3_netplay.dll']),
