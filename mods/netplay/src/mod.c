@@ -38,6 +38,8 @@ static u32 sAgreed; // this frame's agreed flags
 static u32 sound_busy_here(void);
 static u32 song_flags_here(void);
 static u32 voice_flags_here(void);
+static u32 pic_flags_here(void);
+static void pic_take_agreed(void);
 
 // ---- Controllers ----
 // The controller thread puts one reading of all 4 ports (OSContPad x 4) into the ring D_800ABE40_main[8][4] every
@@ -152,8 +154,10 @@ RECOMP_PATCH s16 FlushController(void) {
     u16 pressed[4], repeat[4];
 
     take_local_readings();
-    sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here() | voice_flags_here(),
+    sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here() | voice_flags_here() |
+                             pic_flags_here(),
                            &sLocal, &sAgreedPads);
+    pic_take_agreed();
     sFrame++;
     put_agreed_readings();
 
@@ -378,7 +382,7 @@ RECOMP_PATCH u32 func_80105F7C_storyresult(u32 seed) { return det_random(seed); 
 // and the functions that take a voice number (all asm; rewritten from their disassembly) translate it back. A
 // stand-in whose real sound already ended (or never got a voice on this PC) is skipped. -1 still means "all".
 // Mod memory sits at 0x81000000+, outside the compared game memory, so the per-PC real numbers don't count.
-#define NP_VOICES 24
+#define NP_VOICES 24  // flag bits 5..28 (29-31: picture loader)
 #define NP_FLAG_VOICE(v) (1u << (5 + (v)))
 #define NP_NEVER 0xFFFFFFFFu
 extern s16 D_800A1910_main;
@@ -542,3 +546,64 @@ RECOMP_PATCH s32 func_8004AD8C_main(s16 id) {
     }
     return r;
 }
+
+// ---- Picture loader: "which pictures are finished?" ----
+// Board overlays (shared_board, and the same code in name_81) unpack background tiles on two threads of their own:
+// requests go to one queue, a loader thread reads the packed data, a decoder thread unpacks it and posts the request
+// to a "done" queue. Every frame the game drains that queue without waiting (func_800E7018_shared_board /
+// func_800E59B0_name_81) and frees each finished tile's packed data (HuMemMemoryFreePerm(req+0x8), then 0). How far
+// the decoder got by then depends on the PC's speed, so the free happened on different frames (4-seat test at 8x,
+// frame 599). Worse, the recomp's wide-screen tile picker (mario-party-3-recomp patches/background.c tile_slot) only
+// sends another tile while fewer than 12 still hold packed data, so a slow PC could reserve memory differently.
+// Here each PC reports at the frame's start which of the next 3 finished tiles it does NOT have yet (bits 29-31;
+// done messages come in request order, so "the k-th" is the same tile everywhere), and the drain takes only as many
+// as every PC has. The recomp patches these drains itself (shared_board in v0.2.18, name_81 later) to skip freeing
+// its own buffers for tiles past 4:3 (board_back_own_archive: its patch memory, 0x80801000-0x81000000), so this is
+// a force patch that keeps that rule: only game-heap bytes (below 0x80800000) are freed.
+#define NP_FLAG_PIC_MISSING(i) (1u << (29 + (i)))
+#define NP_PIC_MAX 3
+typedef struct { u32 mtqueue, fullqueue; s32 validCount, first, msgCount; void* msg; } NpMesgQueue;
+extern void HuMemMemoryFreePerm(void* p);
+static NpMesgQueue* sPicQueue;  // the done queue drained last (shared_board's or name_81's)
+static s32 sPicAllow;           // finished tiles every PC has, not yet taken this frame
+
+// At the frame's start (FlushController): this PC's bits. A stale queue after its overlay is gone only changes an
+// allowance nobody uses; a drain of another queue resets it (below).
+static u32 pic_flags_here(void) {
+    u32 f = 0;
+    s32 i, have = sPicQueue != 0 ? sPicQueue->validCount : 0;
+    for (i = 0; i < NP_PIC_MAX; i++) {
+        if (have <= i) {
+            f |= NP_FLAG_PIC_MISSING(i);
+        }
+    }
+    return f;
+}
+
+static void pic_take_agreed(void) {
+    s32 n = 0;
+    while (n < NP_PIC_MAX && !(sAgreed & NP_FLAG_PIC_MISSING(n))) {
+        n++;
+    }
+    sPicAllow = n;
+}
+
+static void pic_drain(NpMesgQueue* q) {
+    u32* req;
+    if (q != sPicQueue) {  // a loader this frame's agreement wasn't about: from the next frame on
+        sPicQueue = q;
+        sPicAllow = 0;
+    }
+    while (sPicAllow > 0 && osRecvMesg(q, &req, 0) == 0) {
+        sPicAllow--;
+        if (req != 0) {
+            if (req[2] < 0x80800000u) {  // not the recomp's own buffer (see above)
+                HuMemMemoryFreePerm((void*)req[2]);
+            }
+            req[2] = 0;
+        }
+    }
+}
+
+RECOMP_FORCE_PATCH void func_800E7018_shared_board_000FAC38(void) { pic_drain((NpMesgQueue*)0x80104928); }
+RECOMP_FORCE_PATCH void func_800E59B0_name_81_000CD780(void) { pic_drain((NpMesgQueue*)0x80104740); }

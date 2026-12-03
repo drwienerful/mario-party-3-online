@@ -70,3 +70,7 @@
 # The graphics thread writes these while the game runs, so a fingerprint and a dump a moment later can disagree.
 # Cartridge-data loads: the sound thread loads sound data on its own clock through the same queue as the game.
 0x800a9718 0x800a9730  # D_800A9718_main: load-done queue (func_80000FE4 / func_800007FC_main)
+# Picture decoder (HVQ) working state: board overlays decode background tiles on a thread of their own, so how far a
+# decode got at a frame depends on the PC. Only the decoder uses it (xref --exact: hvqMpsInit1/DecodeStart1/Decode1,
+# func_800665E0..func_800694D0_main); the game only takes finished tiles, through netplay's agreed drain (mod.c).
+0x800be090 0x800c1560  # sHvqHasSecondLumaRow .. sHvqSampleRoundingBias (clamp tables before it stay compared)
