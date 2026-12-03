@@ -708,8 +708,11 @@ static void net_handshake(void) {
                 last = now;
             }
         }
-        if (now - t0 > 180000) {
-            say("network: not everyone answered in 3 minutes; input delay %u as set\n", g_delay);
+        if (now - t0 > 3 * g_give_up) {  // nobody (or not everybody) came in 3 min: play offline, and say so
+            say("network: not everyone answered in 3 minutes (%s); playing offline\n",
+                heard_any ? "heard from some" : "heard nothing at all");
+            g_ended = 8;  // "couldn't connect" (NetPending; the mod's note)
+            g_net_dead = 1;
             break;
         }
     }
@@ -750,7 +753,17 @@ static void net_setup(void) {
             g_delay_auto ? "from the ping" : "as set");
     } else if (GetEnvironmentVariableA("MP3NET_JOIN", buf, sizeof buf)) {
         struct addrinfo hints, *res = NULL;
-        char* colon = strrchr(buf, ':');
+        char* colon;
+        {  // spaces typed around the address or the port are not part of it
+            char tmp[256];
+            size_t k = 0;
+            for (const char* c = buf; *c && k + 1 < sizeof tmp; c++) {
+                if (*c != ' ' && *c != '\t') tmp[k++] = *c;
+            }
+            tmp[k] = 0;
+            memcpy(buf, tmp, k + 1);
+        }
+        colon = strrchr(buf, ':');
         g_net = 2;
         if (g_seat < 1) g_seat = 1;
         if (!colon) return;
@@ -1211,7 +1224,7 @@ EXPORT void NetPending(uint8_t* rdram, recomp_context* ctx) {
         uint32_t secs = (GetTickCount() - g_pend_start) / 1000;
         r = 1 | (waiting_for() << 8) | ((secs > 0xFFFF ? 0xFFFF : secs) << 16);
     }
-    if (g_ended) r |= 2 | (g_ended << 4);
+    if (g_ended) r |= 2 | ((g_ended & 0xF) << 4);
     ctx->r[2] = r;
 }
 

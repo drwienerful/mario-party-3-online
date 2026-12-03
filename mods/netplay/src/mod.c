@@ -876,9 +876,11 @@ static void note_apply(void) {
     }
     if (sNoteHave == NOTE_START) {
         d = put_str(sNoteText, sNoteStart);
+    } else if ((sNoteHave & NOTE_ENDED) && ((sNoteHave >> 4) & 0xF) == 8) {
+        d = put_str(sNoteText, "Couldn't reach the other players: playing offline. Close the game and try again.");
     } else if (sNoteHave & NOTE_ENDED) {
         d = put_str(sNoteText, "Player ");
-        d = put_u32(d, (sNoteHave >> 4) & 7);
+        d = put_u32(d, (sNoteHave >> 4) & 0xF);
         d = put_str(d, " left: the online match has ended.");
     } else {
         d = put_str(sNoteText, "Waiting for ");
@@ -952,7 +954,7 @@ static void note_status(u32 st) {
         return;
     }
     if (st & 2) {
-        sNoteWant = NOTE_ENDED | (((st >> 4) & 7) << 4);
+        sNoteWant = NOTE_ENDED | (((st >> 4) & 0xF) << 4);
     }
     note_apply();
 }
