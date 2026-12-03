@@ -21,7 +21,14 @@
 //                   frame, sent D frames ago), as over a network, so copies run up to D frames apart. Fingerprints
 //                   are then compared D frames late and no RDRAM is saved (the copies are on different frames);
 //                   rerun without it to get the memory files.
+//   MP3NET_HOST     network mode, this copy hosts (seat 0): the UDP port to listen on. MP3NET_BIND = the address
+//                   to listen on (default 0.0.0.0; the tests use 127.0.0.1, which needs no firewall permission).
+//   MP3NET_JOIN     network mode, this copy joins: the host's "address:port"; MP3NET_SEAT = its seat (1-3).
+//                   Network mode (see "Network link" below) uses MP3NET_SEATS, MP3NET_DELAY (default 2) and
+//                   MP3NET_KEY (a shared secret; packets without it are ignored). Copies run up to D frames apart,
+//                   as in loose pair mode; the host compares every seat's fingerprints and writes the differences.
 //   MP3NET_DUMP_AT  also save RDRAM at this frame (any mode).
+//   MP3NET_BREAK_AT test of the checker: at this frame, change this copy's random seed (a deliberate desync).
 //   MP3NET_FAKE_PAD 1: this copy's controller 1 plays itself on a fixed pattern (A and B taps, stick left/right);
 //                   2: the same plus Start taps on the minigame rules screen (tools/testrun.py --fake-pad),
 //                   for testing input without a person.
@@ -47,7 +54,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <mstcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 
 #define EXPORT __declspec(dllexport)
 
@@ -109,6 +122,7 @@ static int g_seat, g_seats = 2, g_pair_dead;
 static uint32_t g_delay;  // MP3NET_DELAY (pair mode only)
 static int g_loose;       // MP3NET_LOOSE
 static uint32_t g_dump_at = 0xFFFFFFFFu;
+static uint32_t g_break_at = 0xFFFFFFFFu;
 static int g_fake_pad;
 static int g_dumped;
 static uint32_t g_mismatches;
@@ -214,6 +228,9 @@ static void load_noise(void) {
     }
 }
 
+static int g_net;  // 1 = host, 2 = guest (network mode)
+static void net_setup(void);
+
 static void setup(void) {
     char buf[MAX_PATH], path[MAX_PATH];
     DWORD n = GetEnvironmentVariableA("MP3NET_LOG", g_dir, sizeof g_dir);
@@ -231,6 +248,7 @@ static void setup(void) {
     load_noise();
     if (GetEnvironmentVariableA("MP3NET_DUMP_AT", buf, sizeof buf)) g_dump_at = (uint32_t)strtoul(buf, NULL, 0);
     if (GetEnvironmentVariableA("MP3NET_FAKE_PAD", buf, sizeof buf)) g_fake_pad = atoi(buf);
+    if (GetEnvironmentVariableA("MP3NET_BREAK_AT", buf, sizeof buf)) g_break_at = (uint32_t)strtoul(buf, NULL, 0);
     if (GetEnvironmentVariableA("MP3NET_SEAT", buf, sizeof buf)) g_seat = atoi(buf) & 3;
     if (GetEnvironmentVariableA("MP3NET_SEATS", buf, sizeof buf)) g_seats = atoi(buf);
     if (g_seats < 2 || g_seats > MAX_SEATS) g_seats = 2;
@@ -261,8 +279,14 @@ static void setup(void) {
         }
         g_fake_pad = 0;  // the recording's controllers, nothing else
     }
-    if (g_play || !GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) g_delay = 0;  // delay is a pair setting
-    if (!g_play && GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
+    if (!g_play && (GetEnvironmentVariableA("MP3NET_HOST", buf, sizeof buf) ||
+                    GetEnvironmentVariableA("MP3NET_JOIN", buf, sizeof buf))) {
+        if (!GetEnvironmentVariableA("MP3NET_DELAY", buf, sizeof buf)) g_delay = 2;
+        net_setup();
+    } else if (g_play || !GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
+        g_delay = 0;  // delay is a pair / network setting
+    }
+    if (!g_play && !g_net && GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
         char name[MAX_PATH];
         snprintf(name, sizeof name, "Local\\mp3net_%s", buf);
         HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(Shared), name);
@@ -387,6 +411,318 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* 
     return agreed;
 }
 
+
+// ==== Network link (MP3NET_HOST / MP3NET_JOIN) ====
+// Star through the host: each guest sends the host its reports (local flags + controllers, made at frame N for
+// frame N + D), the host makes each frame's agreed packet once it has every seat's report for that frame and sends
+// it to every guest. Every packet repeats everything the other side hasn't confirmed yet (up to 16 frames), so a
+// lost packet costs nothing; while a copy waits it sends again every 10 ms. Guests also send their fingerprint of
+// each frame; the host compares them with its own (the desync check, no memory saves in this mode).
+#define REP_WORDS  (1 + PAD_WORDS)  // flags, then the 4 ports' controllers (pads_in / pads_out layout)
+#define NET_RING   256
+#define NET_BATCH  16
+#define NET_MAGIC  0x4E33504Du      // "MP3N"
+enum { PK_INPUT = 1, PK_FRAME = 2 };
+typedef struct { uint64_t sum; uint32_t frame, omovl, ms, pad; } NetDigest;
+typedef struct {
+    uint32_t magic, key_lo, key_hi, type, seat;
+    uint32_t ack_a, ack_b;  // INPUT: agreed frames the guest has. FRAME: the guest's reports / digests the host has
+    uint32_t first, count;  // reports (INPUT) or agreed packets (FRAME) from frame `first`
+    uint32_t dfirst, dcount;  // INPUT: digests from frame dfirst
+} NetHead;
+
+static SOCKET g_sock = INVALID_SOCKET;
+static struct sockaddr_in g_peer[MAX_SEATS];  // host: each guest's address (learned); guest: [0] = the host
+static int g_peer_known[MAX_SEATS];
+static uint64_t g_key;
+static int g_net_dead;
+// Host: every seat's reports by target frame, and how far each is contiguous (frames < D never get reports).
+static uint32_t g_rep[MAX_SEATS][NET_RING][REP_WORDS];
+static uint32_t g_rep_upto[MAX_SEATS];
+static NetDigest g_dig[MAX_SEATS][NET_RING];  // fingerprints by frame (host: own = [0]; guests' as they arrive)
+static uint32_t g_dig_upto[MAX_SEATS];          // contiguous frames with a fingerprint
+static uint32_t g_cmp_next;                    // host: next frame to compare
+static uint32_t g_agreed[NET_RING][REP_WORDS];  // agreed packets by frame
+static uint32_t g_agreed_upto;                 // contiguous agreed frames (host: made; guest: received)
+static uint32_t g_guest_has[MAX_SEATS];        // host: agreed frames each guest has confirmed
+static uint32_t g_host_has_rep, g_host_has_dig;  // guest: what the host has confirmed of ours
+static uint32_t g_wait_ms, g_wait_frames;      // time spent waiting for the other side
+
+static uint64_t key_hash(const char* s) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    for (; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001B3ull;
+    return h;
+}
+
+static void net_setup(void) {
+    char buf[256], bind_addr[64] = "0.0.0.0";
+    WSADATA wsa;
+    struct sockaddr_in me;
+    u_long nb = 1;
+    BOOL off = FALSE;
+    DWORD ret = 0;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return;
+    g_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_sock == INVALID_SOCKET) return;
+    ioctlsocket(g_sock, FIONBIO, &nb);
+    // Windows turns a "port unreachable" reply into an error on the next receive; a guest starting late would
+    // otherwise break the host's socket.
+    WSAIoctl(g_sock, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &ret, NULL, NULL);
+    GetEnvironmentVariableA("MP3NET_KEY", buf, sizeof buf) ? (void)0 : (void)strcpy(buf, "mp3net");
+    g_key = key_hash(buf);
+    memset(&me, 0, sizeof me);
+    me.sin_family = AF_INET;
+    if (GetEnvironmentVariableA("MP3NET_HOST", buf, sizeof buf)) {
+        g_net = 1;
+        g_seat = 0;
+        me.sin_port = htons((u_short)atoi(buf));
+        GetEnvironmentVariableA("MP3NET_BIND", bind_addr, sizeof bind_addr);
+        inet_pton(AF_INET, bind_addr, &me.sin_addr);
+        if (bind(g_sock, (struct sockaddr*)&me, sizeof me) != 0) {
+            say("network: can't listen on %s:%s (error %d)\n", bind_addr, buf, WSAGetLastError());
+            closesocket(g_sock);
+            g_sock = INVALID_SOCKET;
+            return;
+        }
+        say("network: hosting on %s:%s, %d seats, input delay %u\n", bind_addr, buf, g_seats, g_delay);
+    } else if (GetEnvironmentVariableA("MP3NET_JOIN", buf, sizeof buf)) {
+        struct addrinfo hints, *res = NULL;
+        char* colon = strrchr(buf, ':');
+        g_net = 2;
+        if (g_seat < 1) g_seat = 1;
+        if (!colon) return;
+        *colon = 0;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        if (getaddrinfo(buf, colon + 1, &hints, &res) != 0 || !res) {
+            say("network: can't find the host %s\n", buf);
+            return;
+        }
+        memcpy(&g_peer[0], res->ai_addr, sizeof g_peer[0]);
+        g_peer_known[0] = 1;
+        freeaddrinfo(res);
+        bind(g_sock, (struct sockaddr*)&me, sizeof me);  // any local port
+        say("network: joining %s:%s as seat %d of %d, input delay %u\n", buf, colon + 1, g_seat, g_seats, g_delay);
+    }
+    for (int s = 0; s < MAX_SEATS; s++) g_rep_upto[s] = g_delay;  // the first report is for frame D
+    g_agreed_upto = g_delay;
+    g_cmp_next = 0;
+}
+
+static uint64_t digest_sum(const DigestRecord* r) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ r->rnd_seed ^ ((uint64_t)(uint32_t)r->omovl << 32);
+    h = hash_words((const uint8_t*)r->named, sizeof r->named, h);
+    return hash_words((const uint8_t*)r->bucket, sizeof r->bucket, h);
+}
+
+static void net_send(int to, const NetHead* h, const void* body, size_t len) {
+    char pkt[sizeof(NetHead) + NET_BATCH * REP_WORDS * 4 + NET_BATCH * sizeof(NetDigest)];
+    memcpy(pkt, h, sizeof *h);
+    memcpy(pkt + sizeof *h, body, len);
+    sendto(g_sock, pkt, (int)(sizeof *h + len), 0, (struct sockaddr*)&g_peer[to], sizeof g_peer[to]);
+}
+
+static void head_init(NetHead* h, uint32_t type, uint32_t seat) {
+    memset(h, 0, sizeof *h);
+    h->magic = NET_MAGIC;
+    h->key_lo = (uint32_t)g_key;
+    h->key_hi = (uint32_t)(g_key >> 32);
+    h->type = type;
+    h->seat = seat;
+}
+
+// Host: every agreed packet a guest hasn't confirmed (up to 16), plus what we have of its reports and digests.
+static void host_send(int s) {
+    uint32_t body[NET_BATCH * REP_WORDS];
+    NetHead h;
+    if (!g_peer_known[s]) return;
+    head_init(&h, PK_FRAME, (uint32_t)s);
+    h.ack_a = g_rep_upto[s];
+    h.ack_b = g_dig_upto[s];
+    h.first = g_guest_has[s] < g_delay ? g_delay : g_guest_has[s];
+    h.count = h.first < g_agreed_upto ? g_agreed_upto - h.first : 0;
+    if (h.count > NET_BATCH) h.count = NET_BATCH;
+    for (uint32_t i = 0; i < h.count; i++) memcpy(body + i * REP_WORDS, g_agreed[(h.first + i) % NET_RING], REP_WORDS * 4);
+    net_send(s, &h, body, h.count * REP_WORDS * 4);
+}
+
+// Guest: our reports and fingerprints the host hasn't confirmed (up to 16 each), plus the agreed frames we have.
+static void guest_send(void) {
+    uint32_t body[NET_BATCH * REP_WORDS + NET_BATCH * sizeof(NetDigest) / 4];
+    NetHead h;
+    head_init(&h, PK_INPUT, (uint32_t)g_seat);
+    h.ack_a = g_agreed_upto;
+    h.first = g_host_has_rep < g_delay ? g_delay : g_host_has_rep;
+    h.count = h.first < g_rep_upto[g_seat] ? g_rep_upto[g_seat] - h.first : 0;
+    if (h.count > NET_BATCH) h.count = NET_BATCH;
+    for (uint32_t i = 0; i < h.count; i++) memcpy(body + i * REP_WORDS, g_rep[g_seat][(h.first + i) % NET_RING], REP_WORDS * 4);
+    h.dfirst = g_host_has_dig;
+    h.dcount = h.dfirst < g_dig_upto[g_seat] ? g_dig_upto[g_seat] - h.dfirst : 0;
+    if (h.dcount > NET_BATCH) h.dcount = NET_BATCH;
+    for (uint32_t i = 0; i < h.dcount; i++)
+        memcpy((uint8_t*)(body + h.count * REP_WORDS) + i * sizeof(NetDigest), &g_dig[g_seat][(h.dfirst + i) % NET_RING],
+               sizeof(NetDigest));
+    net_send(0, &h, body, h.count * REP_WORDS * 4 + h.dcount * sizeof(NetDigest));
+}
+
+// Host: the agreed packet for every frame all seats have reported.
+static void host_make_agreed(void) {
+    for (;;) {
+        uint32_t f = g_agreed_upto, *a = g_agreed[f % NET_RING];
+        for (int s = 0; s < g_seats; s++) {
+            if (g_rep_upto[s] <= f) return;
+        }
+        a[0] = 0;
+        for (int s = 0; s < g_seats; s++) a[0] |= g_rep[s][f % NET_RING][0];
+        uint32_t* pads = a + 1;
+        for (int p = 0; p < 4; p++) {  // player p = seat p's controller 1
+            const uint32_t* src = p < g_seats ? g_rep[p][f % NET_RING] + 1 : NULL;
+            for (int k = 0; k < NP_READS; k++) pads[p * NP_READS + k] = src ? src[0 * NP_READS + k] : 0;
+            pads[PAD_ERR(p)] = src ? src[PAD_ERR(0)] : NO_CONTROLLER;
+        }
+        g_agreed_upto = f + 1;
+    }
+}
+
+// Host: compare every frame all seats have fingerprinted.
+static void host_compare(void) {
+    for (;;) {
+        uint32_t f = g_cmp_next;
+        for (int s = 0; s < g_seats; s++) {
+            if (g_dig_upto[s] <= f) return;
+        }
+        const NetDigest* mine = &g_dig[0][f % NET_RING];
+        for (int s = 1; s < g_seats; s++) {
+            const NetDigest* o = &g_dig[s][f % NET_RING];
+            if (o->sum != mine->sum) {
+                g_mismatches++;
+                if (g_mismatches <= 20 || (g_mismatches % 300) == 0) {
+                    say("frame %u (overlay %#x, %u ms): DIFFERENT: fingerprint vs seat %d (overlay %#x there)%s\n", f,
+                        mine->omovl, mine->ms, s, o->omovl, g_mismatches == 1 ? " [new area]" : "");
+                }
+                break;
+            }
+        }
+        g_cmp_next = f + 1;
+    }
+}
+
+static void net_receive(void) {
+    char pkt[2048];
+    struct sockaddr_in from;
+    int fl = sizeof from, n;
+    while ((n = recvfrom(g_sock, pkt, sizeof pkt, 0, (struct sockaddr*)&from, &fl)) >= (int)sizeof(NetHead)) {
+        NetHead h;
+        memcpy(&h, pkt, sizeof h);
+        fl = sizeof from;
+        if (h.magic != NET_MAGIC || h.key_lo != (uint32_t)g_key || h.key_hi != (uint32_t)(g_key >> 32)) continue;
+        if (h.count > NET_BATCH || h.dcount > NET_BATCH) continue;
+        const uint32_t* body = (const uint32_t*)(pkt + sizeof h);
+        if (g_net == 1 && h.type == PK_INPUT && h.seat >= 1 && h.seat < (uint32_t)g_seats &&
+            n >= (int)(sizeof h + h.count * REP_WORDS * 4 + h.dcount * sizeof(NetDigest))) {
+            int s = (int)h.seat;
+            if (!g_peer_known[s]) say("network: seat %d joined\n", s);
+            g_peer[s] = from;  // (re)learned every packet: a guest's address may change behind its router
+            g_peer_known[s] = 1;
+            if (h.ack_a > g_guest_has[s]) g_guest_has[s] = h.ack_a;
+            for (uint32_t i = 0; i < h.count; i++) {
+                uint32_t f = h.first + i;
+                if (f == g_rep_upto[s]) {  // only the next one in order (older = repeats; newer = come again)
+                    memcpy(g_rep[s][f % NET_RING], body + i * REP_WORDS, REP_WORDS * 4);
+                    g_rep_upto[s] = f + 1;
+                }
+            }
+            const NetDigest* d = (const NetDigest*)(body + h.count * REP_WORDS);
+            for (uint32_t i = 0; i < h.dcount; i++) {
+                uint32_t f = h.dfirst + i;
+                if (f == g_dig_upto[s]) {
+                    memcpy(&g_dig[s][f % NET_RING], &d[i], sizeof d[i]);
+                    g_dig_upto[s] = f + 1;
+                }
+            }
+        } else if (g_net == 2 && h.type == PK_FRAME && h.seat == (uint32_t)g_seat &&
+                   n >= (int)(sizeof h + h.count * REP_WORDS * 4)) {
+            if (h.ack_a > g_host_has_rep) g_host_has_rep = h.ack_a;
+            if (h.ack_b > g_host_has_dig) g_host_has_dig = h.ack_b;
+            for (uint32_t i = 0; i < h.count; i++) {
+                uint32_t f = h.first + i;
+                if (f == g_agreed_upto) {
+                    memcpy(g_agreed[f % NET_RING], body + i * REP_WORDS, REP_WORDS * 4);
+                    g_agreed_upto = f + 1;
+                }
+            }
+        }
+    }
+    if (g_net == 1) {
+        host_make_agreed();
+        host_compare();
+    }
+}
+
+static void net_send_all(void) {
+    if (g_net == 1) {
+        for (int s = 1; s < g_seats; s++) host_send(s);
+    } else {
+        guest_send();
+    }
+}
+
+// One frame over the network. Returns the agreed flags and writes the agreed controllers (frames < D: nothing
+// pressed, every flag set, as in pair mode).
+static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads_out) {
+    uint32_t n = g_rec.frame, use = n + g_delay;
+    // Our report for frame n + D, and our fingerprint of frame n.
+    g_rep[g_seat][use % NET_RING][0] = local;
+    memcpy(g_rep[g_seat][use % NET_RING] + 1, pads_in, PAD_WORDS * 4);
+    g_rep_upto[g_seat] = use + 1;
+    NetDigest* d = &g_dig[g_seat][n % NET_RING];
+    d->sum = digest_sum(&g_rec);
+    d->frame = n;
+    d->omovl = (uint32_t)g_rec.omovl;
+    d->ms = g_rec.ms;
+    g_dig_upto[g_seat] = n + 1;
+    net_receive();
+    net_send_all();
+    if (n < g_delay) {
+        for (int p = 0; p < 4; p++) {
+            for (int k = 0; k < NP_READS; k++) pads_out[p * NP_READS + k] = 0;
+            pads_out[PAD_ERR(p)] = p < g_seats ? 0 : NO_CONTROLLER;
+        }
+        return 0xFFFFFFFFu;
+    }
+    DWORD start = GetTickCount(), last = start, limit = n < 2 + g_delay ? 180000 : 20000;
+    if (g_agreed_upto <= n) g_wait_frames++;
+    while (g_agreed_upto <= n) {
+        fd_set rs;
+        struct timeval tv = {0, 10000};
+        FD_ZERO(&rs);
+        FD_SET(g_sock, &rs);
+        select(0, &rs, NULL, NULL, &tv);
+        net_receive();
+        DWORD now = GetTickCount();
+        if (now - last >= 10) {
+            net_send_all();
+            last = now;
+        }
+        if (now - start > limit) {
+            say("frame %u: %s stopped answering; going on alone\n", n, g_net == 1 ? "a guest" : "the host");
+            g_net_dead = 1;
+            memcpy(pads_out, pads_in, PAD_WORDS * 4);
+            return local;
+        }
+    }
+    g_wait_ms += GetTickCount() - start;
+    if (n % 900 == 899) {
+        say("frame %u (%u ms): waited for the network on %u frames, %u ms in all; %u different so far\n", n, g_rec.ms,
+            g_wait_frames, g_wait_ms, g_mismatches);
+        if (g_net == 1) say("    fingerprints compared for frames 0-%u\n", g_cmp_next ? g_cmp_next - 1 : 0);
+    }
+    const uint32_t* a = g_agreed[n % NET_RING];
+    memcpy(pads_out, a + 1, PAD_WORDS * 4);
+    return a[0];
+}
+
 // Input delay for the mod (0 unless pair mode set one). Called after the first NetDigestFrame, which reads settings.
 EXPORT void NetGetDelay(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
@@ -423,6 +759,7 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         for (int k = 0; k < NP_READS; k++) pads_in[0 * NP_READS + k] = rd;
         pads_in[PAD_ERR(0)] = 0;
     }
+    if (g_frame == g_break_at) *(uint32_t*)(rdram + (A_RND_SEED - 0x80000000u)) ^= 0x5A5A5A5Au;
     DigestRecord* r = &g_rec;
     r->frame = g_frame++;
     r->vi = rd32(rdram, A_VI);
@@ -460,6 +797,8 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         }
     } else if (g_shared && !g_pair_dead) {
         agreed = pair_step(rdram, local, pads_in, pads_out);
+    } else if (g_net && g_sock != INVALID_SOCKET && !g_net_dead) {
+        agreed = net_step(local, pads_in, pads_out);
     } else {
         memcpy(pads_out, pads_in, PAD_WORDS * 4);  // on its own: this PC's controllers as they are
     }
@@ -490,6 +829,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
             fclose(g_report);
         }
         g_log = g_report = NULL;
+    }
+    if (reason == DLL_PROCESS_DETACH && g_sock != INVALID_SOCKET) {
+        closesocket(g_sock);
+        WSACleanup();
     }
     return TRUE;
 }

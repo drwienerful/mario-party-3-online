@@ -2,7 +2,7 @@
 frame where they differ is taken apart automatically.
 
 python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--fake-mode M] [--idle-pad 1] [--mods a,b]
-                  [--speed K] [--delay D] [--loose]
+                  [--speed K] [--delay D] [--loose] [--net] [--break-at F]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
@@ -18,6 +18,10 @@ The netplay DLL's own waits use GetTickCount, which fast-forward leaves alone.
 --delay D: input delay of D frames (MP3NET_DELAY, 0-30): what a seat reports at frame N is used at frame N + D.
 --loose: with --delay, each copy waits only for the reports it needs (MP3NET_LOOSE), as over a network, so copies run
 up to D frames apart; differences are still found, but no memory is saved (rerun without --loose for that).
+--net: the copies talk over UDP on 127.0.0.1 instead of shared memory (MP3NET_HOST on seat 0, MP3NET_JOIN on the
+others, a random MP3NET_KEY), as they will over the internet; input delay 2 unless --delay. Copies run up to D frames
+apart; the host compares fingerprints (no memory saves: rerun without --net for those).
+--break-at F: checker test: seat 1 changes its random seed at frame F (MP3NET_BREAK_AT); the report must FAIL there.
 --record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
 frame); the report checks that all seats' recordings are the same.
 --replay FILE: no pairing; one copy (A) plays FILE back (MP3NET_REPLAY) for SECONDS, into DIR\\replay. Compare its
@@ -33,7 +37,7 @@ digest with the recording run's: tools/digest_cmp.py.
 Output: DIR (default D:\\Projects\\mp3-crashes\\nptest-<time>)\\seat0, seat1, ... and report.txt. Holds game memory and
 screenshots: never in git.
 """
-import glob, json, os, re, subprocess, sys, time
+import glob, json, os, random, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -89,6 +93,8 @@ def main():
             g.update({'res_option': 'Original', 'msaa_option': 'None', 'rr_option': 'Original'})
             json.dump(g, open(gp, 'w'), indent=4)
     pair = 'nptest%d' % os.getpid()
+    net_port = 27000 + os.getpid() % 1000
+    net_key = '%016x' % random.getrandbits(64)
     procs = []
     if '--replay' in args:
         rec = os.path.abspath(args[args.index('--replay') + 1])
@@ -111,10 +117,19 @@ def main():
         d = os.path.join(out, 'seat%d' % s)
         os.makedirs(d, exist_ok=True)
         env = dict(os.environ, MP3NET_PAIR=pair, MP3NET_SEAT=str(s), MP3NET_SEATS=str(seats))
+        if '--net' in args:  # UDP on this PC instead of shared memory
+            del env['MP3NET_PAIR']
+            env['MP3NET_KEY'] = net_key
+            if s == 0:
+                env.update(MP3NET_HOST=str(net_port), MP3NET_BIND='127.0.0.1')
+            else:
+                env['MP3NET_JOIN'] = '127.0.0.1:%d' % net_port
         if '--delay' in args:
             env['MP3NET_DELAY'] = args[args.index('--delay') + 1]
         if '--loose' in args:
             env['MP3NET_LOOSE'] = '1'
+        if '--break-at' in args and s == 1:
+            env['MP3NET_BREAK_AT'] = args[args.index('--break-at') + 1]
         if speed:
             env['MP3TEST_SPEED'] = speed
         if str(s) in fake:
@@ -133,7 +148,7 @@ def main():
     say('running %d copies for %s s (pair %s)%s%s%s ...' % (
         seats, secs, pair, ' at speed ' + speed if speed else '',
         ', input delay ' + args[args.index('--delay') + 1] if '--delay' in args else '',
-        ', loose' if '--loose' in args else ''))
+        ', loose' if '--loose' in args else '') + (' over UDP port %d' % net_port if '--net' in args else ''))
     for p in procs:
         p.wait()
 
