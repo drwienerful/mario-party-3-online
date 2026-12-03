@@ -1,11 +1,15 @@
 """One-command netplay determinism test: two (or more) copies of the game play side by side in step, and the first
 frame where they differ is taken apart automatically.
 
-python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--mods a,b]
+python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--fake-mode M] [--idle-pad 1] [--mods a,b]
                   [--speed K]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
+--fake-mode M: the fake pad's pattern (default 1; 2 = also taps Start on the rules screen, which waits for a person's
+Start: use it when a fake seat plays a person, e.g. --mods mp3_quick_start, whose player 1 is a person).
+--idle-pad SEATS: those seats' controller 1 is plugged in but untouched (MP3NET_FAKE_PAD=3). For the one-person test:
+the game reads controllers in the background, so without it every copy would send that person's presses.
 --mods a,b: exactly these mods on (plus mp3_netplay); default: watch.py's usual set (unlock_all, costume_swap,
 quick_start_watch) plus mp3_netplay.
 --speed K: fast-forward, the game's clock runs K times faster (mp3_test_log mod + DLL on, MP3TEST_SPEED=K, light
@@ -40,6 +44,8 @@ def main():
     seats = int(args[args.index('--seats') + 1]) if '--seats' in args else 2
     every = args[args.index('--every') + 1] if '--every' in args else '1000'
     fake = args[args.index('--fake-pad') + 1].split(',') if '--fake-pad' in args else []
+    fake_mode = args[args.index('--fake-mode') + 1] if '--fake-mode' in args else '1'
+    idle = args[args.index('--idle-pad') + 1].split(',') if '--idle-pad' in args else []
     # Mods: watch.py's usual set + netplay, or --mods a,b = exactly those (netplay is always added).
     mods = (['--only', ','.join(sorted(set(args[args.index('--mods') + 1].split(',')) | {'mp3_netplay'}))]
             if '--mods' in args else ['--also', 'mp3_netplay'])
@@ -105,7 +111,9 @@ def main():
         if speed:
             env['MP3TEST_SPEED'] = speed
         if str(s) in fake:
-            env['MP3NET_FAKE_PAD'] = '1'
+            env['MP3NET_FAKE_PAD'] = fake_mode
+        elif str(s) in idle:
+            env['MP3NET_FAKE_PAD'] = '3'
         if '--record' in args:
             env['MP3NET_RECORD'] = os.path.join(os.path.abspath(d), 'inputs.rec')
         if '--no-noise' not in args and os.path.exists(NOISE):

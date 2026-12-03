@@ -50,6 +50,10 @@ def load_noise(path):
             reason = line.split('#', 1)[1].strip() if '#' in line else ''
             parts = line.split('#', 1)[0].split()
             if len(parts) >= 2:
+                # "when=N" ranges apply only while that board loader runs (the DLL knows; a dump doesn't): say so.
+                when = [p for p in parts[2:] if p.startswith('when=')]
+                if when:
+                    reason = 'only while loader %s runs: %s' % (when[0][5:], reason)
                 out.append((int(parts[0], 16) & ~3, (int(parts[1], 16) + 3) & ~3, reason))  # whole words, like the DLL
     return out
 

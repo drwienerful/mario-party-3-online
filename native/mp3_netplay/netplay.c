@@ -7,7 +7,8 @@
 // Settings come from environment variables (tools/np_test.py sets them):
 //
 //   MP3NET_LOG      folder for the files below (default %TEMP%)
-//   MP3NET_NOISE    noise list: lines "0xSTART 0xEND reason" (end exclusive); those RDRAM ranges are left out of the
+//   MP3NET_NOISE    noise list: lines "0xSTART 0xEND [when=N] reason" (end exclusive; when=N: only while bit N of
+//                   the mod's per-frame noise mask is set, for overlay memory); those RDRAM ranges are left out of the
 //                   bucket hashes (screen buffers etc.). '#' starts a comment.
 //   MP3NET_PAIR     a name: pair mode. Every copy of the game with the same name (MP3NET_SEATS of them, default 2,
 //                   each with its own MP3NET_SEAT 0..3) meets in shared memory each frame: each waits until all have
@@ -17,6 +18,9 @@
 //   MP3NET_FAKE_PAD 1: this copy's controller 1 plays itself on a fixed pattern (A and B taps, stick left/right);
 //                   2: the same plus Start taps on the minigame rules screen (tools/testrun.py --fake-pad),
 //                   for testing input without a person.
+//                   3: plugged in but untouched (nothing pressed, stick centred): a seat nobody plays on this PC,
+//                   e.g. copy B in the one-person test (the game reads controllers in the background, so copy B
+//                   would otherwise send the same person's presses as player 2's).
 //   MP3NET_RECORD   a file: record the run. Every frame, the agreed packet (the same one netplay copies agree on:
 //                   flags + 4 controller ports) and the random seed are written (see RecFrame).
 //   MP3NET_REPLAY   a file made by MP3NET_RECORD: play it back. Each frame uses the recorded flags and controllers
@@ -115,9 +119,11 @@ static int g_new_bucket;         // set by compare_all: a bucket differs for the
 static int g_dumps;              // RDRAM files saved by pair mode
 #define MAX_DUMPS 8
 
-#define MAX_NOISE 64
+#define MAX_NOISE 128
 static uint32_t g_noise_lo[MAX_NOISE], g_noise_hi[MAX_NOISE];  // RDRAM offsets, end exclusive, whole words
+static int g_noise_when[MAX_NOISE];  // -1 = always; N = only while bit N of the mod's noise mask is set
 static int g_noise_n;
+static uint32_t g_noise_mask;        // this frame's (NetDigestFrame a3): which conditional ranges apply
 
 static uint32_t rd32(const uint8_t* rdram, uint32_t addr) {
     return *(const uint32_t*)(rdram + (addr - 0x80000000u));  // words are stored in host order
@@ -149,6 +155,7 @@ static uint64_t hash_bucket(const uint8_t* rdram, uint32_t b) {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ b;
     for (int i = 0; i < g_noise_n; i++) {  // sorted, not overlapping
         uint32_t nlo = g_noise_lo[i], nhi = g_noise_hi[i];
+        if (g_noise_when[i] >= 0 && !((g_noise_mask >> g_noise_when[i]) & 1u)) continue;  // its condition is off
         if (nhi <= cur || nlo >= hi) continue;
         if (nlo > cur) h = hash_words(rdram + cur, nlo - cur, h);
         cur = nhi < hi ? nhi : hi;
@@ -181,6 +188,8 @@ static void load_noise(void) {
         unsigned long lo, hi;
         char* c = strchr(line, '#');
         if (c) *c = 0;
+        char* w = strstr(line, "when=");  // "0xSTART 0xEND when=N": only while the mod says condition N holds
+        g_noise_when[g_noise_n] = w ? atoi(w + 5) : -1;
         if (sscanf(line, "%lx %lx", &lo, &hi) != 2 || hi <= lo || lo < 0x80000000ul || hi > 0x80800000ul) continue;
         g_noise_lo[g_noise_n] = ((uint32_t)lo - 0x80000000u) & ~3u;  // whole words
         g_noise_hi[g_noise_n] = ((uint32_t)hi - 0x80000000u + 3) & ~3u;
@@ -191,6 +200,7 @@ static void load_noise(void) {
         for (int j = i; j > 0 && g_noise_lo[j] < g_noise_lo[j - 1]; j--) {
             uint32_t t = g_noise_lo[j]; g_noise_lo[j] = g_noise_lo[j - 1]; g_noise_lo[j - 1] = t;
             t = g_noise_hi[j]; g_noise_hi[j] = g_noise_hi[j - 1]; g_noise_hi[j - 1] = t;
+            int tw = g_noise_when[j]; g_noise_when[j] = g_noise_when[j - 1]; g_noise_when[j - 1] = tw;
         }
     }
 }
@@ -357,6 +367,7 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     uint32_t local = (uint32_t)ctx->r[4], agreed = local;
     uint32_t* pads_in = (uint32_t*)(rdram + ((uint32_t)ctx->r[5] - 0x80000000u));
     uint32_t* pads_out = (uint32_t*)(rdram + ((uint32_t)ctx->r[6] - 0x80000000u));
+    g_noise_mask = (uint32_t)ctx->r[7];  // which "when=N" noise ranges apply this frame (mod.c noise_mask)
     if (g_frame == 0) {
         setup();
         if (g_play && g_play_n && rd32(rdram, A_RND_SEED) != g_play[0].rnd_seed) {  // start from the recorded seed
@@ -365,7 +376,7 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         }
     }
     if (g_fake_pad) {
-        uint32_t rd = fake_read(g_frame);
+        uint32_t rd = g_fake_pad == 3 ? 0 : fake_read(g_frame);
         // Mode 2 (test runs with a person in seat 1): also taps Start on the minigame rules screen (overlay 0x70),
         // which waits for a person to press it. Mode 1 is unchanged (the netplay tests use it).
         if (g_fake_pad == 2 && rd32(rdram, A_OMOVL) == 0x70 && g_frame % 60 < 2) rd |= 0x1000u << 16;

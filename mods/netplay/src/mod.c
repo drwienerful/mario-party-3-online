@@ -25,9 +25,10 @@ typedef struct {
     u32 err[4];
 } NetPads;
 
-// a0 = this PC's flags, a1 = this PC's controllers (NetPads*), a2 = where to write the agreed controllers.
+// a0 = this PC's flags, a1 = this PC's controllers (NetPads*), a2 = where to write the agreed controllers,
+// a3 = noise mask: which conditional ranges of noise.txt ("when=N") apply this frame (testing only; see noise_mask).
 // Returns the flags agreed by all PCs.
-RECOMP_IMPORT(".", u32 NetDigestFrame(u32 local_flags, NetPads* local_pads, NetPads* agreed_pads));
+RECOMP_IMPORT(".", u32 NetDigestFrame(u32 local_flags, NetPads* local_pads, NetPads* agreed_pads, u32 noise_mask));
 #define NP_FLAG_SOUND_BUSY 1
 
 extern u8 rand8(void);
@@ -38,6 +39,7 @@ static u32 sAgreed; // this frame's agreed flags
 static u32 sound_busy_here(void);
 static u32 song_flags_here(void);
 static u32 voice_flags_here(void);
+static u32 noise_mask(void);
 static u32 pic_flags_here(void);
 static void pic_take_agreed(void);
 
@@ -156,7 +158,7 @@ RECOMP_PATCH s16 FlushController(void) {
     take_local_readings();
     sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here() | voice_flags_here() |
                              pic_flags_here(),
-                           &sLocal, &sAgreedPads);
+                           &sLocal, &sAgreedPads, noise_mask());
     pic_take_agreed();
     sFrame++;
     put_agreed_readings();
@@ -588,8 +590,25 @@ static void pic_take_agreed(void) {
     sPicAllow = n;
 }
 
+// The desync checker's noise mask (noise.txt "when=N"): bit 0 = shared_board's tile loader running, bit 1 =
+// name_81's, i.e. its drain ran in the last 60 frames (it runs every frame the board background is drawn). Its two
+// threads' stacks and queues are overlay memory that other overlays use for real data, so they are left out only
+// then. Game code decides when the drain runs, so the mask is the same on every PC.
+static u32 sPicSeen[2] = {NP_NEVER, NP_NEVER};
+static u32 noise_mask(void) {
+    u32 m = 0;
+    s32 i;
+    for (i = 0; i < 2; i++) {
+        if (sPicSeen[i] != NP_NEVER && sFrame - sPicSeen[i] <= 60) {
+            m |= 1u << i;
+        }
+    }
+    return m;
+}
+
 static void pic_drain(NpMesgQueue* q) {
     u32* req;
+    sPicSeen[q == (NpMesgQueue*)0x80104928 ? 0 : 1] = sFrame;
     if (q != sPicQueue) {  // a loader this frame's agreement wasn't about: from the next frame on
         sPicQueue = q;
         sPicAllow = 0;
@@ -607,3 +626,6 @@ static void pic_drain(NpMesgQueue* q) {
 
 RECOMP_FORCE_PATCH void func_800E7018_shared_board_000FAC38(void) { pic_drain((NpMesgQueue*)0x80104928); }
 RECOMP_FORCE_PATCH void func_800E59B0_name_81_000CD780(void) { pic_drain((NpMesgQueue*)0x80104740); }
+// The loaders' threads start (and run) before the first drain: their memory counts as "loader running" from here.
+RECOMP_HOOK("func_800E6EC8_shared_board_000FAAE8") void netplay_board_loader_start(void) { sPicSeen[0] = sFrame; }
+RECOMP_HOOK("func_800E5860_name_81_000CD630") void netplay_duel_loader_start(void) { sPicSeen[1] = sFrame; }

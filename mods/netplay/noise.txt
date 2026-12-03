@@ -10,10 +10,6 @@
 0x800bc6d0 0x800bc6f8  # D_800BC6D0_main: scheduler thread
 0x800bce00 0x800bce28  # D_800BCE00_main: controller (SI) thread (InitSI)
 0x800cc4e8 0x800cc510  # swapChainThread
-0x80103510 0x80103538  # D_80103510_shared_board (board overlay thread, func_800E6EC8_shared_board_000FAAE8)
-0x80103ec0 0x80103ee8  # D_80103EC0_shared_board (same)
-0x801032f0 0x80103318  # D_801032F0_name_81: name_81's copy of those board threads (func_800E5860_name_81_000CD630)
-0x80103ca0 0x80103cc8  # D_80103CA0_name_81 (same)
 # Stacks of the scheduler threads (InitScheduler: stack tops 0x800bc120 / 0x800bc6d0 / 0x800bcc80): scratch.
 0x800bbd20 0x800bc120  # D_800BBB70_main's stack
 0x800bc2d0 0x800bc6d0  # D_800BC120_main's stack
@@ -74,3 +70,23 @@
 # decode got at a frame depends on the PC. Only the decoder uses it (xref --exact: hvqMpsInit1/DecodeStart1/Decode1,
 # func_800665E0..func_800694D0_main); the game only takes finished tiles, through netplay's agreed drain (mod.c).
 0x800be090 0x800c1560  # sHvqHasSecondLumaRow .. sHvqSampleRoundingBias (clamp tables before it stay compared)
+# Background tile loaders (overlay memory: other overlays keep real data at these addresses, so "when=N" leaves them
+# out only while mod.c's noise_mask says that loader runs: bit 0 shared_board, bit 1 name_81). Each loader is 2 threads
+# (func_800E6EC8_shared_board / func_800E5860_name_81 create them; OSThread 0x1B0 bytes, stack below the given top):
+# a loader that reads tiles and a decoder that unpacks them, linked by message queues. Their stacks and queue state
+# follow the decoder's real-time progress; the game only takes finished tiles through netplay's agreed drain. Thread
+# headers +0x00..+0x28 as above. The "running" words D_80104070 / D_80103E50 between them stay compared.
+0x80103468 0x80103510 when=0  # shared_board: read queue D_80103468 + its buffer
+0x801036c0 0x80103ec0 when=0  # its loader's stack (top 0x80103EC0)
+0x80104074 0x80104880 when=0  # decoder's stack (top 0x80104880)
+0x80104880 0x801049d0 when=0  # decompress queue D_80104880 + done queue D_80104928 and their buffers (v0.2.18's own buffers are in recomp patch RAM)
+0x80103210 0x801032f0 when=1  # name_81: request queue D_80103210 + buffer
+0x801034a0 0x80103ca0 when=1  # its loader's stack (top 0x80103CA0)
+0x80103e54 0x80104660 when=1  # decoder's stack (top 0x80104660)
+0x80104660 0x80104820 when=1  # loaded queue D_80104660 + done queue D_80104740 and their buffers
+# The board loaders' four thread headers (0x28 bytes, as gInitThread above), always: their run-queue link and timing
+# stamp stay different after the loader stops (dead overlay memory until the next overlay loads), so no when= here.
+0x80103510 0x80103538  # shared_board loader thread D_80103510
+0x80103ec0 0x80103ee8  # shared_board decoder thread D_80103EC0
+0x801032f0 0x80103318  # name_81 loader thread D_801032F0
+0x80103ca0 0x80103cc8  # name_81 decoder thread D_80103CA0
