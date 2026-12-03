@@ -29,12 +29,15 @@ typedef struct {
 // a3 = noise mask: which conditional ranges of noise.txt ("when=N") apply this frame (testing only; see noise_mask).
 // Returns the flags agreed by all PCs.
 RECOMP_IMPORT(".", u32 NetDigestFrame(u32 local_flags, NetPads* local_pads, NetPads* agreed_pads, u32 noise_mask));
+// Input delay D (frames): what this PC reports at frame N is used by every PC at frame N + D. 0 = no delay.
+RECOMP_IMPORT(".", u32 NetGetDelay(void));
 #define NP_FLAG_SOUND_BUSY 1
 
 extern u8 rand8(void);
 
 static u32 sFrame;  // game frames since boot (FlushController calls)
 static u32 sAgreed; // this frame's agreed flags
+static u32 sDelay;  // input delay D (NetGetDelay, read once at the first frame): agreed flags are D frames old
 
 static u32 sound_busy_here(void);
 static u32 song_flags_here(void);
@@ -159,6 +162,9 @@ RECOMP_PATCH s16 FlushController(void) {
     sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here() | voice_flags_here() |
                              pic_flags_here(),
                            &sLocal, &sAgreedPads, noise_mask());
+    if (sFrame == 0) {
+        sDelay = NetGetDelay();
+    }
     pic_take_agreed();
     sFrame++;
     put_agreed_readings();
@@ -293,7 +299,8 @@ RECOMP_PATCH u32 func_800034D8_main(s32 h) {
     if (h < 0 || h >= NP_SONG_PLAYERS) {
         return local;
     }
-    if (sSongStartFrame == sFrame || (sAgreed & NP_FLAG_SONG(h))) {
+    // A start shows in the flags D + 1 frames later (sampled at the next frame's start, used D frames after that).
+    if ((sSongStartFrame != 0xFFFFFFFFu && sFrame - sSongStartFrame <= sDelay) || (sAgreed & NP_FLAG_SONG(h))) {
         return local != 0 ? local : 1;  // still going on some PC (or just started): not stopped here either
     }
     return 0;  // stopped on every PC
@@ -440,7 +447,8 @@ static u32 voice_flags_here(void) {
 }
 
 static s32 voice_in_use(s32 v) {
-    return (sAgreed & NP_FLAG_VOICE(v)) || (sStart[v] != NP_NEVER && sFrame - sStart[v] <= 1);
+    // A new voice shows in the flags D + 1 frames after it starts (one frame more kept from before delays existed).
+    return (sAgreed & NP_FLAG_VOICE(v)) || (sStart[v] != NP_NEVER && sFrame - sStart[v] <= sDelay + 1);
 }
 
 static s32 voice_new(s32 real, s32 id) {
@@ -568,12 +576,21 @@ typedef struct { u32 mtqueue, fullqueue; s32 validCount, first, msgCount; void* 
 extern void HuMemMemoryFreePerm(void* p);
 static NpMesgQueue* sPicQueue;  // the done queue drained last (shared_board's or name_81's)
 static s32 sPicAllow;           // finished tiles every PC has, not yet taken this frame
+// With input delay the agreed bits describe the queue D frames ago, and tiles were taken since. So each frame's
+// report is remembered with how many tiles had been taken by then (sPicTaken, the same on every PC) and which
+// queue it was about (sPicEpoch: a new number whenever the drained queue changes or a loader starts). Allowed now
+// = what every PC had then - what was taken since, and nothing if the queue changed in between.
+#define NP_PIC_RING 64  // > the largest delay (the DLL caps D at 30)
+static u32 sPicTaken, sPicEpoch;
+static struct { u32 taken, epoch; } sPicAt[NP_PIC_RING];
 
 // At the frame's start (FlushController): this PC's bits. A stale queue after its overlay is gone only changes an
 // allowance nobody uses; a drain of another queue resets it (below).
 static u32 pic_flags_here(void) {
     u32 f = 0;
     s32 i, have = sPicQueue != 0 ? sPicQueue->validCount : 0;
+    sPicAt[sFrame % NP_PIC_RING].taken = sPicTaken;
+    sPicAt[sFrame % NP_PIC_RING].epoch = sPicEpoch;
     for (i = 0; i < NP_PIC_MAX; i++) {
         if (have <= i) {
             f |= NP_FLAG_PIC_MISSING(i);
@@ -584,10 +601,21 @@ static u32 pic_flags_here(void) {
 
 static void pic_take_agreed(void) {
     s32 n = 0;
+    u32 then;
+    if (sFrame < sDelay) {  // the first D frames have no reports yet (the DLL says "missing" for all)
+        sPicAllow = 0;
+        return;
+    }
+    then = (sFrame - sDelay) % NP_PIC_RING;
     while (n < NP_PIC_MAX && !(sAgreed & NP_FLAG_PIC_MISSING(n))) {
         n++;
     }
-    sPicAllow = n;
+    if (sPicAt[then].epoch != sPicEpoch) {
+        n = 0;  // about another queue (or an earlier run of this loader)
+    } else {
+        n -= (s32)(sPicTaken - sPicAt[then].taken);
+    }
+    sPicAllow = n > 0 ? n : 0;
 }
 
 // The desync checker's noise mask (noise.txt "when=N"): bit 0 = shared_board's tile loader running, bit 1 =
@@ -612,9 +640,11 @@ static void pic_drain(NpMesgQueue* q) {
     if (q != sPicQueue) {  // a loader this frame's agreement wasn't about: from the next frame on
         sPicQueue = q;
         sPicAllow = 0;
+        sPicEpoch++;
     }
     while (sPicAllow > 0 && osRecvMesg(q, &req, 0) == 0) {
         sPicAllow--;
+        sPicTaken++;
         if (req != 0) {
             if (req[2] < 0x80800000u) {  // not the recomp's own buffer (see above)
                 HuMemMemoryFreePerm((void*)req[2]);
@@ -627,5 +657,14 @@ static void pic_drain(NpMesgQueue* q) {
 RECOMP_FORCE_PATCH void func_800E7018_shared_board_000FAC38(void) { pic_drain((NpMesgQueue*)0x80104928); }
 RECOMP_FORCE_PATCH void func_800E59B0_name_81_000CD780(void) { pic_drain((NpMesgQueue*)0x80104740); }
 // The loaders' threads start (and run) before the first drain: their memory counts as "loader running" from here.
-RECOMP_HOOK("func_800E6EC8_shared_board_000FAAE8") void netplay_board_loader_start(void) { sPicSeen[0] = sFrame; }
-RECOMP_HOOK("func_800E5860_name_81_000CD630") void netplay_duel_loader_start(void) { sPicSeen[1] = sFrame; }
+// A (re)started loader has a fresh done queue: reports from before it are about the old one (new epoch).
+RECOMP_HOOK("func_800E6EC8_shared_board_000FAAE8") void netplay_board_loader_start(void) {
+    sPicSeen[0] = sFrame;
+    sPicEpoch++;
+    sPicAllow = 0;
+}
+RECOMP_HOOK("func_800E5860_name_81_000CD630") void netplay_duel_loader_start(void) {
+    sPicSeen[1] = sFrame;
+    sPicEpoch++;
+    sPicAllow = 0;
+}

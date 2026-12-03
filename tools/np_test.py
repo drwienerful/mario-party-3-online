@@ -2,7 +2,7 @@
 frame where they differ is taken apart automatically.
 
 python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--fake-mode M] [--idle-pad 1] [--mods a,b]
-                  [--speed K]
+                  [--speed K] [--delay D] [--loose]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
@@ -15,6 +15,9 @@ quick_start_watch) plus mp3_netplay.
 --speed K: fast-forward, the game's clock runs K times faster (mp3_test_log mod + DLL on, MP3TEST_SPEED=K, light
 graphics in the copies; see docs/testing-tools.md). SECONDS stay real seconds, so a run covers about K times more game.
 The netplay DLL's own waits use GetTickCount, which fast-forward leaves alone.
+--delay D: input delay of D frames (MP3NET_DELAY, 0-30): what a seat reports at frame N is used at frame N + D.
+--loose: with --delay, each copy waits only for the reports it needs (MP3NET_LOOSE), as over a network, so copies run
+up to D frames apart; differences are still found, but no memory is saved (rerun without --loose for that).
 --record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
 frame); the report checks that all seats' recordings are the same.
 --replay FILE: no pairing; one copy (A) plays FILE back (MP3NET_REPLAY) for SECONDS, into DIR\\replay. Compare its
@@ -108,6 +111,10 @@ def main():
         d = os.path.join(out, 'seat%d' % s)
         os.makedirs(d, exist_ok=True)
         env = dict(os.environ, MP3NET_PAIR=pair, MP3NET_SEAT=str(s), MP3NET_SEATS=str(seats))
+        if '--delay' in args:
+            env['MP3NET_DELAY'] = args[args.index('--delay') + 1]
+        if '--loose' in args:
+            env['MP3NET_LOOSE'] = '1'
         if speed:
             env['MP3TEST_SPEED'] = speed
         if str(s) in fake:
@@ -123,7 +130,10 @@ def main():
                                        '--game-dir', c, '--out', d] + mods,
                                       env=env, stdout=log, stderr=subprocess.STDOUT))
         time.sleep(2)  # let the first one take its window before the next starts
-    say('running %d copies for %s s (pair %s)%s ...' % (seats, secs, pair, ' at speed ' + speed if speed else ''))
+    say('running %d copies for %s s (pair %s)%s%s%s ...' % (
+        seats, secs, pair, ' at speed ' + speed if speed else '',
+        ', input delay ' + args[args.index('--delay') + 1] if '--delay' in args else '',
+        ', loose' if '--loose' in args else ''))
     for p in procs:
         p.wait()
 

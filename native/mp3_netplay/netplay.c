@@ -14,6 +14,13 @@
 //                   each with its own MP3NET_SEAT 0..3) meets in shared memory each frame: each waits until all have
 //                   finished frame N, then compares fingerprints. At the first difference every copy saves its RDRAM
 //                   at that same frame (autopsy-fN-seatS.bin) and a report (autopsy-seatS.txt).
+//   MP3NET_DELAY    pair mode: input delay D frames (0-30, default 0). What a seat reports at frame N (controllers and
+//                   local flags) is used by every seat at frame N + D; the first D frames use "nothing pressed" and
+//                   all flags set (the cautious answer for each). The mod asks for D with NetGetDelay.
+//   MP3NET_LOOSE    pair mode with D > 0: 1 = a seat waits only for what it needs (every seat's report for this
+//                   frame, sent D frames ago), as over a network, so copies run up to D frames apart. Fingerprints
+//                   are then compared D frames late and no RDRAM is saved (the copies are on different frames);
+//                   rerun without it to get the memory files.
 //   MP3NET_DUMP_AT  also save RDRAM at this frame (any mode).
 //   MP3NET_FAKE_PAD 1: this copy's controller 1 plays itself on a fixed pattern (A and B taps, stick left/right);
 //                   2: the same plus Start taps on the minigame rules screen (tools/testrun.py --fake-pad),
@@ -99,6 +106,8 @@ static DWORD g_t0;
 static DigestRecord g_rec;
 static Shared* g_shared;
 static int g_seat, g_seats = 2, g_pair_dead;
+static uint32_t g_delay;  // MP3NET_DELAY (pair mode only)
+static int g_loose;       // MP3NET_LOOSE
 static uint32_t g_dump_at = 0xFFFFFFFFu;
 static int g_fake_pad;
 static int g_dumped;
@@ -225,6 +234,9 @@ static void setup(void) {
     if (GetEnvironmentVariableA("MP3NET_SEAT", buf, sizeof buf)) g_seat = atoi(buf) & 3;
     if (GetEnvironmentVariableA("MP3NET_SEATS", buf, sizeof buf)) g_seats = atoi(buf);
     if (g_seats < 2 || g_seats > MAX_SEATS) g_seats = 2;
+    if (GetEnvironmentVariableA("MP3NET_DELAY", buf, sizeof buf)) g_delay = (uint32_t)atoi(buf);
+    if (g_delay > 30) g_delay = 30;
+    if (GetEnvironmentVariableA("MP3NET_LOOSE", buf, sizeof buf)) g_loose = atoi(buf) != 0;
     if (GetEnvironmentVariableA("MP3NET_RECORD", buf, sizeof buf)) {
         g_rec_out = fopen(buf, "wb");
         if (g_rec_out) fwrite("MP3REC1\0", 1, 8, g_rec_out);
@@ -249,13 +261,15 @@ static void setup(void) {
         }
         g_fake_pad = 0;  // the recording's controllers, nothing else
     }
+    if (g_play || !GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) g_delay = 0;  // delay is a pair setting
     if (!g_play && GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
         char name[MAX_PATH];
         snprintf(name, sizeof name, "Local\\mp3net_%s", buf);
         HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(Shared), name);
         if (h) g_shared = (Shared*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared));
-        say("pair '%s': seat %d of %d, %s; %d noise ranges\n", buf, g_seat, g_seats,
-            g_shared ? "shared memory ok" : "NO shared memory", g_noise_n);
+        say("pair '%s': seat %d of %d, %s; %d noise ranges; input delay %u%s\n", buf, g_seat, g_seats,
+            g_shared ? "shared memory ok" : "NO shared memory", g_noise_n, g_delay,
+            g_loose && g_delay ? ", loose" : "");
     }
     g_t0 = GetTickCount();
 }
@@ -300,57 +314,83 @@ static int compare_all(const DigestRecord* me, char* what, size_t cap) {
     return diff;
 }
 
-// Returns the agreed flags: the OR of every seat's local flags for this frame. Writes the agreed controllers.
+// Returns the agreed flags: the OR of every seat's local flags for this frame (reported D frames ago). Writes the
+// agreed controllers.
 static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* pads_in, uint32_t* pads_out) {
     DigestRecord* me = &g_rec;
-    g_shared->rec[g_seat][me->frame % RING] = *me;
-    g_shared->flags[g_seat][me->frame % RING] = (LONG)local;
-    for (int i = 0; i < PAD_WORDS; i++) g_shared->pads[g_seat][me->frame % RING][i] = (LONG)pads_in[i];
+    uint32_t n = me->frame, use = (n + g_delay) % RING;
+    g_shared->rec[g_seat][n % RING] = *me;
+    g_shared->flags[g_seat][use] = (LONG)local;
+    for (int i = 0; i < PAD_WORDS; i++) g_shared->pads[g_seat][use][i] = (LONG)pads_in[i];
     MemoryBarrier();
-    InterlockedExchange(&g_shared->progress[g_seat], (LONG)(me->frame + 1));
-    // Wait for everyone to finish this frame (the first frame waits for the other copies to start).
-    DWORD start = GetTickCount(), limit = me->frame == 0 ? 180000 : 20000;
-    for (;;) {
-        int all = 1;
-        for (int s = 0; s < g_seats; s++) {
-            if ((uint32_t)g_shared->progress[s] < me->frame + 1) all = 0;
+    InterlockedExchange(&g_shared->progress[g_seat], (LONG)(n + 1));
+    // Wait until every seat has finished frame `need` (the first frame waits for the other copies to start).
+    // Strict: this frame, so all copies stay on the same frame and the fingerprints of frame n can be compared now.
+    // Loose (as over a network): only frame n - D, whose reports are the ones this frame uses.
+    int loose = g_loose && g_delay;
+    uint32_t need = loose ? (n >= g_delay ? n - g_delay : 0) : n;
+    DWORD start = GetTickCount(), limit = n < 2 + g_delay ? 180000 : 20000;
+    if (!loose || n >= g_delay) {
+        for (;;) {
+            int all = 1;
+            for (int s = 0; s < g_seats; s++) {
+                if ((uint32_t)g_shared->progress[s] < need + 1) all = 0;
+            }
+            if (all) break;
+            if (GetTickCount() - start > limit) {
+                say("frame %u: other copies stopped answering; going on alone\n", n);
+                g_pair_dead = 1;
+                memcpy(pads_out, pads_in, PAD_WORDS * 4);
+                return local;
+            }
+            Sleep(0);
         }
-        if (all) break;
-        if (GetTickCount() - start > limit) {
-            say("frame %u: other copies stopped answering; going on alone\n", me->frame);
-            g_pair_dead = 1;
-            memcpy(pads_out, pads_in, PAD_WORDS * 4);
-            return local;
-        }
-        Sleep(0);
     }
     MemoryBarrier();
     uint32_t agreed = 0;
-    for (int s = 0; s < g_seats; s++) agreed |= (uint32_t)g_shared->flags[s][me->frame % RING];
-    for (int p = 0; p < 4; p++) {  // player p = seat p's controller 1
-        volatile LONG* src = p < g_seats ? g_shared->pads[p][me->frame % RING] : NULL;
-        for (int k = 0; k < NP_READS; k++) pads_out[p * NP_READS + k] = src ? (uint32_t)src[0 * NP_READS + k] : 0;
-        pads_out[PAD_ERR(p)] = src ? (uint32_t)src[PAD_ERR(0)] : NO_CONTROLLER;
+    if (n < g_delay) {  // nobody reported for these frames: nothing pressed, every flag set (the cautious answers)
+        agreed = 0xFFFFFFFFu;
+        for (int p = 0; p < 4; p++) {
+            for (int k = 0; k < NP_READS; k++) pads_out[p * NP_READS + k] = 0;
+            pads_out[PAD_ERR(p)] = p < g_seats ? 0 : NO_CONTROLLER;
+        }
+    } else {
+        for (int s = 0; s < g_seats; s++) agreed |= (uint32_t)g_shared->flags[s][n % RING];
+        for (int p = 0; p < 4; p++) {  // player p = seat p's controller 1
+            volatile LONG* src = p < g_seats ? g_shared->pads[p][n % RING] : NULL;
+            for (int k = 0; k < NP_READS; k++) pads_out[p * NP_READS + k] = src ? (uint32_t)src[0 * NP_READS + k] : 0;
+            pads_out[PAD_ERR(p)] = src ? (uint32_t)src[PAD_ERR(0)] : NO_CONTROLLER;
+        }
     }
-    if (me->frame % 900 == 899) say("frame %u (%u ms): %u different so far\n", me->frame, me->ms, g_mismatches);
+    if (n % 900 == 899) say("frame %u (%u ms): %u different so far\n", n, me->ms, g_mismatches);
+    if (loose && n < g_delay) return agreed;
+    // Fingerprints of frame `need` (this frame when strict), which every seat has finished.
+    DigestRecord* cmp = loose ? &g_shared->rec[g_seat][need % RING] : me;
     char what[1024];
     g_new_bucket = 0;
-    if (compare_all(me, what, sizeof what)) {
+    if (compare_all(cmp, what, sizeof what)) {
         g_mismatches++;
         if (g_mismatches <= 20 || (g_mismatches % 300) == 0 || g_new_bucket) {
-            say("frame %u (overlay %#x, %u ms): DIFFERENT:%s%s\n", me->frame, me->omovl, me->ms, what,
+            say("frame %u (overlay %#x, %u ms): DIFFERENT:%s%s\n", cmp->frame, cmp->omovl, cmp->ms, what,
                 g_new_bucket ? " [new area]" : "");
         }
         // Save memory at the first difference, and again each time a new area starts to differ, so a slow spread
-        // can be followed. With 2 seats both copies see the same buckets, so they save at the same frames.
-        if (!g_dumped || (g_new_bucket && g_dumps < MAX_DUMPS)) {
+        // can be followed. With 2 seats both copies see the same buckets, so they save at the same frames. Loose
+        // mode: the copies are on different frames now, so nothing is saved (rerun strict for the memory).
+        if (!loose && (!g_dumped || (g_new_bucket && g_dumps < MAX_DUMPS))) {
             g_dumps++;
-            InterlockedCompareExchange(&g_shared->first_mismatch, (LONG)(me->frame + 1), 0);
+            InterlockedCompareExchange(&g_shared->first_mismatch, (LONG)(n + 1), 0);
             save_rdram(rdram, g_dumped ? "new area differs" : "first difference");
             g_dumped = 1;
         }
     }
     return agreed;
+}
+
+// Input delay for the mod (0 unless pair mode set one). Called after the first NetDigestFrame, which reads settings.
+EXPORT void NetGetDelay(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    ctx->r[2] = g_delay;
 }
 
 // The fake controller (MP3NET_FAKE_PAD): taps A every 1.5 s and B every 2.3 s, and walks the stick left / centre /

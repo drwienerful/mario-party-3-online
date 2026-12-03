@@ -10,7 +10,7 @@ minimum_recomp_version = "0.2.18"
 dependencies = []
 optional_dependencies = []
 native_libraries = [
-    { name = "mp3_netplay", funcs = [ "NetDigestFrame" ] },
+    { name = "mp3_netplay", funcs = [ "NetDigestFrame", "NetGetDelay" ] },
 ]
 
 [inputs]
