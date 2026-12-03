@@ -41,6 +41,15 @@ RECOMP_IMPORT(".", u32 NetGetInfo(void));
 // << 16; bit 1 = the match ended (seat + 1 that left in bits 4-6). NetResume waits up to 100 ms more for it.
 RECOMP_IMPORT(".", u32 NetPending(void));
 RECOMP_IMPORT(".", u32 NetResume(NetPads* agreed_pads));
+// Everyone plays on the host's save (Phase 3 step 2). The game first reads its save at frame 3 (_InitEeprom), after
+// the connection is made at frame 0; when the DLL has the host's save (a guest), FlushController switches the game
+// to it (saves\mp3_netplay\online.bin) right after frame 0. The game's first read and its writes are logged.
+RECOMP_IMPORT(".", void NetSaveEvent(u32 kind));
+RECOMP_IMPORT(".", u32 NetSaveSwitch(void));
+RECOMP_IMPORT("*", void recomp_change_save_file(const char* name));
+RECOMP_HOOK("_InitEeprom") void netplay_save_ev0(void) { NetSaveEvent(0); }
+RECOMP_HOOK("WriteEeprom") void netplay_save_ev4(void) { NetSaveEvent(4); }
+static int sSaveAsked;
 static void note_frame(void);
 static void note_status(u32 st);
 static u32 pic_dyn_noise(u32* list);
@@ -182,6 +191,10 @@ RECOMP_PATCH s16 FlushController(void) {
     // window of its own; the note below only takes "the match ended".)
     while (NetPending() & 1) {
         sAgreed = NetResume(&sAgreedPads);
+    }
+    if (!sSaveAsked) {  // first frame, connected: a guest switches to the host's save before the game reads one
+        sSaveAsked = 1;
+        if (NetSaveSwitch()) recomp_change_save_file("online");
     }
     note_status(NetPending());
     if (sFrame == 0) {

@@ -487,7 +487,8 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* 
 #define NET_RING   256
 #define NET_BATCH  16
 #define NET_MAGIC  0x4E33504Du      // "MP3N"
-enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4, PK_SET = 5 };  // SET: body = a GameSet
+// SET: body = a GameSet. SAVE: body = the host's 2 KB save (Phase 3 step 2).
+enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4, PK_SET = 5, PK_SAVE = 6 };
 typedef struct { uint64_t sum; uint32_t frame, omovl, ms, pad; } NetDigest;
 typedef struct {
     uint32_t magic, key_lo, key_hi, type, seat;
@@ -613,6 +614,72 @@ static int set_read(const char* pkt, int n, GameSet* out) {  // a PK_SET's body 
     }
     return 1;
 }
+
+// Everyone plays on the host's save (Phase 3 step 2). The game reads its save at frame 3 (the netplay mod logs it),
+// after the connection is made at frame 0. The host reads its save file as the game would (the file, else its
+// .bak, else all zeros: the runtime's read_save_file) and sends it; a guest writes it to
+// <data>\saves\mp3_netplay\online.bin and the mod then calls recomp_change_save_file("online"), so the game reads
+// the host's save and the match's saves go to that file: the guest's own save is never touched.
+#define SAVE_SIZE 2048  // 16 Kbit EEPROM
+static uint32_t g_save_ev[32][2], g_save_ev_n, g_save_ev_said;  // the game's save code, as it runs (NetSaveEvent)
+static uint8_t g_save_buf[SAVE_SIZE];
+static int g_have_host_save;  // guest: online.bin holds the host's save
+static int g_save_switch;     // guest: the mod should switch to it (NetSaveSwitch)
+static void save_load_own(void) {
+    wchar_t path[MAX_PATH];
+    FILE* f;
+    memset(g_save_buf, 0, sizeof g_save_buf);
+    swprintf(path, MAX_PATH, L"%ls\\saves\\marioparty3.n64.us.1.0.bin", g_data_dir);
+    f = _wfopen(path, L"rb");
+    if (!f) {
+        wcscat(path, L".bak");
+        f = _wfopen(path, L"rb");
+    }
+    if (f) {
+        fread(g_save_buf, 1, sizeof g_save_buf, f);
+        fclose(f);
+    }
+}
+static int save_write_online(const uint8_t* data) {
+    wchar_t path[MAX_PATH];
+    FILE* f;
+    swprintf(path, MAX_PATH, L"%ls\\saves", g_data_dir);
+    CreateDirectoryW(path, NULL);
+    swprintf(path, MAX_PATH, L"%ls\\saves\\mp3_netplay", g_data_dir);
+    CreateDirectoryW(path, NULL);
+    swprintf(path, MAX_PATH, L"%ls\\saves\\mp3_netplay\\online.bin", g_data_dir);
+    f = _wfopen(path, L"wb");
+    if (!f) return 0;
+    if (fwrite(data, 1, SAVE_SIZE, f) != SAVE_SIZE) {
+        fclose(f);
+        return 0;
+    }
+    return fclose(f) == 0;
+}
+static void save_code(const uint8_t* data, char hx[17]) {
+    Sha s;
+    uint8_t c[16] = {0};
+    if (sha_begin(&s)) {
+        sha_add(&s, data, SAVE_SIZE);
+        sha_end(&s, c);
+    }
+    hex8(c, hx);
+}
+// The mod asks once, right after the first frame's connecting: 1 = switch to the host's save now.
+EXPORT void NetSaveSwitch(uint8_t* rdram, recomp_context* ctx) {
+    char buf[8];
+    (void)rdram;
+    if (g_save_switch && GetEnvironmentVariableA("MP3NET_NO_HOST_SAVE", buf, sizeof buf)) {  // tests only
+        say("frame %u: MP3NET_NO_HOST_SAVE: keeping this PC's own save (test)\n", g_frame);
+        g_save_switch = 0;
+    }
+    ctx->r[2] = (gpr)g_save_switch;
+    if (g_save_switch) say("frame %u: playing on the host's save (saves\\mp3_netplay\\online.bin)\n", g_frame);
+    if (g_save_switch && g_save_ev_n)
+        say("WARNING: the game had already read its own save; the PCs' games may differ\n");
+    g_save_switch = 0;
+}
+
 static void net_handshake(void) {
     DWORD t0 = GetTickCount(), last = 0, decided_at = 0;
     uint32_t got[MAX_SEATS] = {0}, acked[MAX_SEATS] = {0}, samples[64], ns = 0, start = 0;
@@ -621,8 +688,16 @@ static void net_handshake(void) {
     int set_state[MAX_SEATS] = {0};  // host: each guest's game set (0 not yet, 1 same, 2 different); guest: [0] = host's
     char set_problem[MAX_SEATS][400];
     DWORD set_sent = 0;
+    int save_ok[MAX_SEATS] = {0};  // host: the guest has our save (its HELLO says so)
+    uint32_t save_parts = 0;       // guest: halves of the host's save that came (bit per half)
     memset(set_problem, 0, sizeof set_problem);
     gs_build();
+    if (g_net == 1) {
+        char hx[17];
+        save_load_own();
+        save_code(g_save_buf, hx);
+        say("network: sending this PC's save to the others (code %s)\n", hx);
+    }
     char pkt[2048];
     for (;;) {
         fd_set rs;
@@ -670,6 +745,11 @@ static void net_handshake(void) {
                     g_peer_known[s] = 1;
                     head_init(&r, PK_SET, (uint32_t)s);  // ours back, so the guest can say what differs too
                     net_send(s, &r, &g_set, 4 + g_set.n * sizeof(GsItem));
+                    for (uint32_t part = 0; part < 2; part++) {  // and our save, in two 1 KB halves (small packets)
+                        head_init(&r, PK_SAVE, (uint32_t)s);
+                        r.first = part;
+                        net_send(s, &r, g_save_buf + part * (SAVE_SIZE / 2), SAVE_SIZE / 2);
+                    }
                 }
                 continue;
             }
@@ -678,6 +758,23 @@ static void net_handshake(void) {
                 if (!set_state[0] && set_read(pkt, n, &theirs)) {
                     set_state[0] = set_check(&theirs, &g_set, 1, g_seat + 1, set_problem[0], sizeof set_problem[0]);
                     say("network: the host's game set %s\n", set_state[0] == 1 ? "matches" : "DIFFERS");
+                }
+                continue;
+            }
+            if (g_net == 2 && h.type == PK_SAVE && h.seat == (uint32_t)g_seat) {
+                if (!g_have_host_save && h.first < 2 && n >= (int)(sizeof(NetHead) + SAVE_SIZE / 2)) {
+                    char hx[17];
+                    memcpy(g_save_buf + h.first * (SAVE_SIZE / 2), pkt + sizeof(NetHead), SAVE_SIZE / 2);
+                    save_parts |= 1u << h.first;
+                    if (save_parts != 3) continue;  // the other half is still on its way
+                    save_code(g_save_buf, hx);
+                    if (save_write_online(g_save_buf)) {
+                        g_have_host_save = 1;
+                        g_save_switch = 1;
+                        say("network: got the host's save (code %s)\n", hx);
+                    } else {
+                        say("network: got the host's save but can't write saves\\mp3_netplay\\online.bin\n");
+                    }
                 }
                 continue;
             }
@@ -692,6 +789,7 @@ static void net_handshake(void) {
                 }
                 g_ping[s] = h.rtt;
                 got[s] = h.count;
+                save_ok[s] = h.waiting & 1;  // HELLO.waiting bit 0: it has our save
                 head_init(&r, PK_PONG, (uint32_t)s);
                 r.rtt = h.ack_a;
                 r.start = start;
@@ -735,7 +833,8 @@ static void net_handshake(void) {
         if (g_net == 1) {
             int all = 1, all_acked = 1;
             for (int s = 1; s < g_seats; s++) {
-                if (got[s] < HS_SAMPLES || set_state[s] != 1) all = 0;  // everyone here, with the same game
+                // everyone here, with the same game, and with our save
+                if (got[s] < HS_SAMPLES || set_state[s] != 1 || !save_ok[s]) all = 0;
                 if (!acked[s]) all_acked = 0;
             }
             if (!start && all) {
@@ -765,7 +864,8 @@ static void net_handshake(void) {
                     g_delay * 100 / 3);
                 break;
             }
-            if (!set_state[0] && (!set_sent || now - set_sent >= 250)) {  // our game set, until the host's comes
+            // our game set, until the host's set and save come (the host answers each with both)
+            if ((!set_state[0] || !g_have_host_save) && (!set_sent || now - set_sent >= 250)) {
                 NetHead h;
                 head_init(&h, PK_SET, (uint32_t)g_seat);
                 net_send(0, &h, &g_set, 4 + g_set.n * sizeof(GsItem));
@@ -777,6 +877,7 @@ static void net_handshake(void) {
                 h.ack_a = now;
                 h.count = ns;
                 h.rtt = percentile90(samples, ns);
+                h.waiting = (uint32_t)g_have_host_save;  // bit 0: we have the host's save
                 net_send(0, &h, NULL, 0);
                 last = now;
             }
@@ -1362,6 +1463,23 @@ static void finish_frame(uint32_t agreed, const uint32_t* pads_out) {
     }
 }
 
+// The game's save code (mod.c hooks): 0 _InitEeprom, 1 _ReadEeprom, 2 ReadEepromCommonBuf, 3 ReadEepromBox,
+// 4 WriteEeprom. Logged with the frame; ones before the first frame wait until the log is open.
+static void save_events_say(void) {
+    static const char* names[] = {"_InitEeprom", "_ReadEeprom", "ReadEepromCommonBuf", "ReadEepromBox", "WriteEeprom"};
+    for (; g_save_ev_said < g_save_ev_n && g_save_ev_said < 32; g_save_ev_said++)
+        say("save: %s at frame %u\n", names[g_save_ev[g_save_ev_said][0] % 5], g_save_ev[g_save_ev_said][1]);
+}
+EXPORT void NetSaveEvent(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    if (g_save_ev_n < 32) {
+        g_save_ev[g_save_ev_n][0] = (uint32_t)ctx->r[4];
+        g_save_ev[g_save_ev_n][1] = g_frame;
+    }
+    g_save_ev_n++;
+    if (g_frame) save_events_say();
+}
+
 EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     uint32_t local = (uint32_t)ctx->r[4], agreed = local;
     uint32_t* pads_in = (uint32_t*)(rdram + ((uint32_t)ctx->r[5] - 0x80000000u));
@@ -1369,6 +1487,7 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     g_noise_mask = (uint32_t)ctx->r[7];  // which "when=N" noise ranges apply this frame (mod.c noise_mask)
     if (g_frame == 0) {
         setup();
+        save_events_say();
         if (g_play && g_play_n && rd32(rdram, A_RND_SEED) != g_play[0].rnd_seed) {  // start from the recorded seed
             *(uint32_t*)(rdram + (A_RND_SEED - 0x80000000u)) = g_play[0].rnd_seed;
             if (g_play_report) fprintf(g_play_report, "frame 0: seed set from the recording\n");

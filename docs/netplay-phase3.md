@@ -44,6 +44,10 @@ never the ROM or the game program. The host compares the codes before the match 
    function, `WriteEeprom`, which the netplay mod can turn into "pretend it saved" while online). So the save is no
    longer something players must match. Test: two copies with different saves (one with everything unlocked, one
    new): PASS, and the guest's own save file is byte-for-byte unchanged afterwards.
+   **DONE 2026-12-03:** the game reads its save 3 frames after the PCs connect, so a guest switches to the host's
+   save just in time (into a separate file, saves\mp3_netplay\online.bin). Tests: a guest with no save and a host
+   with one, and the other way round: PASS, the guest's own save unchanged. With the switch turned off on purpose
+   the same test splits at frame 3, so the checker would have caught it.
 3. **The host sends missing mods** (depends on your choice below). If a guest is missing a mod, or has another
    version of it, the guest is asked first (a Yes/No window naming each mod, its size and its code, and "only accept
    mods from people you trust"). On Yes, the host's file comes over the connection, its code is checked, and it is

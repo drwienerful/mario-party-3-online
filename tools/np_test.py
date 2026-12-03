@@ -4,7 +4,7 @@ frame where they differ is taken apart automatically.
 python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--fake-mode M] [--idle-pad 1] [--mods a,b]
                   [--speed K] [--delay D] [--loose] [--net] [--break-at F] [--chaos PROFILE] [--outage S:MS]
                   [--drop SEAT:S] [--give-up SECS] [--seat-mods SEAT:+a,-b] [--seat-option SEAT:key=value]
-                  [--seat-config SEAT:modid]
+                  [--seat-config SEAT:modid] [--seat-save SEAT:new|FILE] [--no-host-save]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
@@ -41,6 +41,10 @@ may be given more than once): that copy gets mod a turned on and b off, a genera
 board_movement=Fast), or a made-up mod_config/modid.json (as if that mod's options were changed). The copy's
 general.json and mod_config are put back afterwards. With --net the host must refuse to start: the report prints
 each copy's "game set" lines and what differs.
+--seat-save SEAT:new / SEAT:FILE (Phase 3 step 2): that copy starts with no save at all (new), or with FILE as its
+save; put back afterwards. Every copy's own save is checked before and after: a guest's must be unchanged (it
+plays on the host's save, in saves/mp3_netplay/online.bin). --no-host-save: guests keep their own saves
+(MP3NET_NO_HOST_SAVE, to show the checker catches different saves).
 --break-at F: checker test: seat 1 changes its random seed at frame F (MP3NET_BREAK_AT); the report must FAIL there.
 --record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
 frame); the report checks that all seats' recordings are the same.
@@ -57,7 +61,7 @@ digest with the recording run's: tools/digest_cmp.py.
 Output: DIR (default D:\\Projects\\mp3-crashes\\nptest-<time>)\\seat0, seat1, ... and report.txt. Holds game memory and
 screenshots: never in git.
 """
-import glob, json, os, random, re, subprocess, sys, time
+import glob, hashlib, json, os, random, re, shutil, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'
@@ -169,6 +173,23 @@ def main():
         restore.append((cp, open(cp, 'rb').read() if os.path.exists(cp) else None))
         json.dump({'storage': {'np_test_changed': 1}}, open(cp, 'w'), indent=4)
         say('seat %d: made-up options for mod %s' % (s, v))
+    own_save = [os.path.join(c, 'saves', 'marioparty3.n64.us.1.0.bin') for c in copies]
+    for s, v in per_seat('--seat-save'):
+        for p in (own_save[s], own_save[s] + '.bak'):
+            restore.append((p, open(p, 'rb').read() if os.path.exists(p) else None))
+            if os.path.exists(p):
+                os.remove(p)
+        if v != 'new':
+            shutil.copyfile(v, own_save[s])
+        say('seat %d: save %s' % (s, 'none (a new player)' if v == 'new' else v))
+
+    def save_code(p):
+        return hashlib.sha256(open(p, 'rb').read()).hexdigest()[:16] if os.path.exists(p) else 'none'
+    save_before = [save_code(p) for p in own_save]
+    for c in copies:  # the last run's online save: gone, so this run's must come from the host
+        p = os.path.join(c, 'saves', 'mp3_netplay', 'online.bin')
+        if os.path.exists(p):
+            os.remove(p)
     for s, c in enumerate(copies):
         d = os.path.join(out, 'seat%d' % s)
         os.makedirs(d, exist_ok=True)
@@ -187,6 +208,8 @@ def main():
             env['MP3NET_LOOSE'] = '1'
         if '--give-up' in args:
             env['MP3NET_GIVE_UP'] = args[args.index('--give-up') + 1]
+        if '--no-host-save' in args:
+            env['MP3NET_NO_HOST_SAVE'] = '1'
         if '--break-at' in args and s == 1:
             env['MP3NET_BREAK_AT'] = args[args.index('--break-at') + 1]
         if speed:
@@ -243,6 +266,14 @@ def main():
         subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(chaos_info['rpc']), 'shutdown'],
                        capture_output=True)
         chaos.wait(10)
+    for s, c in enumerate(copies):  # own saves: a guest's must not change; the online save the host's
+        after = save_code(own_save[s])
+        online = os.path.join(c, 'saves', 'mp3_netplay', 'online.bin')
+        say('seat %d own save: %s -> %s (%s)%s' % (
+            s, save_before[s], after, 'unchanged' if after == save_before[s] else 'CHANGED',
+            '; online save %s' % save_code(online) if os.path.exists(online) else ''))
+        if s > 0 and '--net' in args and '--no-host-save' not in args and after != save_before[s]:
+            say('FAIL: seat %d (a guest) changed its own save' % s)
     for path, old in restore:
         if old is None:
             os.remove(path)
