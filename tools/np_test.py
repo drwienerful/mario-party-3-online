@@ -2,11 +2,15 @@
 frame where they differ is taken apart automatically.
 
 python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--mods a,b]
+                  [--speed K]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
 --mods a,b: exactly these mods on (plus mp3_netplay); default: watch.py's usual set (unlock_all, costume_swap,
 quick_start_watch) plus mp3_netplay.
+--speed K: fast-forward, the game's clock runs K times faster (mp3_test_log mod + DLL on, MP3TEST_SPEED=K, light
+graphics in the copies; see docs/testing-tools.md). SECONDS stay real seconds, so a run covers about K times more game.
+The netplay DLL's own waits use GetTickCount, which fast-forward leaves alone.
 --record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
 frame); the report checks that all seats' recordings are the same.
 --replay FILE: no pairing; one copy (A) plays FILE back (MP3NET_REPLAY) for SECONDS, into DIR\\replay. Compare its
@@ -39,6 +43,9 @@ def main():
     # Mods: watch.py's usual set + netplay, or --mods a,b = exactly those (netplay is always added).
     mods = (['--only', ','.join(sorted(set(args[args.index('--mods') + 1].split(',')) | {'mp3_netplay'}))]
             if '--mods' in args else ['--also', 'mp3_netplay'])
+    speed = args[args.index('--speed') + 1] if '--speed' in args else None
+    if speed:
+        mods = [mods[0], mods[1] + ',mp3_test_log']
     out = args[args.index('--out') + 1] if '--out' in args else os.path.join(
         r'D:\Projects\mp3-crashes', 'nptest-' + time.strftime('%Y%m%d-%H%M%S'))
     os.makedirs(out, exist_ok=True)
@@ -67,6 +74,11 @@ def main():
             snd = json.load(open(sp))
             snd['main_volume'] = 0
             json.dump(snd, open(sp, 'w'), indent=4)
+        if speed:  # light graphics (as testrun.py): less GPU work per frame so fast runs keep up
+            gp = os.path.join(c, 'graphics.json')
+            g = json.load(open(gp)) if os.path.exists(gp) else {}
+            g.update({'res_option': 'Original', 'msaa_option': 'None', 'rr_option': 'Original'})
+            json.dump(g, open(gp, 'w'), indent=4)
     pair = 'nptest%d' % os.getpid()
     procs = []
     if '--replay' in args:
@@ -74,6 +86,8 @@ def main():
         d = os.path.join(out, 'replay')
         os.makedirs(d, exist_ok=True)
         env = dict(os.environ, MP3NET_REPLAY=rec, MP3NET_LOG=os.path.abspath(d))
+        if speed:
+            env['MP3TEST_SPEED'] = speed
         if '--no-noise' not in args and os.path.exists(NOISE):
             env['MP3NET_NOISE'] = NOISE
         say('replaying %s in copy %s for %s s ...' % (rec, copies[0], secs))
@@ -88,6 +102,8 @@ def main():
         d = os.path.join(out, 'seat%d' % s)
         os.makedirs(d, exist_ok=True)
         env = dict(os.environ, MP3NET_PAIR=pair, MP3NET_SEAT=str(s), MP3NET_SEATS=str(seats))
+        if speed:
+            env['MP3TEST_SPEED'] = speed
         if str(s) in fake:
             env['MP3NET_FAKE_PAD'] = '1'
         if '--record' in args:
@@ -99,7 +115,7 @@ def main():
                                        '--game-dir', c, '--out', d] + mods,
                                       env=env, stdout=log, stderr=subprocess.STDOUT))
         time.sleep(2)  # let the first one take its window before the next starts
-    say('running %d copies for %s s (pair %s) ...' % (seats, secs, pair))
+    say('running %d copies for %s s (pair %s)%s ...' % (seats, secs, pair, ' at speed ' + speed if speed else ''))
     for p in procs:
         p.wait()
 

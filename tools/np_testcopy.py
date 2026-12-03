@@ -5,7 +5,8 @@ python -I np_testcopy.py DEST [--mods-only]
 DEST gets the game's program files (exe, DLLs, assets) and a portable.txt, so the game keeps its settings, saves,
 mods and its stored ROM copy in DEST instead of %LOCALAPPDATA%\\MarioParty3Recompiled. Settings, the stored ROM,
 saves and mod settings are copied from there (so both test copies start from the same save), and the mods folder
-gets the installed mods plus the netplay build (mods/netplay/build: mp3_netplay.nrm + mp3_netplay.dll). --mods-only refreshes just the mods.
+gets the installed mods plus the netplay build (mods/netplay/build: mp3_netplay.nrm + mp3_netplay.dll) and the
+test_log build (mods/test_log/build, for np_test.py --speed). --mods-only refreshes just the mods.
 The real install is only read, never changed. DEST holds the ROM and game files: keep it out of git and never upload it.
 """
 import json, os, shutil, sys
@@ -24,6 +25,7 @@ MODS = [
     ('quick_start', ['mp3_quick_start.nrm', 'mp3_quick_start_watch.nrm']),
     ('menu_bot', ['mp3_menu_bot.nrm']),
     ('netplay', ['mp3_netplay.nrm', 'mp3_netplay.dll']),
+    ('test_log', ['mp3_test_log.nrm', 'mp3_test_log.dll']),  # fast-forward for np_test.py --speed (testing aid)
 ]
 
 
@@ -50,9 +52,9 @@ def main():
             copy_any(os.path.join(APPDATA, name), os.path.join(dest, name))
     for folder, files in MODS:
         for f in files:
-            # The netplay mod comes from its build folder; the others are the installed ones (their build folders
+            # The netplay and test_log mods come from their build folders (test_log is never installed); the others are the installed ones (their build folders
             # may hold a test variant from the last run).
-            src = os.path.join(REPO, 'mods', folder, 'build', f) if folder == 'netplay' else \
+            src = os.path.join(REPO, 'mods', folder, 'build', f) if folder in ('netplay', 'test_log') else \
                 os.path.join(APPDATA, 'mods', f)
             copy_any(src, os.path.join(dest, 'mods', f))
     # Every mod listed (the game turns on any mod it hasn't seen before), none on: watch.py picks what it needs.
