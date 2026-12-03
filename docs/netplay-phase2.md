@@ -44,3 +44,22 @@ done and tested on one PC before any networking, because the desync checker ther
 
 Same rules as Phase 1: test copies only, windows on the second monitor, fast-forward, nothing from the ROM in git,
 only hashes ever cross the network.
+
+## Connecting players: decided 2026-12-02 (replaces Tailscale and recomp-net)
+
+The user chose all of these, so nobody needs an account to play (Discord is the one optional exception):
+
+1. **Room codes through our own meeting point** (as Dolphin's traversal server): a small Cloudflare Worker (free
+   plan, the user sets up the Cloudflare account once) swaps the host's and guests' public addresses for a short
+   code; then both sides hole-punch with the user's friend's method (`D:\Old HDD stuff\Public\Downloads\mario party
+   3\punch p2p\punch.py`: STUN from public servers + mutual burst; used with the friend's permission, credit him in
+   the repo). The worker never carries game traffic. Free plan: over its limits requests fail (error 1027), no bill.
+2. **Backup meeting point with no server of ours**: public noticeboards (Nostr relays, BitTorrent DHT, public MQTT)
+   keyed by the room code, tried when the worker doesn't answer.
+3. **Address codes**: the host's address packed into a ~10-letter code, for LAN and hosts reachable directly (UPnP
+   or a forwarded port). Needs no internet service at all.
+4. **Discord rooms** (optional): invites through Discord's developer tools; needs a Discord account.
+5. **Relay** (later): for the few connections that can't punch, e.g. on a free cloud VM.
+
+Netcode: our own lockstep (Phase 1 + step 1) with our own small UDP link in the DLL; recomp-net is dropped (it was
+for the link and its lobby, and needs extra build tools). Every game packet carries a session secret.
