@@ -289,6 +289,7 @@ static void load_noise(void) {
 }
 
 static int g_net;  // 1 = host, 2 = guest (network mode)
+static int g_delay_auto;                 // the host picks the delay from the measured ping (no MP3NET_DELAY number)
 static void net_setup(void);
 
 static void setup(void) {
@@ -341,7 +342,10 @@ static void setup(void) {
     }
     if (!g_play && (GetEnvironmentVariableA("MP3NET_HOST", buf, sizeof buf) ||
                     GetEnvironmentVariableA("MP3NET_JOIN", buf, sizeof buf))) {
-        if (!GetEnvironmentVariableA("MP3NET_DELAY", buf, sizeof buf)) g_delay = 2;
+        if (!GetEnvironmentVariableA("MP3NET_DELAY", buf, sizeof buf) || _stricmp(buf, "auto") == 0) {
+            g_delay = 2;  // until the host picks one from the ping (net_handshake)
+            g_delay_auto = 1;
+        }
         net_setup();
     } else if (g_play || !GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
         g_delay = 0;  // delay is a pair / network setting
@@ -482,7 +486,7 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* 
 #define NET_RING   256
 #define NET_BATCH  16
 #define NET_MAGIC  0x4E33504Du      // "MP3N"
-enum { PK_INPUT = 1, PK_FRAME = 2 };
+enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4 };
 typedef struct { uint64_t sum; uint32_t frame, omovl, ms, pad; } NetDigest;
 typedef struct {
     uint32_t magic, key_lo, key_hi, type, seat;
@@ -490,6 +494,10 @@ typedef struct {
     uint32_t first, count;  // reports (INPUT) or agreed packets (FRAME) from frame `first`
     uint32_t dfirst, dcount;  // INPUT: digests from frame dfirst
     uint32_t dump;            // FRAME: frame + 1 whose memory every copy should save (0 = none)
+    uint32_t start;           // FRAME / PONG: the input delay + 1 the host picked (0 = not yet). HELLO: the one we got
+    uint32_t rtt;             // HELLO: the guest's ping so far (ms), PONG: the time the HELLO carried, echoed
+    uint32_t waiting;         // FRAME: seats the host is waiting for (bit per seat), so guests can say who
+    uint32_t ended;           // FRAME: seat + 1 that left; the match is over for everyone (0 = going on)
 } NetHead;
 
 static SOCKET g_sock = INVALID_SOCKET;
@@ -497,6 +505,16 @@ static struct sockaddr_in g_peer[MAX_SEATS];  // host: each guest's address (lea
 static int g_peer_known[MAX_SEATS];
 static uint64_t g_key;
 static int g_net_dead;
+static uint32_t g_ping[MAX_SEATS];       // ping in ms (90th percentile of the hello round trips): host = each guest's,
+static uint32_t g_ping_worst;            // guest = its own at [g_seat]; worst = the one the delay was picked from
+// Waiting for the other PCs, a little at a time so the mod can show who we wait for (NetPending / NetResume).
+static int g_pending;                    // this frame's agreed packet isn't here yet
+static DWORD g_pend_start, g_pend_sent;  // when this frame's wait began; when we last resent
+static uint32_t g_pend_local, g_pend_pads[PAD_WORDS];  // this frame's own flags / controllers (if the match ends)
+static uint32_t g_ended;                 // seat + 1 that left: the match ended (this PC plays on alone)
+static uint32_t g_host_waiting;          // guest: the host's latest "waiting for" seats
+static DWORD g_host_heard;               // guest: when the host's last packet came
+static DWORD g_give_up = 60000;          // ms without the missing player's packets before the match ends
 // Host: every seat's reports by target frame, and how far each is contiguous (frames < D never get reports).
 static uint32_t g_rep[MAX_SEATS][NET_RING][REP_WORDS];
 static uint32_t g_rep_upto[MAX_SEATS];
@@ -537,6 +555,124 @@ static uint64_t key_hash(const char* s) {
     return h;
 }
 
+static void head_init(NetHead* h, uint32_t type, uint32_t seat);
+static void net_send(int to, const NetHead* h, const void* body, size_t len);
+
+// The input delay from the ping: a report has to reach the host and come back as part of the agreed packet (one
+// round trip, even for a guest's own buttons) within D game frames (the game runs at 30 a second: 33.3 ms each).
+// 15 ms spare for the resend timer and frame timing. 1 to 20 frames.
+static uint32_t delay_for_ping(uint32_t ms) {
+    uint32_t d = ((ms + 15) * 3 + 99) / 100;
+    return d < 1 ? 1 : d > 20 ? 20 : d;
+}
+
+static uint32_t percentile90(const uint32_t* v, uint32_t n) {
+    uint32_t s[64];
+    if (n == 0) return 0;
+    if (n > 64) n = 64;
+    memcpy(s, v, n * 4);
+    for (uint32_t i = 1; i < n; i++) {
+        uint32_t x = s[i], j = i;
+        for (; j > 0 && s[j - 1] > x; j--) s[j] = s[j - 1];
+        s[j] = x;
+    }
+    return s[(n * 9) / 10 < n ? (n * 9) / 10 : n - 1];
+}
+
+// Before the first frame: each guest sends "hello" every 20 ms and the host answers each at once, so the guest
+// measures its ping (round trip). Once every guest has 25 answers, the host picks the input delay from the worst ping
+// (or keeps the number MP3NET_DELAY gave) and puts it in every answer and frame packet; a guest starts when it hears
+// it. Gives up after 3 minutes (a player who never came: the old way, delay as set).
+#define HS_SAMPLES 25
+static void net_handshake(void) {
+    DWORD t0 = GetTickCount(), last = 0, decided_at = 0;
+    uint32_t got[MAX_SEATS] = {0}, acked[MAX_SEATS] = {0}, samples[64], ns = 0, start = 0;
+    char pkt[2048];
+    for (;;) {
+        fd_set rs;
+        struct timeval tv = {0, 5000};
+        struct sockaddr_in from;
+        int fl = sizeof from, n;
+        DWORD now;
+        FD_ZERO(&rs);
+        FD_SET(g_sock, &rs);
+        select(0, &rs, NULL, NULL, &tv);
+        while ((n = recvfrom(g_sock, pkt, sizeof pkt, 0, (struct sockaddr*)&from, &fl)) >= (int)sizeof(NetHead)) {
+            NetHead h, r;
+            memcpy(&h, pkt, sizeof h);
+            fl = sizeof from;
+            if (h.magic != NET_MAGIC || h.key_lo != (uint32_t)g_key || h.key_hi != (uint32_t)(g_key >> 32)) continue;
+            if (g_net == 1 && (h.type == PK_HELLO || h.type == PK_INPUT) && h.seat >= 1 && h.seat < (uint32_t)g_seats) {
+                int s = (int)h.seat;
+                if (!g_peer_known[s]) say("network: seat %d said hello\n", s);
+                g_peer[s] = from;
+                g_peer_known[s] = 1;
+                if (h.type == PK_INPUT || (start && h.start == start)) {  // it has the delay (an input packet: started)
+                    acked[s] = 1;
+                    continue;
+                }
+                g_ping[s] = h.rtt;
+                got[s] = h.count;
+                head_init(&r, PK_PONG, (uint32_t)s);
+                r.rtt = h.ack_a;
+                r.start = start;
+                net_send(s, &r, NULL, 0);
+            } else if (g_net == 2 && (h.type == PK_PONG || h.type == PK_FRAME) && h.seat == (uint32_t)g_seat) {
+                if (h.type == PK_PONG && ns < 64) samples[ns++] = GetTickCount() - h.rtt;
+                if (h.start) start = h.start;
+            }
+        }
+        now = GetTickCount();
+        if (g_net == 1) {
+            int all = 1, all_acked = 1;
+            for (int s = 1; s < g_seats; s++) {
+                if (got[s] < HS_SAMPLES) all = 0;
+                if (!acked[s]) all_acked = 0;
+            }
+            if (!start && all) {
+                g_ping_worst = 0;
+                for (int s = 1; s < g_seats; s++) {
+                    if (g_ping[s] > g_ping_worst) g_ping_worst = g_ping[s];
+                }
+                if (g_delay_auto) g_delay = delay_for_ping(g_ping_worst);
+                start = g_delay + 1;
+                decided_at = now;
+                say("network: pings");
+                for (int s = 1; s < g_seats; s++) say(" seat %d %u ms;", s, g_ping[s]);
+                say(" input delay %u frames (%u ms)%s\n", g_delay, g_delay * 100 / 3,
+                    g_delay_auto ? ", picked from the worst ping" : ", as set");
+            }
+            if (start && (all_acked || now - decided_at > 3000)) break;  // the rest hear it in the frame packets
+        } else {
+            if (start) {
+                NetHead h;
+                g_delay = start - 1;
+                g_ping[g_seat] = percentile90(samples, ns);
+                g_ping_worst = g_ping[g_seat];
+                head_init(&h, PK_HELLO, (uint32_t)g_seat);
+                h.start = start;
+                for (int k = 0; k < 3; k++) net_send(0, &h, NULL, 0);
+                say("network: ping %u ms; the host set input delay %u frames (%u ms)\n", g_ping[g_seat], g_delay,
+                    g_delay * 100 / 3);
+                break;
+            }
+            if (now - last >= 20) {
+                NetHead h;
+                head_init(&h, PK_HELLO, (uint32_t)g_seat);
+                h.ack_a = now;
+                h.count = ns;
+                h.rtt = percentile90(samples, ns);
+                net_send(0, &h, NULL, 0);
+                last = now;
+            }
+        }
+        if (now - t0 > 180000) {
+            say("network: not everyone answered in 3 minutes; input delay %u as set\n", g_delay);
+            break;
+        }
+    }
+}
+
 static void net_setup(void) {
     char buf[256], bind_addr[64] = "0.0.0.0";
     WSADATA wsa;
@@ -567,7 +703,8 @@ static void net_setup(void) {
             g_sock = INVALID_SOCKET;
             return;
         }
-        say("network: hosting on %s:%s, %d seats, input delay %u\n", bind_addr, buf, g_seats, g_delay);
+        say("network: hosting on %s:%s, %d seats, input delay %s\n", bind_addr, buf, g_seats,
+            g_delay_auto ? "from the ping" : "as set");
     } else if (GetEnvironmentVariableA("MP3NET_JOIN", buf, sizeof buf)) {
         struct addrinfo hints, *res = NULL;
         char* colon = strrchr(buf, ':');
@@ -586,8 +723,9 @@ static void net_setup(void) {
         g_peer_known[0] = 1;
         freeaddrinfo(res);
         bind(g_sock, (struct sockaddr*)&me, sizeof me);  // any local port
-        say("network: joining %s:%s as seat %d of %d, input delay %u\n", buf, colon + 1, g_seat, g_seats, g_delay);
+        say("network: joining %s:%s as seat %d of %d\n", buf, colon + 1, g_seat, g_seats);
     }
+    if (GetEnvironmentVariableA("MP3NET_GIVE_UP", buf, sizeof buf) && atoi(buf) > 0) g_give_up = (DWORD)atoi(buf) * 1000;
     if (GetEnvironmentVariableA("MP3NET_SNAPS", buf, sizeof buf) && atoi(buf) > 0) {
         g_snap_n = (uint32_t)atoi(buf);
         if (g_snap_n > 64) g_snap_n = 64;
@@ -595,6 +733,7 @@ static void net_setup(void) {
         memset(g_snap_frame, 0xFF, sizeof g_snap_frame);
         say("network: keeping the last %u frames of memory for autopsies%s\n", g_snap_n, g_snap ? "" : " (NO MEMORY)");
     }
+    net_handshake();
     for (int s = 0; s < MAX_SEATS; s++) g_rep_upto[s] = g_delay;  // the first report is for frame D
     g_agreed_upto = g_delay;
     g_cmp_next = 0;
@@ -631,6 +770,11 @@ static void host_send(int s) {
     h.ack_a = g_rep_upto[s];
     h.ack_b = g_dig_upto[s];
     h.dump = g_dump_req;
+    h.start = g_delay + 1;
+    h.ended = g_ended;
+    for (int k = 1; k < g_seats; k++) {
+        if (g_rep_upto[k] <= g_rec.frame) h.waiting |= 1u << k;
+    }
     h.first = g_guest_has[s] < g_delay ? g_delay : g_guest_has[s];
     h.count = h.first < g_agreed_upto ? g_agreed_upto - h.first : 0;
     if (h.count > NET_BATCH) h.count = NET_BATCH;
@@ -740,6 +884,9 @@ static void net_receive(void) {
                    n >= (int)(sizeof h + h.count * REP_WORDS * 4)) {
             if (h.ack_a > g_host_has_rep) g_host_has_rep = h.ack_a;
             if (h.ack_b > g_host_has_dig) g_host_has_dig = h.ack_b;
+            g_host_heard = GetTickCount();
+            g_host_waiting = h.waiting;
+            if (h.ended && !g_ended) g_ended = h.ended;
             if (h.dump && !g_dump_req) {
                 g_dump_req = h.dump;
                 snap_save(h.dump - 1, "first difference, asked by the host");
@@ -769,6 +916,7 @@ static void net_send_all(void) {
 
 // One frame over the network. Returns the agreed flags and writes the agreed controllers (frames < D: nothing
 // pressed, every flag set, as in pair mode).
+static uint32_t net_wait(uint32_t* pads_out, DWORD budget);
 static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads_out) {
     uint32_t n = g_rec.frame, use = n + g_delay;
     // Our report for frame n + D, and our fingerprint of frame n.
@@ -794,29 +942,207 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
         }
         return 0xFFFFFFFFu;
     }
-    DWORD start = GetTickCount(), last = start, limit = n < 2 + g_delay ? 180000 : 20000;
+    g_pend_start = g_pend_sent = GetTickCount();
+    g_pend_local = local;
+    memcpy(g_pend_pads, pads_in, PAD_WORDS * 4);
     if (g_agreed_upto <= n && n >= NET_WAIT_FROM) g_wait_frames++;
+    return net_wait(pads_out, 100);
+}
+
+// Seats this PC is waiting for (bit per seat): the host knows; a guest goes by the host's word, or the host itself
+// when the host has been silent for a second (or says nothing is missing: then it's our link to it).
+static uint32_t waiting_for(void) {
+    uint32_t m = 0;
+    if (g_net == 1) {
+        for (int s = 1; s < g_seats; s++) {
+            if (g_rep_upto[s] <= g_rec.frame) m |= 1u << s;
+        }
+        return m;
+    }
+    if (GetTickCount() - g_host_heard > 1000 || g_host_waiting == 0) return 1;
+    return g_host_waiting;
+}
+
+// ---- "Waiting for Player 3 ... 5 s" ----
+// While this PC waits for the network the game window doesn't redraw (the game thread is held in NetResume), so the
+// game's own UI can't say anything then. Instead a little window of ours, always on top of the game window's
+// top-left corner, not taking focus or clicks, drawn by a thread of its own. Shown after a second of waiting.
+static HANDLE g_pop_thread;
+static HWND g_pop, g_game_win;
+static CRITICAL_SECTION g_pop_lock;
+static char g_pop_text[128];
+#define WM_POP_UPDATE (WM_APP + 1)
+
+static BOOL CALLBACK find_game_window(HWND w, LPARAM lp) {
+    DWORD pid = 0;
+    RECT r;
+    (void)lp;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == GetCurrentProcessId() && w != g_pop && IsWindowVisible(w) && GetClientRect(w, &r) && r.right > 200) {
+        g_game_win = w;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static LRESULT CALLBACK pop_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        RECT r;
+        char text[128];
+        HDC dc = BeginPaint(w, &ps);
+        HFONT font = CreateFontA(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+        EnterCriticalSection(&g_pop_lock);
+        memcpy(text, g_pop_text, sizeof text);
+        LeaveCriticalSection(&g_pop_lock);
+        GetClientRect(w, &r);
+        FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        r.left += 14;
+        DrawTextA(dc, text, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+        DeleteObject(font);
+        EndPaint(w, &ps);
+        return 0;
+    }
+    if (msg == WM_POP_UPDATE) {
+        int show;
+        EnterCriticalSection(&g_pop_lock);
+        show = g_pop_text[0] != 0;
+        LeaveCriticalSection(&g_pop_lock);
+        if (show) {
+            POINT p = {24, 24};
+            if (!g_game_win || !IsWindow(g_game_win)) EnumWindows(find_game_window, 0);
+            SIZE sz = {400, 24};
+            HDC dc = GetDC(w);
+            HFONT font = CreateFontA(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                                     "Segoe UI");
+            HGDIOBJ old = SelectObject(dc, font);
+            EnterCriticalSection(&g_pop_lock);
+            GetTextExtentPoint32A(dc, g_pop_text, (int)strlen(g_pop_text), &sz);  // the box fits the text
+            LeaveCriticalSection(&g_pop_lock);
+            SelectObject(dc, old);
+            DeleteObject(font);
+            ReleaseDC(w, dc);
+            if (g_game_win) ClientToScreen(g_game_win, &p);
+            SetWindowPos(w, HWND_TOPMOST, p.x, p.y, sz.cx + 28, sz.cy + 16, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(w, NULL, TRUE);
+        } else {
+            ShowWindow(w, SW_HIDE);
+        }
+        return 0;
+    }
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    return DefWindowProcA(w, msg, wp, lp);
+}
+
+static DWORD WINAPI pop_thread(LPVOID arg) {
+    WNDCLASSA wc;
+    MSG m;
+    (void)arg;
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = pop_proc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "mp3net_waiting";
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    RegisterClassA(&wc);
+    g_pop = CreateWindowExA(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                            wc.lpszClassName, "", WS_POPUP, 0, 0, 520, 40, NULL, NULL, wc.hInstance, NULL);
+    if (!g_pop) return 0;
+    SetLayeredWindowAttributes(g_pop, 0, 215, LWA_ALPHA);
+    PostMessageA(g_pop, WM_POP_UPDATE, 0, 0);
+    while (GetMessageA(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageA(&m);
+    }
+    return 0;
+}
+
+// text = what to say, or "" to hide it.
+static void pop_say(const char* text) {
+    if (!g_pop_thread) {
+        if (!text[0]) return;
+        InitializeCriticalSection(&g_pop_lock);
+        g_pop_thread = CreateThread(NULL, 0, pop_thread, NULL, 0, NULL);
+    }
+    EnterCriticalSection(&g_pop_lock);
+    int same = strcmp(g_pop_text, text) == 0;
+    if (!same) snprintf(g_pop_text, sizeof g_pop_text, "%s", text);
+    LeaveCriticalSection(&g_pop_lock);
+    if (!same && g_pop) PostMessageA(g_pop, WM_POP_UPDATE, 0, 0);
+}
+
+static uint32_t waiting_for(void);
+static void pop_waiting(void) {
+    char text[128];
+    DWORD secs = (GetTickCount() - g_pend_start) / 1000;
+    uint32_t m;
+    int n = 0, first = 1;
+    if (secs < 1) return;
+    m = waiting_for();
+    n = snprintf(text, sizeof text, "Waiting for ");
+    for (int s = 0; s < MAX_SEATS; s++) {
+        if (m & (1u << s)) {
+            n += snprintf(text + n, sizeof text - n, "%sPlayer %d", first ? "" : ", ", s + 1);
+            first = 0;
+        }
+    }
+    snprintf(text + n, sizeof text - n, " ...  %lu s  (the match ends at %lu s)", (unsigned long)secs,
+             (unsigned long)(g_give_up / 1000));
+    pop_say(text);
+}
+
+// The match is over (a player left, or the host said so): tell the guests (host), then play on alone.
+static uint32_t net_end(uint32_t* pads_out) {
+    if (!g_ended) {
+        uint32_t m = waiting_for();
+        int s = 0;
+        while (s < MAX_SEATS - 1 && !(m & (1u << s))) s++;
+        g_ended = (uint32_t)s + 1;
+    }
+    say("frame %u: player %u (seat %u) left; the match has ended, going on alone\n", g_rec.frame, g_ended, g_ended - 1);
+    if (g_net == 1) {
+        for (int k = 0; k < 5; k++) net_send_all();
+    }
+    g_net_dead = 1;
+    g_pending = 0;
+    pop_say("");
+    memcpy(pads_out, g_pend_pads, PAD_WORDS * 4);
+    return g_pend_local;
+}
+
+// Waits up to `budget` ms for this frame's agreed packet. Returns its flags and writes its controllers, or, if it
+// isn't here yet, leaves g_pending set for the mod to call NetResume (which comes back here).
+static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
+    uint32_t n = g_rec.frame;
+    DWORD entered = GetTickCount();
+    g_pending = 1;
     while (g_agreed_upto <= n) {
+        DWORD now = GetTickCount();
+        if (g_ended) return net_end(pads_out);
+        // Out of patience: a minute (3 at the very start, while everyone's game loads) without the frame.
+        if (now - g_pend_start > (n < 2 + g_delay ? 3 * g_give_up : g_give_up)) return net_end(pads_out);
+        if (now - entered >= budget) {
+            pop_waiting();
+            return 0;
+        }
         fd_set rs;
         struct timeval tv = {0, 10000};
         FD_ZERO(&rs);
         FD_SET(g_sock, &rs);
         select(0, &rs, NULL, NULL, &tv);
         net_receive();
-        DWORD now = GetTickCount();
-        if (now - last >= 10) {
+        now = GetTickCount();
+        if (now - g_pend_sent >= 10) {
             net_send_all();
-            last = now;
-        }
-        if (now - start > limit) {
-            say("frame %u: %s stopped answering; going on alone\n", n, g_net == 1 ? "a guest" : "the host");
-            g_net_dead = 1;
-            memcpy(pads_out, pads_in, PAD_WORDS * 4);
-            return local;
+            g_pend_sent = now;
         }
     }
+    g_pending = 0;
+    if (g_pop_text[0]) pop_say("");
     if (n >= NET_WAIT_FROM) {
-        DWORD w = GetTickCount() - start;
+        DWORD w = GetTickCount() - g_pend_start;
         g_wait_ms += w;
         if (w > g_wait_max) g_wait_max = w;
     }
@@ -828,6 +1154,41 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
     const uint32_t* a = g_agreed[n % NET_RING];
     memcpy(pads_out, a + 1, PAD_WORDS * 4);
     return a[0];
+}
+
+static void finish_frame(uint32_t agreed, const uint32_t* pads_out);
+
+// Is this frame's agreed packet still on its way? 0 = no (go on). Else 1 | seats waited for << 8 (bit per seat) |
+// seconds waited << 16. Also bit 1 = the match has ended (a player left; seat + 1 in bits 4-6): this PC plays on alone.
+EXPORT void NetPending(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t r = 0;
+    (void)rdram;
+    if (g_pending) {
+        uint32_t secs = (GetTickCount() - g_pend_start) / 1000;
+        r = 1 | (waiting_for() << 8) | ((secs > 0xFFFF ? 0xFFFF : secs) << 16);
+    }
+    if (g_ended) r |= 2 | (g_ended << 4);
+    ctx->r[2] = r;
+}
+
+// Waits a little more (up to 100 ms) for this frame's agreed packet: a0 = where to write the agreed controllers.
+// Returns the agreed flags (when NetPending then says 0) like NetDigestFrame.
+EXPORT void NetResume(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t* pads_out = (uint32_t*)(rdram + ((uint32_t)ctx->r[4] - 0x80000000u));
+    uint32_t agreed = 0;
+    if (g_pending) {
+        agreed = net_wait(pads_out, 100);
+        if (!g_pending) finish_frame(agreed, pads_out);
+    }
+    ctx->r[2] = agreed;
+}
+
+// For the mod's on-screen note: input delay | ping (ms, capped at 65535) << 8 | network mode << 24 (0 none,
+// 1 host, 2 guest) | picked from the ping << 26. Called after the first NetDigestFrame.
+EXPORT void NetGetInfo(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t ping = g_ping_worst > 0xFFFF ? 0xFFFF : g_ping_worst;
+    (void)rdram;
+    ctx->r[2] = (g_delay & 0xFF) | (ping << 8) | ((uint32_t)(g_net & 3) << 24) | ((uint32_t)(g_delay_auto != 0) << 26);
 }
 
 // Input delay for the mod (0 unless pair mode set one). Called after the first NetDigestFrame, which reads settings.
@@ -844,6 +1205,19 @@ static uint32_t fake_read(uint32_t frame) {
     if (f % 70 < 2) b |= 0x4000;  // B
     int8_t x = (int8_t)((int)((f / 20) % 3) * 60 - 60);
     return (b << 16) | ((uint32_t)(uint8_t)x << 8);
+}
+
+// The end of a frame: what it ran with into the recording (agreed, so a netplay seat records the shared run).
+static void finish_frame(uint32_t agreed, const uint32_t* pads_out) {
+    if (g_rec_out) {
+        RecFrame rf;
+        rf.frame = g_rec.frame;
+        rf.rnd_seed = g_rec.rnd_seed;
+        rf.flags = agreed;
+        memcpy(rf.pads, pads_out, PAD_WORDS * 4);
+        fwrite(&rf, sizeof rf, 1, g_rec_out);
+        if ((g_frame & 31) == 0) fflush(g_rec_out);
+    }
 }
 
 EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
@@ -908,18 +1282,14 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     } else if (g_net && g_sock != INVALID_SOCKET && !g_net_dead) {
         g_rdram = rdram;
         agreed = net_step(local, pads_in, pads_out);
+        if (g_pending) {  // the mod calls NetResume until it's here; that one records the frame
+            ctx->r[2] = 0;
+            return;
+        }
     } else {
         memcpy(pads_out, pads_in, PAD_WORDS * 4);  // on its own: this PC's controllers as they are
     }
-    if (g_rec_out) {  // what this frame ran with (agreed, so a netplay seat records the shared run)
-        RecFrame rf;
-        rf.frame = r->frame;
-        rf.rnd_seed = r->rnd_seed;
-        rf.flags = agreed;
-        memcpy(rf.pads, pads_out, PAD_WORDS * 4);
-        fwrite(&rf, sizeof rf, 1, g_rec_out);
-        if ((g_frame & 31) == 0) fflush(g_rec_out);
-    }
+    finish_frame(agreed, pads_out);
     ctx->r[2] = agreed;
 }
 

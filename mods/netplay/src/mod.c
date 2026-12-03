@@ -35,6 +35,14 @@ RECOMP_IMPORT(".", u32 NetGetDelay(void));
 RECOMP_IMPORT(".", void NetSetDynNoise(u32* list, u32 count));
 // Debug trace (MP3NET_DEBUG=1 in the DLL; otherwise it does nothing): one line "tag a b c" per call.
 RECOMP_IMPORT(".", void NetDebug(u32 tag, u32 a, u32 b, u32 c));
+// For the on-screen note: input delay | ping ms << 8 | mode << 24 (0 none, 1 host, 2 guest) | picked from ping << 26.
+RECOMP_IMPORT(".", u32 NetGetInfo(void));
+// Network play: is this frame's agreed packet still on its way? 0 = no. Else 1 | seats waited for << 8 | seconds
+// << 16; bit 1 = the match ended (seat + 1 that left in bits 4-6). NetResume waits up to 100 ms more for it.
+RECOMP_IMPORT(".", u32 NetPending(void));
+RECOMP_IMPORT(".", u32 NetResume(NetPads* agreed_pads));
+static void note_frame(void);
+static void note_status(u32 st);
 static u32 pic_dyn_noise(u32* list);
 static u32 sDyn[2 * (36 * 2 + 1) * 2];
 #define NP_FLAG_SOUND_BUSY 1
@@ -169,9 +177,17 @@ RECOMP_PATCH s16 FlushController(void) {
     sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here() | voice_flags_here() |
                              pic_flags_here(),
                            &sLocal, &sAgreedPads, noise_mask());
+    // A slow or gone player: wait here a tenth of a second at a time, saying on screen whom for.
+    // (The game window doesn't redraw while the game is held here, so the DLL says whom we wait for in a little
+    // window of its own; the note below only takes "the match ended".)
+    while (NetPending() & 1) {
+        sAgreed = NetResume(&sAgreedPads);
+    }
+    note_status(NetPending());
     if (sFrame == 0) {
         sDelay = NetGetDelay();
     }
+    note_frame();
     pic_take_agreed();
     sFrame++;
     put_agreed_readings();
@@ -782,4 +798,209 @@ RECOMP_HOOK("MBBackClose") void netplay_board_loader_close(void) {
 RECOMP_HOOK("MBDBackClose") void netplay_duel_loader_close(void) {
     sPicAlive[1] = 0;
     sPicSeen[1] = sFrame;
+}
+
+// ---- On-screen note (network play) ----
+// A small box in the top-left corner, drawn by the recomp's own UI (recompui, the game exports it to mods), over the
+// game and without taking its controls:
+// - "Online: input delay 3 frames (100 ms), ping 85 ms" for the first 10 seconds;
+// - "Player 3 left: the online match has ended." for good, once the host gives up on them (this PC plays on alone).
+// recompui_show_context on a context that is already shown never returns (2026-12-03 trace: the game hung), so it's
+// called only when the box is hidden. Changes are also kept NOTE_GAP game frames apart (what the box should show is
+// kept in sNoteWant and put up when it may), so a flickering wait doesn't flood the UI.
+typedef unsigned long RuiId;
+typedef struct { u8 r, g, b, a; } RuiColor;
+RECOMP_IMPORT("*", RuiId recompui_create_context(void));
+RECOMP_IMPORT("*", void recompui_open_context(RuiId c));
+RECOMP_IMPORT("*", void recompui_close_context(RuiId c));
+RECOMP_IMPORT("*", RuiId recompui_context_root(RuiId c));
+RECOMP_IMPORT("*", void recompui_show_context(RuiId c));
+RECOMP_IMPORT("*", void recompui_hide_context(RuiId c));
+RECOMP_IMPORT("*", void recompui_set_context_captures_input(RuiId c, int on));
+RECOMP_IMPORT("*", void recompui_set_context_captures_mouse(RuiId c, int on));
+RECOMP_IMPORT("*", RuiId recompui_create_element(RuiId c, RuiId parent));
+RECOMP_IMPORT("*", RuiId recompui_create_label(RuiId c, RuiId parent, const char* text, int style));
+RECOMP_IMPORT("*", void recompui_set_position(RuiId id, int position));
+RECOMP_IMPORT("*", void recompui_set_left(RuiId id, float v, int unit));
+RECOMP_IMPORT("*", void recompui_set_top(RuiId id, float v, int unit));
+RECOMP_IMPORT("*", void recompui_set_padding(RuiId id, float v, int unit));
+RECOMP_IMPORT("*", void recompui_set_border_radius(RuiId id, float v, int unit));
+RECOMP_IMPORT("*", void recompui_set_background_color(RuiId id, const RuiColor* c));
+RECOMP_IMPORT("*", void recompui_set_color(RuiId id, const RuiColor* c));
+RECOMP_IMPORT("*", void recompui_set_text(RuiId id, const char* text));
+#define RUI_ABSOLUTE 0
+#define RUI_DP 1
+#define RUI_LABEL_NORMAL 2
+#define NOTE_FRAMES 300  // the start note: 10 s at 30 frames a second
+#define NOTE_GAP 2       // game frames between two changes to the box
+
+// What the box shows: nothing, the start note, waiting for some players (bit per seat), or the match ended.
+#define NOTE_NONE 0u
+#define NOTE_START 1u
+#define NOTE_WAIT 0x100u    // | seats << 4
+#define NOTE_ENDED 0x200u   // | (seat + 1) << 4
+static RuiId sNoteCtx, sNoteLabel;
+static s32 sNoteOn;                         // online: the box exists
+static s32 sNoteVisible;                    // it is shown (recompui_show_context, not hidden since)
+static u32 sNoteHave = NOTE_NONE, sNoteWant = NOTE_NONE;
+static u32 sNoteAt;                         // sFrame + 1 of the last change (0 = none yet)
+static char sNoteStart[128], sNoteText[128];
+
+static char* put_str(char* d, const char* s) {
+    while (*s) *d++ = *s++;
+    return d;
+}
+static char* put_u32(char* d, u32 v) {
+    char tmp[10];
+    s32 n = 0;
+    do {
+        tmp[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n) *d++ = tmp[--n];
+    return d;
+}
+
+static void note_apply(void) {
+    char* d;
+    s32 p, first = 1;
+    if (!sNoteOn || sNoteWant == sNoteHave || (sNoteAt != 0 && sFrame + 1 < sNoteAt + NOTE_GAP)) {
+        return;
+    }
+    sNoteHave = sNoteWant;
+    sNoteAt = sFrame + 1;
+    if (sNoteHave == NOTE_NONE) {
+        recompui_hide_context(sNoteCtx);
+        sNoteVisible = 0;
+        return;
+    }
+    if (sNoteHave == NOTE_START) {
+        d = put_str(sNoteText, sNoteStart);
+    } else if (sNoteHave & NOTE_ENDED) {
+        d = put_str(sNoteText, "Player ");
+        d = put_u32(d, (sNoteHave >> 4) & 7);
+        d = put_str(d, " left: the online match has ended.");
+    } else {
+        d = put_str(sNoteText, "Waiting for ");
+        for (p = 0; p < 4; p++) {
+            if (sNoteHave & (1u << (4 + p))) {
+                d = put_str(d, first ? "Player " : ", Player ");
+                d = put_u32(d, p + 1);
+                first = 0;
+            }
+        }
+        d = put_str(d, " ...");
+    }
+    *d = 0;
+    recompui_open_context(sNoteCtx);
+    recompui_set_text(sNoteLabel, sNoteText);
+    recompui_close_context(sNoteCtx);
+    if (!sNoteVisible) {  // (showing a context that is already up never returns: 2026-12-03 trace)
+        recompui_show_context(sNoteCtx);
+        sNoteVisible = 1;
+    }
+}
+
+// Each frame (after the controllers are agreed): the start note's time, then any change that's due.
+static void note_frame(void) {
+    static const RuiColor back = {0, 0, 0, 170}, white = {255, 255, 255, 255};
+    if (sFrame == 0) {
+        u32 info = NetGetInfo(), delay = info & 0xFF, ping = (info >> 8) & 0xFFFF, mode = (info >> 24) & 3;
+        RuiId box;
+        char* d;
+        if (mode == 0) {
+            return;  // not playing online
+        }
+        d = put_str(sNoteStart, "Online: input delay ");
+        d = put_u32(d, delay);
+        d = put_str(d, delay == 1 ? " frame (" : " frames (");
+        d = put_u32(d, delay * 100 / 3);
+        d = put_str(d, mode == 1 ? " ms), worst ping " : " ms), ping ");
+        d = put_u32(d, ping);
+        d = put_str(d, " ms");
+        *d = 0;
+        sNoteCtx = recompui_create_context();
+        recompui_open_context(sNoteCtx);
+        recompui_set_context_captures_input(sNoteCtx, 0);
+        recompui_set_context_captures_mouse(sNoteCtx, 0);
+        box = recompui_create_element(sNoteCtx, recompui_context_root(sNoteCtx));
+        recompui_set_position(box, RUI_ABSOLUTE);
+        recompui_set_left(box, 24.0f, RUI_DP);
+        recompui_set_top(box, 24.0f, RUI_DP);
+        recompui_set_padding(box, 12.0f, RUI_DP);
+        recompui_set_border_radius(box, 8.0f, RUI_DP);
+        recompui_set_background_color(box, &back);
+        sNoteLabel = recompui_create_label(sNoteCtx, box, sNoteStart, RUI_LABEL_NORMAL);
+        recompui_set_color(sNoteLabel, &white);
+        recompui_close_context(sNoteCtx);
+        recompui_show_context(sNoteCtx);
+        sNoteVisible = 1;
+        sNoteOn = 1;
+        sNoteHave = sNoteWant = NOTE_START;
+        sNoteAt = 1;
+        return;
+    }
+    if (sNoteWant == NOTE_START && sFrame >= NOTE_FRAMES) {
+        sNoteWant = NOTE_NONE;
+    }
+    note_apply();
+}
+
+// From the network (NetPending's word): the match ended (stays up). Waiting is shown by the DLL's own window.
+static void note_status(u32 st) {
+    if (!sNoteOn || (sNoteWant & NOTE_ENDED)) {
+        return;
+    }
+    if (st & 2) {
+        sNoteWant = NOTE_ENDED | (((st >> 4) & 7) << 4);
+    }
+    note_apply();
+}
+
+// ---- The board camera at the map's edges: the same on every PC ----
+// The game keeps a board's camera where its 320x240 picture stays on the map (MBBackPosClamp). The recomp's widescreen
+// background lets it go nearer the edges by as much of the map as the WINDOW shows past 4:3 (its patches/background.c,
+// by mp_aspect_ratio(): the window's shape), so two PCs with differently shaped windows would put the camera in
+// different places. Here the camera is kept as for a 16:9 window on every PC, whatever its window: a 4:3 window sees a
+// little less of the map near its edges, a window wider than 16:9 may see a black strip there. (Only boards use it.)
+// Map size in pixels: D_80102DC6 x D_80102DC8; the board's zoom D_80101250; scale = the camera's own (arg1).
+extern s16 D_80102DC6_shared_board;
+extern s16 D_80102DC8_shared_board;
+extern float D_80101250_shared_board;
+typedef struct { float x, y; } NpVec2f;
+#define NP_BOARD_ASPECT (16.0f / 9.0f)
+RECOMP_FORCE_PATCH u16 MBBackPosClamp_000FA6E4(NpVec2f* pos, float scale) {
+    float w = D_80102DC6_shared_board, h = D_80102DC8_shared_board, zoom = D_80101250_shared_board;
+    float extra = 120.0f * NP_BOARD_ASPECT - 160.0f;  // screen pixels a 16:9 picture reaches past 4:3, each side
+    float lo_x, hi_x, lo_y, hi_y;
+    u16 hit = 0;
+    if (extra > w * zoom - 160.0f) {
+        extra = w * zoom - 160.0f;  // no further than the map reaches
+    }
+    if (extra < 0.0f) {
+        extra = 0.0f;
+    }
+    extra = extra / zoom / scale;  // in the camera's units
+    // The game's bounds (decomp FA250.c), the x ones moved in by `extra`.
+    lo_x = ((-w + 160.0f) / scale) + 160.0f + extra;
+    hi_x = ((w - 160.0f) / scale) + 160.0f + ((320.0f / scale) - (320.0f / (scale * zoom))) - extra;
+    lo_y = ((-h + 120.0f) / scale) + 120.0f;
+    hi_y = ((h - 120.0f) / scale) + 120.0f + ((240.0f / scale) - (240.0f / (scale * zoom)));
+    if (pos->x <= lo_x) {
+        pos->x = lo_x;
+        hit = 1;
+    }
+    if (hi_x <= pos->x) {
+        pos->x = hi_x;
+        hit |= 2;
+    }
+    if (pos->y <= lo_y) {
+        pos->y = lo_y;
+        hit |= 4;
+    }
+    if (hi_y <= pos->y) {
+        pos->y = hi_y;
+        hit |= 8;
+    }
+    return hit;
 }

@@ -2,6 +2,7 @@
 
 python -I watch.py [SECONDS=120] [--every MS=200] [--out DIR] [--keep-mods] [--menu | --setup] [--dump-at T1,T2] [--sndlog]
                    [--stop-after-inst N]  (stop when the minigame rules screen opens the Nth time)
+                   [--size WxH]  (the game window's size; default 640x480)
                    [--stop-after-games N]  (stop when a minigame starts for the N+1th time: a quick_start -Direct
                    list of N minigames is done and its last one would repeat; counts Game Guy games and duels too,
                    which have no rules screen)
@@ -220,7 +221,8 @@ def main():
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 4  # SW_SHOWNOACTIVATE: don't take the focus from whatever the user is doing
-    proc = subprocess.Popen([GAME_EXE, '--boot', '--window', '640x480'], cwd=GAME_DIR, stdout=gamelog,
+    size = args[args.index('--size') + 1] if '--size' in args else '640x480'
+    proc = subprocess.Popen([GAME_EXE, '--boot', '--window', size], cwd=GAME_DIR, stdout=gamelog,
                             stderr=subprocess.STDOUT, env=env, startupinfo=si)
     hp = k32.OpenProcess(0x0410, False, proc.pid)
     frames, t0, rdram, hwnd, last, last_run = [], time.time(), None, None, None, None

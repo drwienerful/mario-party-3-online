@@ -41,6 +41,10 @@ done and tested on one PC before any networking, because the desync checker ther
 4. **Feel.** Pick D from the measured ping at the start, show "Input delay: 2 frames (67 ms)" on screen, let the
    host change it; slow the fastest PC down slightly instead of freezing; a dropped player freezes everyone with a
    message, and the match ends after a timeout.
+   **DONE 2026-12-03:** delay picked from the ping before the game starts and shown on screen for 10 s; "Waiting for
+   Player N ... s" box after a second of waiting; the match ends after 60 s without a player ("Player N left");
+   every PC keeps the board camera as for a 16:9 window, so window shapes may differ. Not done: changing the delay
+   mid-match (set before the start instead), and speed evening (not needed: see CLAUDE.md).
 5. **Your real test.** Two PCs (you and a friend, or two PCs at home). Direct IP: the host forwards one UDP port,
    or both use Tailscale (works with no router setup). Exact steps when we get there. Room codes and the one-click
    launcher stay Phase 4; mod checks stay Phase 3.

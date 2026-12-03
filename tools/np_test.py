@@ -3,6 +3,7 @@ frame where they differ is taken apart automatically.
 
 python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--fake-mode M] [--idle-pad 1] [--mods a,b]
                   [--speed K] [--delay D] [--loose] [--net] [--break-at F] [--chaos PROFILE] [--outage S:MS]
+                  [--drop SEAT:S] [--give-up SECS]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
@@ -19,7 +20,8 @@ The netplay DLL's own waits use GetTickCount, which fast-forward leaves alone.
 --loose: with --delay, each copy waits only for the reports it needs (MP3NET_LOOSE), as over a network, so copies run
 up to D frames apart; differences are still found, but no memory is saved (rerun without --loose for that).
 --net: the copies talk over UDP on 127.0.0.1 instead of shared memory (MP3NET_HOST on seat 0, MP3NET_JOIN on the
-others, a random MP3NET_KEY), as they will over the internet; input delay 2 unless --delay. Copies run up to D frames
+others, a random MP3NET_KEY), as they will over the internet; the host picks the input delay from the measured
+ping unless --delay D (--delay auto = the same). Copies run up to D frames
 apart; the host compares fingerprints, and every copy keeps its last 48 frames of memory (MP3NET_SNAPS) so that
 the first differing frame is saved everywhere for rdiff.
 --chaos PROFILE: with --net, the guests reach the host through coop-anything's chaos relay (MIT, used where it is:
@@ -28,6 +30,11 @@ transatlantic, hell: lag each way, jitter, loss, reordering, duplicates; fixed s
 real milliseconds, so use normal speed (no --speed) to see what players would feel. The report adds the relay's
 packet counts and each seat's time spent waiting.
 --outage S:MS: with --chaos, cut the connection for MS milliseconds, S seconds after the copies start.
+--drop SEAT:S: that copy's game is closed after S seconds (its watch.py runs S seconds), as if the player left.
+--window SEAT:WxH: that copy's game window is W x H (default 640x480 for all), e.g. 1:854x480 for a 16:9 window
+(the test copies' Aspect Ratio is Expand, so the picture takes the window's shape).
+--give-up SECS: with --net, how long a copy waits for a missing player before the match ends (MP3NET_GIVE_UP;
+the game's default is 60).
 --break-at F: checker test: seat 1 changes its random seed at frame F (MP3NET_BREAK_AT); the report must FAIL there.
 --record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
 frame); the report checks that all seats' recordings are the same.
@@ -153,6 +160,8 @@ def main():
             env['MP3NET_DELAY'] = args[args.index('--delay') + 1]
         if '--loose' in args:
             env['MP3NET_LOOSE'] = '1'
+        if '--give-up' in args:
+            env['MP3NET_GIVE_UP'] = args[args.index('--give-up') + 1]
         if '--break-at' in args and s == 1:
             env['MP3NET_BREAK_AT'] = args[args.index('--break-at') + 1]
         if speed:
@@ -166,8 +175,14 @@ def main():
         if '--no-noise' not in args and os.path.exists(NOISE):
             env['MP3NET_NOISE'] = NOISE
         log = open(os.path.join(out, 'seat%d.log' % s), 'w')
-        procs.append(subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'watch.py'), secs, '--every', every,
-                                       '--game-dir', c, '--out', d] + mods,
+        run_secs = secs
+        size = []
+        if '--window' in args and args[args.index('--window') + 1].split(':')[0] == str(s):
+            size = ['--size', args[args.index('--window') + 1].split(':')[1]]
+        if '--drop' in args and args[args.index('--drop') + 1].split(':')[0] == str(s):
+            run_secs = args[args.index('--drop') + 1].split(':')[1]  # this player leaves early
+        procs.append(subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'watch.py'), run_secs, '--every', every,
+                                       '--game-dir', c, '--out', d] + mods + size,
                                       env=env, stdout=log, stderr=subprocess.STDOUT))
         time.sleep(2)  # let the first one take its window before the next starts
     say('running %d copies for %s s (pair %s)%s%s%s ...' % (
@@ -195,6 +210,9 @@ def main():
         chaos.wait(10)
     for s in range(seats):  # how long each copy waited for the network (network mode logs it every 900 frames)
         path = os.path.join(out, 'seat%d' % s, 'autopsy-seat%d.txt' % s)
+        hs = re.findall(r'network: (pings.*|ping .*)', open(path).read()) if os.path.exists(path) else []
+        if hs:
+            say('seat %d %s' % (s, hs[0].strip()))
         waits = re.findall(r'waited for the network on (\d+) frames, (\d+) ms in all, longest (\d+) ms',
                            open(path).read()) if os.path.exists(path) else []
         if waits:
