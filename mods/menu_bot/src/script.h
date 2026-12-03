@@ -27,7 +27,7 @@
     AS(5250), AS(5400), AS(5550), AS(5700), AS(5850), AS(6000), AS(6150), AS(6300), AS(6450), AS(6600), AS(6750), \
     AS(6900), AS(7050), AS(7200), AS(7350), AS(7500)
 static const Step SCRIPT[] = {
-#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7
+#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7 && MB_SCRIPT < 18 || MB_SCRIPT == 21 || MB_SCRIPT == 22
     AS(300), AS(450), AS(600), AS(1400),  // greeting, "1 Player and 3 Computer Characters"
 #endif
 #if MB_SCRIPT == 1
@@ -159,6 +159,34 @@ static const Step SCRIPT[] = {
     { SEL_AFTER, STK_RIGHT, 150, 8 }, { SEL_AFTER, STK_RIGHT, 220, 8 }, { SEL_AFTER, STK_RIGHT, 290, 8 },
     { SEL_AFTER, STK_RIGHT, 360, 8 }, { SEL_AFTER, STK_LEFT, 500, 8 }, { SEL_AFTER, BTN_B, 650, 4 },
     SA(900), SA(1050), SA(1200), SA(1350), SA(1500), SA(1650), SA(1800), SA(1950), SA(2100), SA(2250), SA(2400),
+#elif MB_SCRIPT == 18 || MB_SCRIPT == 19 || MB_SCRIPT == 20
+    // Step 5 (2026-12-02): Duel (msetup event 1) / Mini-Game House (event 5) / Mini-Game House event 6, with pages.
+    // A every 150 frames until the select opens; then counted from the select: player 1 right x4 (past the edge:
+    // page 2, Toad), A; the computer: R (page 2 / or turns), A; then A every 150 frames (and Start on the rules).
+    BA(300), BA(450), BA(600), BA(750), BA(900), BA(1050), BA(1200), BA(1350), BA(1500), BA(1650), BA(1800), BA(1950),
+    BA(2100), BA(2250), BA(2400), BA(2550), BA(2700), BA(2850), BA(3000),
+    { SEL_AFTER, STK_RIGHT, 150, 8 }, { SEL_AFTER, STK_RIGHT, 250, 8 }, { SEL_AFTER, STK_RIGHT, 350, 8 },
+    { SEL_AFTER, STK_RIGHT, 450, 8 }, SA(600), SA(800), { SEL_AFTER, 0x0010, 1000, 4 }, SA(1150),
+    SA(1300), SA(1450), SA(1600), SA(1750), SA(1900), SA(2050), SA(2200), SA(2350), SA(2500), SA(2650), SA(2800),
+    SA(2950), SA(3100), SA(3250), SA(3400), SA(3550), SA(3700), SA(3850), SA(4000),
+#elif MB_SCRIPT == 21
+    // Step 5 pick/undo orders, one player (2026-12-02). Player 1: right x4 (page 2, Toad), right (Koopa Kid), A, B
+    // (undo), left (Toad), A. Host text A. Computers: L (page 1), A (first free), right, A, B (undo), R (page 2:
+    // Koopa Kid), A, A (page turns by itself: page 1), A.
+    { SEL_AFTER, STK_RIGHT, 150, 8 }, { SEL_AFTER, STK_RIGHT, 250, 8 }, { SEL_AFTER, STK_RIGHT, 350, 8 },
+    { SEL_AFTER, STK_RIGHT, 450, 8 }, { SEL_AFTER, STK_RIGHT, 550, 8 }, SA(650), { SEL_AFTER, BTN_B, 800, 4 },
+    { SEL_AFTER, STK_LEFT, 900, 8 }, SA(1000), SA(1200),
+    { SEL_AFTER, 0x0020, 1400, 4 }, SA(1550), { SEL_AFTER, STK_RIGHT, 1650, 8 }, SA(1750),
+    { SEL_AFTER, BTN_B, 1900, 4 }, { SEL_AFTER, 0x0010, 2050, 4 }, SA(2200), SA(2400), SA(2600),
+    SA(2800), SA(2950), SA(3100), SA(3250), SA(3400), SA(3550), SA(3700), SA(3850), SA(4000), SA(4150),
+#elif MB_SCRIPT == 22
+    // Step 5 undo, one player, slow (2026-12-02). Player 1: A (Mario). Host text A. Computers: A (first free), B (undo
+    // it), R (page 2), A (Toad), B (undo Toad), A (Toad again), L (page 1), B (undo Toad while page 2 is away), Z (page
+    // 2: Toad free again?), A (Toad), A (Koopa Kid: page 2 full, turns to page 1), A (first free there).
+    SA(300), SA(500), SA(900), { SEL_AFTER, BTN_B, 1200, 4 }, { SEL_AFTER, 0x0010, 1500, 4 }, SA(1800),
+    { SEL_AFTER, BTN_B, 2100, 4 }, SA(2400), { SEL_AFTER, 0x0020, 2700, 4 }, { SEL_AFTER, BTN_B, 3000, 4 },
+    { SEL_AFTER, BTN_Z, 3300, 4 }, SA(3600), SA(3900), SA(4200),
+    SA(4500), SA(4650), SA(4800), SA(4950), SA(5100), SA(5250), SA(5400), SA(5550), SA(5700), SA(5850), SA(6000),
 #elif MB_SCRIPT == 9
     // Exploring the other setup modes (Toad's remaining work, part 5): A every 150 frames on whatever msetup shows.
     AS(1550), AS(1700), AS(1850), AS(2000), AS(2150), AS(2300), AS(2450), AS(2600), AS(2750), AS(2900), AS(3050),
@@ -169,15 +197,15 @@ static const Step SCRIPT[] = {
     { 0x78, BTN_Z, 2850, 4 }, { 0x78, STK_DOWN, 2950, 8 }, { 0x78, STK_RIGHT, 3050, 8 }, AS(3200),  // Toad (Waluigi's)
     { 0x78, BTN_Z, 3350, 4 }, AS(3450),  // computer: the next free square (Mario)
 #endif
-#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7 && MB_SCRIPT != 11 && MB_SCRIPT != 12 && MB_SCRIPT != 13 && MB_SCRIPT != 14 && MB_SCRIPT != 15 && MB_SCRIPT != 16 && MB_SCRIPT != 17
+#if MB_SCRIPT != 5 && MB_SCRIPT != 6 && MB_SCRIPT != 7 && MB_SCRIPT != 11 && MB_SCRIPT != 12 && MB_SCRIPT != 13 && MB_SCRIPT != 14 && MB_SCRIPT != 15 && MB_SCRIPT != 16 && MB_SCRIPT < 15
     LATER_AS,
 #endif
-#if MB_SCRIPT == 1 || MB_SCRIPT == 6
+#if MB_SCRIPT == 1 || MB_SCRIPT == 6 || MB_SCRIPT == 19 || MB_SCRIPT == 20
     // Mini-Game House (msetup event 5/6 goes on to mgmode, 0x69): A every 150 frames there too (part 5).
     MG_AS(300), MG_AS(450), MG_AS(600), MG_AS(750), MG_AS(900), MG_AS(1050), MG_AS(1200), MG_AS(1350), MG_AS(1500),
     MG_AS(1650), MG_AS(1800), MG_AS(1950), MG_AS(2100), MG_AS(2250), MG_AS(2400), MG_AS(2550), MG_AS(2700),
 #endif
-#if MB_SCRIPT == 6
+#if MB_SCRIPT == 6 || MB_SCRIPT == 19 || MB_SCRIPT == 20
     // Its rules screen (inst, 0x70) starts the mini-game with Start.
     { 0x70, BTN_START, 300, 4 }, { 0x70, BTN_START, 450, 4 }, { 0x70, BTN_START, 600, 4 }, { 0x70, BTN_START, 750, 4 },
 #endif
