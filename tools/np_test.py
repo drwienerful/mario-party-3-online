@@ -5,6 +5,7 @@ python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--ou
                   [--speed K] [--delay D] [--loose] [--net] [--break-at F] [--chaos PROFILE] [--outage S:MS]
                   [--drop SEAT:S] [--give-up SECS] [--seat-mods SEAT:+a,-b] [--seat-option SEAT:key=value]
                   [--seat-config SEAT:modid] [--seat-save SEAT:new|FILE] [--no-host-save]
+                  [--seat-rm SEAT:file] [--auto-accept 1|0] [--keep-copies]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
@@ -45,6 +46,9 @@ each copy's "game set" lines and what differs.
 save; put back afterwards. Every copy's own save is checked before and after: a guest's must be unchanged (it
 plays on the host's save, in saves/mp3_netplay/online.bin). --no-host-save: guests keep their own saves
 (MP3NET_NO_HOST_SAVE, to show the checker catches different saves).
+--seat-rm SEAT:file (Phase 3 step 3): delete that file from the copy's mods folder before the run (a missing mod).
+--auto-accept 1|0: guests answer the "get the host's mods?" window Yes / No without showing it (MP3NET_AUTO_ACCEPT).
+--keep-copies: don't refresh the copies' mods first (to run again on what a guest installed from the host).
 --break-at F: checker test: seat 1 changes its random seed at frame F (MP3NET_BREAK_AT); the report must FAIL there.
 --record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
 frame); the report checks that all seats' recordings are the same.
@@ -103,6 +107,8 @@ def main():
         say('built mods/netplay')
     copies = [os.path.join(COPIES, chr(ord('A') + s)) for s in range(seats)]
     for c in copies:
+        if '--keep-copies' in args and os.path.exists(os.path.join(c, 'MarioParty3Recompiled.exe')):
+            continue
         extra = ['--mods-only'] if os.path.exists(os.path.join(c, 'MarioParty3Recompiled.exe')) else []
         subprocess.run([sys.executable, '-I', os.path.join(HERE, 'np_testcopy.py'), c] + extra, check=True,
                        capture_output=True)
@@ -173,6 +179,11 @@ def main():
         restore.append((cp, open(cp, 'rb').read() if os.path.exists(cp) else None))
         json.dump({'storage': {'np_test_changed': 1}}, open(cp, 'w'), indent=4)
         say('seat %d: made-up options for mod %s' % (s, v))
+    for s, v in per_seat('--seat-rm'):  # a missing mod (the next run's copy refresh puts it back)
+        p = os.path.join(copies[s], 'mods', v)
+        if os.path.exists(p):
+            os.remove(p)
+        say('seat %d: removed mods/%s' % (s, v))
     own_save = [os.path.join(c, 'saves', 'marioparty3.n64.us.1.0.bin') for c in copies]
     for s, v in per_seat('--seat-save'):
         for p in (own_save[s], own_save[s] + '.bak'):
@@ -208,6 +219,8 @@ def main():
             env['MP3NET_LOOSE'] = '1'
         if '--give-up' in args:
             env['MP3NET_GIVE_UP'] = args[args.index('--give-up') + 1]
+        if '--auto-accept' in args:
+            env['MP3NET_AUTO_ACCEPT'] = args[args.index('--auto-accept') + 1]
         if '--no-host-save' in args:
             env['MP3NET_NO_HOST_SAVE'] = '1'
         if '--break-at' in args and s == 1:
@@ -276,7 +289,8 @@ def main():
             say('FAIL: seat %d (a guest) changed its own save' % s)
     for path, old in restore:
         if old is None:
-            os.remove(path)
+            if os.path.exists(path):  # (a guest may have moved it aside itself, getting the host's mods)
+                os.remove(path)
         else:
             open(path, 'wb').write(old)
     for s in range(seats):  # each copy's game set (Phase 3) and what differed, if anything
@@ -290,6 +304,11 @@ def main():
                         break
                     say('seat %d %s' % (s, more))
             elif 'game set matches' in line or 'game set DIFFERS' in line:
+                say('seat %d %s' % (s, line))
+            elif line.startswith('network: ') and any(w in line for w in (
+                    'mod files', 'mods to get', 'the player said', 'AUTO_ACCEPT', 'got mods/', 'got mod_config/',
+                    'installed', 'mods.json', 'our mods', 'install', 'mods_incoming', 'changed game set', "can't move", 'damaged',
+                    "isn't a mod file")):
                 say('seat %d %s' % (s, line))
     for s in range(seats):  # how long each copy waited for the network (network mode logs it every 900 frames)
         path = os.path.join(out, 'seat%d' % s, 'autopsy-seat%d.txt' % s)

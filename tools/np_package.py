@@ -31,6 +31,8 @@ HOST_BAT = r'''@echo off
 rem Mario Party 3 online test: start the game as the HOST (player 1). Made by mp3-mods tools/np_package.py.
 cd /d "%~dp0"
 title Mario Party 3 online test - host
+rem (Mods got from a host last time and not put in place yet: put them in place first.)
+if exist "mods_incoming\install.cmd" (echo  Putting the host's mods in place first... & call "mods_incoming\install.cmd")
 echo.
 echo  Mario Party 3 online test - you are the HOST (player 1)
 echo.
@@ -77,6 +79,8 @@ JOIN_BAT = r'''@echo off
 rem Mario Party 3 online test: join a host's game. Made by mp3-mods tools/np_package.py.
 cd /d "%~dp0"
 title Mario Party 3 online test - join
+rem (Mods got from a host last time and not put in place yet: put them in place first.)
+if exist "mods_incoming\install.cmd" (echo  Putting the host's mods in place first... & call "mods_incoming\install.cmd")
 echo.
 echo  Mario Party 3 online test - JOIN a game
 echo.
@@ -118,8 +122,8 @@ set MP3NET_SNAPS=16
 exit /b
 '''
 
-GUIDE = '''Mario Party 3 online test (step 5)
-===================================
+GUIDE = '''Mario Party 3 online test
+=========================
 
 This folder is a separate copy of Mario Party 3: Recompiled with only the online mod turned on. It keeps its own
 settings and save inside this folder and doesn't touch your normal game. There is NO game ROM in it: the first time
@@ -144,6 +148,13 @@ What you might see
 - "Waiting for Player N ... s": that player's inputs are late (slow connection or their game froze). After 60 s
   everyone gets "Player N left: the online match has ended" and the game goes on offline.
 - Windows asks whether to let the game use networks: allow it (Private networks).
+- A window "get the host's mods?" (Yes/No, players 2-4 only): your game's mods, mod options or
+  game settings differ from the host's. Yes = the game downloads the host's mods (checked piece by piece), then a
+  note says to close the game; close it, start "Join a game.bat" again and press Start: you now have the host's
+  mods. Your old mod files and mod list are kept in the mods_backup folder. No = no match this time. Mods with a
+  .dll (programs) are flagged in the window: only say Yes if you trust the host.
+- The host plays on its own save file: a joining player's own save is not touched (their game uses a separate
+  online save while connected).
 
 Afterwards, send back from EVERY PC the newest folder in netplay-logs (it has the run's logs and a record of the
 inputs; no ROM or personal files). The host's "autopsy-seat0.txt" says whether all the games stayed the same.

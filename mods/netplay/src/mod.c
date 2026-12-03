@@ -889,6 +889,8 @@ static void note_apply(void) {
     }
     if (sNoteHave == NOTE_START) {
         d = put_str(sNoteText, sNoteStart);
+    } else if ((sNoteHave & NOTE_ENDED) && ((sNoteHave >> 4) & 0xF) == 10) {
+        d = put_str(sNoteText, "Got the host's mods: playing offline. Close the game and start it again to play online.");
     } else if ((sNoteHave & NOTE_ENDED) && ((sNoteHave >> 4) & 0xF) == 9) {
         d = put_str(sNoteText, "This game's mods or settings differ from the host's: playing offline. Close the game, fix it, try again.");
     } else if ((sNoteHave & NOTE_ENDED) && ((sNoteHave >> 4) & 0xF) == 8) {

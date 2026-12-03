@@ -54,6 +54,11 @@ never the ROM or the game program. The host compares the codes before the match 
    put in the guest's mods folder and turned on; the box then says "Close the game and start it again" (the game
    loads mods only at start). On No, the guest can't join. The guest's replaced files are kept in a backup folder.
    Test: a copy missing a mod gets it, its code matches, after a restart the match runs: PASS.
+   **DONE 2026-12-03:** a copy missing a mod and with a changed mod option asked for the host's list, got 2 mods
+   (67 KB, 3 files) with every file's code checked, and after closing the game they were put in place (old files
+   in mods_backup). Started again: "the host's game set matches", PASS. Saying No: both PCs say so, nothing is
+   downloaded. One thing found: Windows keeps the old mod file locked for about 36 s after the game closes, so the
+   installer keeps trying for up to a minute; "Join a game.bat" also finishes it if it was cut short.
 4. **Your real test.** Same as step 5 of Phase 2, but your friend starts from a copy with a missing mod and a
    different save, and the game sorts it out.
 

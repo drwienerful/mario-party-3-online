@@ -488,7 +488,12 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* 
 #define NET_BATCH  16
 #define NET_MAGIC  0x4E33504Du      // "MP3N"
 // SET: body = a GameSet. SAVE: body = the host's 2 KB save (Phase 3 step 2).
-enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4, PK_SET = 5, PK_SAVE = 6 };
+// LIST / GET / CHUNK: a guest getting the host's mod files (step 3; modfix.c).
+//   LIST  guest->host: first = from which entry; host->guest: first, count = how many in all, body = GfEntry x <= 8
+//   GET   guest->host: first = file, count = n, body = n chunk numbers (<= 16)
+//   CHUNK host->guest: first = file, count = chunk number, body = up to 1 KB of the file
+enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4, PK_SET = 5, PK_SAVE = 6, PK_LIST = 7, PK_GET = 8,
+       PK_CHUNK = 9 };
 typedef struct { uint64_t sum; uint32_t frame, omovl, ms, pad; } NetDigest;
 typedef struct {
     uint32_t magic, key_lo, key_hi, type, seat;
@@ -587,8 +592,10 @@ static uint32_t percentile90(const uint32_t* v, uint32_t n) {
 // (or keeps the number MP3NET_DELAY gave) and puts it in every answer and frame packet; a guest starts when it hears
 // it. Gives up after 3 minutes (a player who never came: the old way, delay as set).
 #define HS_SAMPLES 25
+#define now_ms() GetTickCount()
 static void pop_say(const char* text);
 #include "gameset.c"  // the game set: what must match on every PC (Phase 3)
+#include "modfix.c"   // a guest getting the host's mods (Phase 3 step 3)
 
 // A guest's game set, sent while connecting: same as the host's -> 1, different -> 2 (lines say what).
 static int set_check(const GameSet* host, const GameSet* guest, int you, int player, char* problem, size_t cap) {
@@ -690,6 +697,14 @@ static void net_handshake(void) {
     DWORD set_sent = 0;
     int save_ok[MAX_SEATS] = {0};  // host: the guest has our save (its HELLO says so)
     uint32_t save_parts = 0;       // guest: halves of the host's save that came (bit per half)
+    // Step 3. Host: each guest's set (a hash, to see it change when the guest comes back after getting mods), what its
+    // HELLO says (bit 1 = got our mods, restarting; bit 2 = said No), when it last asked for files, bytes sent.
+    uint64_t set_hash[MAX_SEATS] = {0};
+    uint32_t guest_fix[MAX_SEATS] = {0}, sent_bytes[MAX_SEATS] = {0};
+    DWORD fetch_at[MAX_SEATS] = {0}, fix_tick = 0;
+    static uint8_t* file_data[GF_MAX];  // host: files read when first asked for
+    static GameSet host_set;            // guest: the host's
+    DWORD alive = t0;                   // the give-up timer: restarted while mods are being asked about / sent
     memset(set_problem, 0, sizeof set_problem);
     gs_build();
     if (g_net == 1) {
@@ -737,7 +752,15 @@ static void net_handshake(void) {
                 GameSet theirs;
                 int s = (int)h.seat;
                 if (set_read(pkt, n, &theirs)) {
-                    if (!set_state[s]) {
+                    uint64_t hh = key_hash("");
+                    for (size_t k = 0; k < 4 + theirs.n * sizeof(GsItem); k++)
+                        hh = (hh ^ ((const uint8_t*)&theirs)[k]) * 0x100000001B3ull;
+                    if (!set_state[s] || hh != set_hash[s]) {  // new, or changed (back with the host's mods)
+                        if (set_state[s]) {
+                            say("network: seat %d is back with a changed game set\n", s);
+                            alive = now_ms();
+                        }
+                        set_hash[s] = hh;
                         set_state[s] = set_check(&g_set, &theirs, 0, s + 1, set_problem[s], sizeof set_problem[s]);
                         say("network: seat %d's game set %s\n", s, set_state[s] == 1 ? "matches" : "DIFFERS");
                     }
@@ -758,6 +781,114 @@ static void net_handshake(void) {
                 if (!set_state[0] && set_read(pkt, n, &theirs)) {
                     set_state[0] = set_check(&theirs, &g_set, 1, g_seat + 1, set_problem[0], sizeof set_problem[0]);
                     say("network: the host's game set %s\n", set_state[0] == 1 ? "matches" : "DIFFERS");
+                    host_set = theirs;
+                    if (set_state[0] == 2 && fix_possible(&host_set, &g_set)) {  // mods differ: ask for the host's
+                        g_fix_state = FIX_LIST;
+                        g_fix_total = 0xFFFFFFFFu;
+                        g_fix_have = 0;
+                        alive = now_ms();
+                    }
+                }
+                continue;
+            }
+            // ---- step 3: mod files ----
+            if (g_net == 1 && h.type == PK_LIST && h.seat >= 1 && h.seat < (uint32_t)g_seats) {
+                int s = (int)h.seat;
+                uint32_t k = h.first, m = 0;
+                GfEntry body[8];
+                for (; k < g_nfiles && m < 8; k++) body[m++] = g_files[k];
+                head_init(&r, PK_LIST, (uint32_t)s);
+                r.first = h.first;
+                r.count = g_nfiles;
+                g_peer[s] = from;
+                net_send(s, &r, body, m * sizeof(GfEntry));
+                if (!fetch_at[s]) say("network: seat %d asked for the list of our mod files\n", s);
+                fetch_at[s] = alive = now_ms();
+                continue;
+            }
+            if (g_net == 1 && h.type == PK_GET && h.seat >= 1 && h.seat < (uint32_t)g_seats && h.first < g_nfiles &&
+                h.count <= 16 && n >= (int)(sizeof(NetHead) + h.count * 4)) {
+                int s = (int)h.seat;
+                uint32_t f = h.first;
+                if (!file_data[f]) {
+                    size_t len = 0;
+                    file_data[f] = (uint8_t*)read_whole(g_file_path[f], &len);
+                    if (file_data[f] && len != g_files[f].size) {  // changed since the start: don't send it
+                        free(file_data[f]);
+                        file_data[f] = NULL;
+                    }
+                }
+                for (uint32_t k = 0; k < h.count && file_data[f]; k++) {
+                    uint32_t c, off, len;
+                    memcpy(&c, pkt + sizeof(NetHead) + 4 * k, 4);
+                    off = c * 1024;
+                    if (off >= g_files[f].size) continue;
+                    len = g_files[f].size - off < 1024 ? g_files[f].size - off : 1024;
+                    head_init(&r, PK_CHUNK, (uint32_t)s);
+                    r.first = f;
+                    r.count = c;
+                    net_send(s, &r, file_data[f] + off, len);
+                    sent_bytes[s] += len;
+                }
+                g_peer[s] = from;
+                fetch_at[s] = alive = now_ms();
+                continue;
+            }
+            if (g_net == 2 && h.type == PK_LIST && h.seat == (uint32_t)g_seat && g_fix_state == FIX_LIST) {
+                uint32_t m = (uint32_t)(n - (int)sizeof(NetHead)) / sizeof(GfEntry);
+                if (h.count > GF_MAX) {
+                    g_fix_state = FIX_FAIL;
+                    snprintf(g_fix_why, sizeof g_fix_why, "the host offered too many files");
+                    continue;
+                }
+                g_fix_total = h.count;
+                if (h.first == g_fix_have) {
+                    for (uint32_t k = 0; k < m && g_fix_have < g_fix_total; k++) {
+                        GfEntry* e = &g_fix[g_fix_have].e;
+                        memcpy(e, pkt + sizeof(NetHead) + k * sizeof(GfEntry), sizeof *e);
+                        e->mod[sizeof e->mod - 1] = 0;
+                        e->name[sizeof e->name - 1] = 0;
+                        if (!fix_name_ok(e->name) || e->size > (32u << 20)) {
+                            g_fix_state = FIX_FAIL;
+                            snprintf(g_fix_why, sizeof g_fix_why, "the host offered a file that isn't a mod file (%s)",
+                                     e->name);
+                            say("network: %s\n", g_fix_why);
+                            break;
+                        }
+                        g_fix_have++;
+                    }
+                }
+                if (g_fix_state == FIX_LIST && g_fix_have == g_fix_total) {
+                    int n_get = fix_plan(&host_set, &g_set);
+                    say("network: the host's mod files: %u; %d mods to get (%u KB), %d to turn on\n", g_fix_total,
+                        n_get, (g_fix_bytes + 1023) / 1024, g_fix_n_on);
+                    g_fix_state = FIX_ASK;
+                    InterlockedExchange(&g_fix_answer, 0);
+                    fix_ask();
+                    alive = now_ms();
+                }
+                continue;
+            }
+            if (g_net == 2 && h.type == PK_CHUNK && h.seat == (uint32_t)g_seat && g_fix_state == FIX_GET &&
+                h.first < g_fix_total && g_fix[h.first].need && h.count < g_fix[h.first].nchunks) {
+                FixFile* ff = &g_fix[h.first];
+                uint32_t off = h.count * 1024, len = ff->e.size - off < 1024 ? ff->e.size - off : 1024;
+                if (!ff->got[h.count] && n >= (int)(sizeof(NetHead) + len)) {
+                    memcpy(ff->data + off, pkt + sizeof(NetHead), len);
+                    ff->got[h.count] = 1;
+                    ff->ngot++;
+                    g_fix_bytes_got += len;
+                    alive = now_ms();
+                    if (ff->ngot == ff->nchunks) {  // whole: the code must be the host's
+                        uint8_t sha[32];
+                        sha_mem(ff->data, ff->e.size, sha);
+                        if (memcmp(sha, ff->e.sha, 32) != 0) {
+                            g_fix_state = FIX_FAIL;
+                            snprintf(g_fix_why, sizeof g_fix_why, "%s came over damaged", ff->e.name);
+                        } else {
+                            say("network: got %s (%u bytes, code checked)\n", ff->e.name, ff->e.size);
+                        }
+                    }
                 }
                 continue;
             }
@@ -790,6 +921,10 @@ static void net_handshake(void) {
                 g_ping[s] = h.rtt;
                 got[s] = h.count;
                 save_ok[s] = h.waiting & 1;  // HELLO.waiting bit 0: it has our save
+                if ((h.waiting & 6) && !(guest_fix[s] & 6))
+                    say("network: seat %d %s\n", s, h.waiting & 2 ? "got our mods and is restarting its game"
+                                                                    : "said No to our mods");
+                guest_fix[s] = h.waiting;
                 head_init(&r, PK_PONG, (uint32_t)s);
                 r.rtt = h.ack_a;
                 r.start = start;
@@ -811,7 +946,34 @@ static void net_handshake(void) {
                                                                               : (s == 0 && ns >= HS_SAMPLES)))
                     silent = s;
             }
-            if (differs >= 0) {  // the games aren't the same: say what (step 3 will offer to fix it)
+            if (g_net == 2 && g_fix_state != FIX_NONE) {  // getting the host's mods (step 3)
+                if (g_fix_state == FIX_LIST) {
+                    snprintf(text, sizeof text, "Your mods differ from the host's: asking the host which it uses ...");
+                } else if (g_fix_state == FIX_ASK) {
+                    snprintf(text, sizeof text, "Your mods differ from the host's: answer the window that opened "
+                                                "(get the host's mods?)");
+                } else if (g_fix_state == FIX_GET) {
+                    snprintf(text, sizeof text, "Getting the host's mods: %u of %u KB ...", g_fix_bytes_got / 1024,
+                             (g_fix_bytes + 1023) / 1024);
+                } else if (g_fix_state == FIX_DONE) {
+                    snprintf(text, sizeof text, "Got the host's mods. Close the game and start it again (Join a "
+                                                "game.bat) to play.");
+                } else if (g_fix_state == FIX_NO) {
+                    snprintf(text, sizeof text, "You said No to the host's mods, so you can't play together. Close the "
+                                                "game.");
+                } else {
+                    snprintf(text, sizeof text, "Couldn't get the host's mods: %s. Close the game and try again.",
+                             g_fix_why);
+                }
+            } else if (g_net == 1 && differs > 0 && (guest_fix[differs] & 2)) {
+                snprintf(text, sizeof text, "Player %d got your mods and is restarting their game: waiting for them ...",
+                         differs + 1);
+            } else if (g_net == 1 && differs > 0 && (guest_fix[differs] & 4)) {
+                snprintf(text, sizeof text, "Player %d said No to your mods: can't play together.", differs + 1);
+            } else if (g_net == 1 && differs > 0 && fetch_at[differs] && now - fetch_at[differs] < 3000) {
+                snprintf(text, sizeof text, "Player %d is getting mods from you: %u KB sent ...", differs + 1,
+                         sent_bytes[differs] / 1024);
+            } else if (differs >= 0) {  // the games aren't the same: say what
                 snprintf(text, sizeof text, "Can't play together: %s. Fix it, then start again.", set_problem[differs]);
             } else if (silent >= 0) {
                 snprintf(text, sizeof text, "Can't play together: %s has an older version of the netplay mod",
@@ -871,23 +1033,64 @@ static void net_handshake(void) {
                 net_send(0, &h, &g_set, 4 + g_set.n * sizeof(GsItem));
                 set_sent = now;
             }
+            // step 3: the host's file list; the player's answer; the files
+            if (g_fix_state == FIX_LIST && now - fix_tick >= 200) {
+                NetHead h;
+                head_init(&h, PK_LIST, (uint32_t)g_seat);
+                h.first = g_fix_have;
+                net_send(0, &h, NULL, 0);
+                fix_tick = now;
+            } else if (g_fix_state == FIX_ASK && g_fix_answer) {
+                say("network: the player said %s\n", g_fix_answer == 1 ? "Yes" : "No");
+                alive = now;
+                g_fix_state = g_fix_answer == 2 ? FIX_NO : g_fix_bytes ? FIX_GET : FIX_DONE;
+                if (g_fix_state == FIX_DONE && !fix_install(&host_set, &g_set)) g_fix_state = FIX_FAIL;
+            } else if (g_fix_state == FIX_GET && now - fix_tick >= 60 + percentile90(samples, ns)) {
+                // up to 16 missing chunks of the first file not complete (asked again until they come)
+                uint32_t f = 0;
+                while (f < g_fix_total && (!g_fix[f].need || g_fix[f].ngot == g_fix[f].nchunks)) f++;
+                if (f == g_fix_total) {  // all here and checked
+                    g_fix_state = fix_install(&host_set, &g_set) ? FIX_DONE : FIX_FAIL;
+                    if (g_fix_state == FIX_FAIL) say("network: couldn't install the host's mods: %s\n", g_fix_why);
+                } else {
+                    NetHead h;
+                    uint32_t want[16], m = 0;
+                    for (uint32_t c = 0; c < g_fix[f].nchunks && m < 16; c++) {
+                        if (!g_fix[f].got[c]) want[m++] = c;
+                    }
+                    head_init(&h, PK_GET, (uint32_t)g_seat);
+                    h.first = f;
+                    h.count = m;
+                    net_send(0, &h, want, m * 4);
+                }
+                fix_tick = now;
+            }
             if (now - last >= 20) {
                 NetHead h;
                 head_init(&h, PK_HELLO, (uint32_t)g_seat);
                 h.ack_a = now;
                 h.count = ns;
                 h.rtt = percentile90(samples, ns);
-                h.waiting = (uint32_t)g_have_host_save;  // bit 0: we have the host's save
+                // bit 0: we have the host's save; bit 1: got the host's mods, restarting; bit 2: said No to them
+                h.waiting = (uint32_t)g_have_host_save | (g_fix_state == FIX_DONE ? 2u : 0) |
+                            (g_fix_state == FIX_NO ? 4u : 0);
                 net_send(0, &h, NULL, 0);
                 last = now;
             }
         }
-        if (now - t0 > 3 * g_give_up) {  // nobody (or not everybody) came in 3 min: play offline, and say so
+        // nobody (or not everybody) came in 3 min (counted again while mods are being asked about or sent; not while
+        // the Yes/No window is open): play offline, and say so
+        if (g_fix_state == FIX_ASK && !g_fix_answer) alive = now;
+        if (now - alive > 3 * g_give_up) {
             int differs = 0;
             for (int s = 0; s < g_seats; s++) differs |= set_state[s] == 2;
             say("network: not everyone answered in %lu s (%s); playing offline\n", (unsigned long)(3 * g_give_up / 1000),
-                differs ? "the games differ" : heard_any ? "heard from some" : "heard nothing at all");
-            g_ended = differs ? 9 : 8;  // "games differ" / "couldn't connect" (NetPending; the mod's note)
+                g_fix_state == FIX_DONE ? "waiting for a restart with the host's mods"
+                : differs              ? "the games differ"
+                : heard_any            ? "heard from some"
+                                       : "heard nothing at all");
+            // "restart with the host's mods" / "games differ" / "couldn't connect" (NetPending; the mod's note)
+            g_ended = g_fix_state == FIX_DONE ? 10 : differs ? 9 : 8;
             g_net_dead = 1;
             break;
         }

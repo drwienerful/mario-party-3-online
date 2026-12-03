@@ -393,6 +393,73 @@ static void hex8(const uint8_t c[16], char out[17]) {
     for (int i = 0; i < 8; i++) snprintf(out + 2 * i, 3, "%02x", c[i]);
 }
 
+// This PC's mods (every .nrm in mods\, turned on or not), as the game reads them.
+typedef struct {
+    char id[64], ver[32], file[96];  // file: the .nrm's name (UTF-8)
+    wchar_t path[MAX_PATH];
+    char dll[4][64];
+    int ndll;
+} LocalMod;
+static LocalMod* g_lm;
+static int g_n_lm;
+
+// The files of this PC's turned-on mods, as the host offers them (Phase 3 step 3): name = "mods/<file>" or
+// "mod_config/<id>.json", the full SHA-256 and the size. Sent in PK_LIST packets.
+#define GF_MAX 64
+#pragma pack(push, 1)
+typedef struct {
+    char mod[28];    // the mod's id
+    char name[64];   // "mods/x.nrm", "mods/x.dll", "mod_config/x.json"
+    uint32_t size;
+    uint8_t sha[32];
+} GfEntry;
+#pragma pack(pop)
+static GfEntry g_files[GF_MAX];
+static wchar_t g_file_path[GF_MAX][MAX_PATH];
+static uint32_t g_nfiles;
+
+static int sha_file(const wchar_t* path, uint8_t out[32], uint32_t* size) {  // 0 = no such file
+    FILE* f = _wfopen(path, L"rb");
+    static uint8_t buf[1 << 16];
+    size_t n;
+    uint32_t total = 0;
+    Sha s;
+    memset(out, 0, 32);
+    if (!f) return 0;
+    if (sha_begin(&s)) {
+        while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+            sha_add(&s, buf, n);
+            total += (uint32_t)n;
+        }
+        if (s.h) BCryptFinishHash(s.h, out, 32, 0);
+        if (s.h) BCryptDestroyHash(s.h);
+        if (s.alg) BCryptCloseAlgorithmProvider(s.alg, 0);
+    }
+    fclose(f);
+    if (size) *size = total;
+    return 1;
+}
+static void sha_mem(const void* p, size_t n, uint8_t out[32]) {
+    Sha s;
+    memset(out, 0, 32);
+    if (!sha_begin(&s)) return;
+    sha_add(&s, p, n);
+    if (s.h) BCryptFinishHash(s.h, out, 32, 0);
+    if (s.h) BCryptDestroyHash(s.h);
+    if (s.alg) BCryptCloseAlgorithmProvider(s.alg, 0);
+}
+static void gf_add(const char* mod, const char* name, const wchar_t* path) {
+    GfEntry* e;
+    if (g_nfiles >= GF_MAX) return;
+    e = &g_files[g_nfiles];
+    memset(e, 0, sizeof *e);
+    if (!sha_file(path, e->sha, &e->size)) return;
+    snprintf(e->mod, sizeof e->mod, "%s", mod);
+    snprintf(e->name, sizeof e->name, "%s", name);
+    wcscpy(g_file_path[g_nfiles], path);
+    g_nfiles++;
+}
+
 // Makes g_set (once). Logs it.
 static void gs_build(void) {
     wchar_t path[MAX_PATH], mods_dir[MAX_PATH], *slash;
@@ -402,13 +469,12 @@ static void gs_build(void) {
     char* js;
     char enabled[GS_MAX][64], order[64][64], line[96];
     int n_en, n_ord, too_many = 0;
-    // A mod: its id, version, .nrm path, .dll names (from its mod.json)
-    struct ModFile { char id[64], ver[32]; wchar_t path[MAX_PATH]; char dll[4][64]; int ndll; } *mf;
+    LocalMod* mf;
     int n_mf = 0;
     if (g_set_ready) return;
     g_set_ready = 1;
     memset(&g_set, 0, sizeof g_set);
-    mf = (struct ModFile*)calloc(64, sizeof *mf);
+    mf = g_lm = (LocalMod*)calloc(64, sizeof *mf);
     // folders
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        (LPCWSTR)(void*)&gs_build, &me);
@@ -450,8 +516,9 @@ static void gs_build(void) {
         while (h != INVALID_HANDLE_VALUE && mf && n_mf < 64) {
             size_t zn = 0;
             char* z;
-            struct ModFile* m = &mf[n_mf];
+            LocalMod* m = &mf[n_mf];
             swprintf(m->path, MAX_PATH, L"%ls\\%ls", mods_dir, fd.cFileName);
+            WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, m->file, sizeof m->file, NULL, NULL);
             if ((z = read_whole(m->path, &zn))) {
                 char* man = nrm_manifest((const uint8_t*)z, zn);
                 if (man && json_str(man, "id", m->id, sizeof m->id)) {
@@ -465,6 +532,7 @@ static void gs_build(void) {
             if (!FindNextFileW(h, &fd)) break;
         }
         if (h != INVALID_HANDLE_VALUE) FindClose(h);
+        g_n_lm = n_mf;
     }
     // turned-on mods, in load order (mods.json: mod_order, then any turned-on one not in it)
     swprintf(path, MAX_PATH, L"%ls\\mods.json", g_data_dir);
@@ -495,14 +563,28 @@ static void gs_build(void) {
                     sha_add_file(&s, p2);
                     sha_end(&s, code);
                 }
-                if (g_set.n >= GS_MAX - 2) too_many = 1;
-                else gs_add(id, mf[i].ver, GS_MOD, code);
+                if (g_set.n >= GS_MAX - 2) {
+                    too_many = 1;
+                } else {
+                    wchar_t p2[MAX_PATH];
+                    char nm[160];
+                    gs_add(id, mf[i].ver, GS_MOD, code);
+                    snprintf(nm, sizeof nm, "mods/%s", mf[i].file);  // its files, for a guest that lacks them
+                    gf_add(id, nm, mf[i].path);
+                    for (int d = 0; d < mf[i].ndll; d++) {
+                        swprintf(p2, MAX_PATH, L"%ls\\%hs.dll", mods_dir, mf[i].dll[d]);
+                        snprintf(nm, sizeof nm, "mods/%s.dll", mf[i].dll[d]);
+                        gf_add(id, nm, p2);
+                    }
+                    swprintf(p2, MAX_PATH, L"%ls\\mod_config\\%hs.json", g_data_dir, id);
+                    snprintf(nm, sizeof nm, "mod_config/%s.json", id);
+                    gf_add(id, nm, p2);  // only if it exists
+                }
                 break;
             }
         }
     }
     free(js);
-    free(mf);
     // the two game options that change play
     swprintf(path, MAX_PATH, L"%ls\\general.json", g_data_dir);
     js = read_whole(path, NULL);
