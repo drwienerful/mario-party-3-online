@@ -49,8 +49,13 @@ done and tested on one PC before any networking, because the desync checker ther
    or both use Tailscale (works with no router setup). Exact steps when we get there. Room codes and the one-click
    launcher stay Phase 4; mod checks stay Phase 3.
    **Set up 2026-12-03:** test package (tools/np_package.py, D:\Projects\mp3-online-test\package.zip): copy it to
-   each PC, double-click Host / Join; steps in its "How to test.txt". Rehearsed on one PC: PASS. Waiting for the
-   user's test.
+   each PC, double-click Host / Join; steps in its "How to test.txt". Rehearsed on one PC: PASS.
+   **DONE 2026-12-03: PASS.** Two PCs in the same home (home address 192.168.50.x, ping 0, delay 1), a full game
+   with all four test points: 14362 frames on the host, 0 different (fingerprints compared to frame 13498); the
+   guest leaving ended the match on the host as planned. Felt a little choppy on the guest in some stretches: each
+   PC's short hitches (host 60-110 ms around frames 6750-9000) made the other wait, in bursts (about 9 s of
+   waiting each in 8 minutes; guest's longest 141 ms). At delay 1 there is no room to soak up a hitch, so the
+   smallest delay picked from the ping is now 2 frames (66 ms). Only the host's copy picks the delay.
 
 Same rules as Phase 1: test copies only, windows on the second monitor, fast-forward, nothing from the ROM in git,
 only hashes ever cross the network.

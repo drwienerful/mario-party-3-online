@@ -561,10 +561,11 @@ static void net_send(int to, const NetHead* h, const void* body, size_t len);
 
 // The input delay from the ping: a report has to reach the host and come back as part of the agreed packet (one
 // round trip, even for a guest's own buttons) within D game frames (the game runs at 30 a second: 33.3 ms each).
-// 15 ms spare for the resend timer and frame timing. 1 to 20 frames.
+// 15 ms spare for the resend timer and frame timing. 2 to 20 frames: at 1 there is no room at all for one PC's
+// short hitch (the step 5 two-PC test, ping 0, delay 1: each PC's 60-110 ms hitches made the other wait, in bursts).
 static uint32_t delay_for_ping(uint32_t ms) {
     uint32_t d = ((ms + 15) * 3 + 99) / 100;
-    return d < 1 ? 1 : d > 20 ? 20 : d;
+    return d < 2 ? 2 : d > 20 ? 20 : d;
 }
 
 static uint32_t percentile90(const uint32_t* v, uint32_t n) {
