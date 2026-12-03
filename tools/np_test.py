@@ -3,7 +3,8 @@ frame where they differ is taken apart automatically.
 
 python -I np_test.py [SECONDS=200] [--build] [--seats N] [--every MS=1000] [--out DIR] [--no-noise] [--fake-pad 0,1] [--fake-mode M] [--idle-pad 1] [--mods a,b]
                   [--speed K] [--delay D] [--loose] [--net] [--break-at F] [--chaos PROFILE] [--outage S:MS]
-                  [--drop SEAT:S] [--give-up SECS]
+                  [--drop SEAT:S] [--give-up SECS] [--seat-mods SEAT:+a,-b] [--seat-option SEAT:key=value]
+                  [--seat-config SEAT:modid]
 
 --fake-pad SEATS: those seats' controller 1 plays itself (MP3NET_FAKE_PAD: A/B taps, stick left/right); seat N's
 controller is player N on every copy.
@@ -35,6 +36,11 @@ packet counts and each seat's time spent waiting.
 (the test copies' Aspect Ratio is Expand, so the picture takes the window's shape).
 --give-up SECS: with --net, how long a copy waits for a missing player before the match ends (MP3NET_GIVE_UP;
 the game's default is 60).
+--seat-mods SEAT:+a,-b / --seat-option SEAT:key=value / --seat-config SEAT:modid (Phase 3 game-set tests, each
+may be given more than once): that copy gets mod a turned on and b off, a general.json option changed (e.g.
+board_movement=Fast), or a made-up mod_config/modid.json (as if that mod's options were changed). The copy's
+general.json and mod_config are put back afterwards. With --net the host must refuse to start: the report prints
+each copy's "game set" lines and what differs.
 --break-at F: checker test: seat 1 changes its random seed at frame F (MP3NET_BREAK_AT); the report must FAIL there.
 --record: every seat also records the run (MP3NET_RECORD -> seatN\\inputs.rec: the agreed inputs + flags + seed each
 frame); the report checks that all seats' recordings are the same.
@@ -144,6 +150,25 @@ def main():
         for line in (open(rt).read().splitlines() if os.path.exists(rt) else ['no replay.txt (did the game start?)']):
             say('   ', line)
         return
+    def per_seat(flag):  # every "--flag SEAT:value" given, as (seat, value)
+        return [(int(a.split(':', 1)[0]), a.split(':', 1)[1]) for i, a in enumerate(args[:-1])
+                for a in [args[i + 1]] if args[i] == flag]
+    restore = []  # (path, old bytes or None) to put back after the run
+    for s, v in per_seat('--seat-option'):
+        gp = os.path.join(copies[s], 'general.json')
+        old = open(gp, 'rb').read() if os.path.exists(gp) else None
+        restore.append((gp, old))
+        g = json.loads(old) if old else {}
+        k, val = v.split('=', 1)
+        g[k] = val
+        json.dump(g, open(gp, 'w'), indent=4)
+        say('seat %d: %s set to %s' % (s, k, val))
+    for s, v in per_seat('--seat-config'):
+        cp = os.path.join(copies[s], 'mod_config', v + '.json')
+        os.makedirs(os.path.dirname(cp), exist_ok=True)
+        restore.append((cp, open(cp, 'rb').read() if os.path.exists(cp) else None))
+        json.dump({'storage': {'np_test_changed': 1}}, open(cp, 'w'), indent=4)
+        say('seat %d: made-up options for mod %s' % (s, v))
     for s, c in enumerate(copies):
         d = os.path.join(out, 'seat%d' % s)
         os.makedirs(d, exist_ok=True)
@@ -181,8 +206,18 @@ def main():
             size = ['--size', args[args.index('--window') + 1].split(':')[1]]
         if '--drop' in args and args[args.index('--drop') + 1].split(':')[0] == str(s):
             run_secs = args[args.index('--drop') + 1].split(':')[1]  # this player leaves early
+        seat_mods = list(mods)
+        for ss, v in per_seat('--seat-mods'):
+            if ss == s:
+                add = [m[1:] for m in v.split(',') if m.startswith('+')]
+                off = [m[1:] for m in v.split(',') if m.startswith('-')]
+                if add:
+                    seat_mods[1] = ','.join([seat_mods[1]] + add)
+                if off:
+                    seat_mods += ['--off', ','.join(off)]
+                say('seat %d: mods %s' % (s, v))
         procs.append(subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'watch.py'), run_secs, '--every', every,
-                                       '--game-dir', c, '--out', d] + mods + size,
+                                       '--game-dir', c, '--out', d] + seat_mods + size,
                                       env=env, stdout=log, stderr=subprocess.STDOUT))
         time.sleep(2)  # let the first one take its window before the next starts
     say('running %d copies for %s s (pair %s)%s%s%s ...' % (
@@ -208,6 +243,23 @@ def main():
         subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(chaos_info['rpc']), 'shutdown'],
                        capture_output=True)
         chaos.wait(10)
+    for path, old in restore:
+        if old is None:
+            os.remove(path)
+        else:
+            open(path, 'wb').write(old)
+    for s in range(seats):  # each copy's game set (Phase 3) and what differed, if anything
+        path = os.path.join(out, 'seat%d' % s, 'autopsy-seat%d.txt' % s)
+        lines = open(path).read().splitlines() if os.path.exists(path) else []
+        for i, line in enumerate(lines):
+            if line.startswith('game set') or 'game differs' in line:
+                say('seat %d %s' % (s, line))
+                for more in lines[i + 1:]:
+                    if not more.startswith('    '):
+                        break
+                    say('seat %d %s' % (s, more))
+            elif 'game set matches' in line or 'game set DIFFERS' in line:
+                say('seat %d %s' % (s, line))
     for s in range(seats):  # how long each copy waited for the network (network mode logs it every 900 frames)
         path = os.path.join(out, 'seat%d' % s, 'autopsy-seat%d.txt' % s)
         hs = re.findall(r'network: (pings.*|ping .*)', open(path).read()) if os.path.exists(path) else []
@@ -225,6 +277,9 @@ def main():
     first = None
     for path in reports:
         text = open(path).read()
+        if 'playing offline' in text:
+            say('NOTE (%s): this copy never played together with the others (it went on offline)' %
+                os.path.basename(path))
         m = re.search(r'^frame (\d+) \(overlay (0x[0-9a-f]+|0), (\d+) ms\): DIFFERENT:(.*)$', text, re.M)
         if m and (first is None or int(m.group(1)) < first[0]):
             first = (int(m.group(1)), m.group(2), int(m.group(3)), m.group(4).strip())

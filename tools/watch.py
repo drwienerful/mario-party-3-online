@@ -26,7 +26,7 @@ Default OUT: D:\\Projects\\mp3-crashes\\watch-<time> (screenshots of the game: k
 
 Netplay testing: --game-dir DIR runs a portable test copy of the game (tools/np_testcopy.py; its mods.json is in
 DIR) instead of the real install; --also a,b turns on more mods (e.g. mp3_netplay); --only a,b turns on exactly
-those mods and turns every other one off. The game is started with
+those mods and turns every other one off; --off a,b turns those off. The game is started with
 MP3NET_LOG=OUT, so the netplay DLL writes its digest file there.
 """
 import ctypes, ctypes.wintypes as wt, json, os, shutil, struct, subprocess, sys, time, zlib
@@ -206,6 +206,10 @@ def main():
     if '--only' in args:  # exactly these mods on, every other one off
         want_on = [m for m in args[args.index('--only') + 1].split(',') if m]
         want_off = [m for m in cfg['enabled_mods'] if m not in want_on]
+    if '--off' in args:  # these mods off (after --also / --only)
+        off = [m for m in args[args.index('--off') + 1].split(',') if m]
+        want_on = [m for m in want_on if m not in off]
+        want_off = want_off + off
     cfg['enabled_mods'] = [m for m in cfg['enabled_mods'] if m not in want_off]
     for m in want_on:
         if m not in cfg['enabled_mods']:

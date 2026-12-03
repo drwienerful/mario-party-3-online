@@ -876,6 +876,8 @@ static void note_apply(void) {
     }
     if (sNoteHave == NOTE_START) {
         d = put_str(sNoteText, sNoteStart);
+    } else if ((sNoteHave & NOTE_ENDED) && ((sNoteHave >> 4) & 0xF) == 9) {
+        d = put_str(sNoteText, "This game's mods or settings differ from the host's: playing offline. Close the game, fix it, try again.");
     } else if ((sNoteHave & NOTE_ENDED) && ((sNoteHave >> 4) & 0xF) == 8) {
         d = put_str(sNoteText, "Couldn't reach the other players: playing offline. Close the game and try again.");
     } else if (sNoteHave & NOTE_ENDED) {

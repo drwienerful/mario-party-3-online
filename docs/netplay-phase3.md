@@ -36,6 +36,9 @@ never the ROM or the game program. The host compares the codes before the match 
    - "Can't join: Board Movement is Fast on Player 2; the host has Original"
    Test: two copies, one with an extra mod, a changed mod file, a different option: each refused with the right
    words; the same copies matching: PASS as before.
+   **DONE 2026-12-03:** all of the above refused with the right words on both PCs (an extra mod, a missing one, a
+   mod with changed options, Board Movement, Map Scrolling); matching copies PASS. The box wraps to fit the game
+   window. If nobody fixes it, after 3 minutes both play offline with a note saying the games differ.
 2. **Everyone plays on the host's save.** The host sends its 2 KB save during connecting; guests use it for that
    match only, and the game never writes the match over their own save (the game's save writes go through one
    function, `WriteEeprom`, which the netplay mod can turn into "pretend it saved" while online). So the save is no
@@ -53,7 +56,7 @@ never the ROM or the game program. The host compares the codes before the match 
 Not in Phase 3: room codes and the easy launcher (Phase 4). Phase 4's launcher will keep the online game as its
 own separate copy (like the test package), so syncing never touches anyone's normal game.
 
-## Your choices
+## Your choices (decided 2026-12-03: both Recommended)
 
 1. **Missing or different mods.**
    - Recommended: **the host sends them, after the guest says Yes** (step 3).

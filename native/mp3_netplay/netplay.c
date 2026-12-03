@@ -487,7 +487,7 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* 
 #define NET_RING   256
 #define NET_BATCH  16
 #define NET_MAGIC  0x4E33504Du      // "MP3N"
-enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4 };
+enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4, PK_SET = 5 };  // SET: body = a GameSet
 typedef struct { uint64_t sum; uint32_t frame, omovl, ms, pad; } NetDigest;
 typedef struct {
     uint32_t magic, key_lo, key_hi, type, seat;
@@ -587,11 +587,42 @@ static uint32_t percentile90(const uint32_t* v, uint32_t n) {
 // it. Gives up after 3 minutes (a player who never came: the old way, delay as set).
 #define HS_SAMPLES 25
 static void pop_say(const char* text);
+#include "gameset.c"  // the game set: what must match on every PC (Phase 3)
+
+// A guest's game set, sent while connecting: same as the host's -> 1, different -> 2 (lines say what).
+static int set_check(const GameSet* host, const GameSet* guest, int you, int player, char* problem, size_t cap) {
+    char lines[8][160];
+    int n = gs_diff(host, guest, you, player, lines, 8);
+    if (n == 0) return 1;
+    say("network: %s game differs from the host's:\n", you ? "this" : "a guest's");
+    for (int i = 0; i < n && i < 8; i++) say("    %s\n", lines[i]);
+    if (n > 8) say("    (and %d more)\n", n - 8);
+    snprintf(problem, cap, "%s%s%s%s", lines[0], n > 1 ? ". " : "", n > 1 ? lines[1] : "",
+             n > 2 ? " (and more: see the log)" : "");
+    return 2;
+}
+static int set_read(const char* pkt, int n, GameSet* out) {  // a PK_SET's body -> out; 0 = malformed
+    memset(out, 0, sizeof *out);
+    if (n < (int)(sizeof(NetHead) + 4)) return 0;
+    memcpy(&out->n, pkt + sizeof(NetHead), 4);
+    if (out->n > GS_MAX || n < (int)(sizeof(NetHead) + 4 + out->n * sizeof(GsItem))) return 0;
+    memcpy(out->it, pkt + sizeof(NetHead) + 4, out->n * sizeof(GsItem));
+    for (uint32_t i = 0; i < out->n; i++) {
+        out->it[i].id[sizeof out->it[i].id - 1] = 0;
+        out->it[i].ver[sizeof out->it[i].ver - 1] = 0;
+    }
+    return 1;
+}
 static void net_handshake(void) {
     DWORD t0 = GetTickCount(), last = 0, decided_at = 0;
     uint32_t got[MAX_SEATS] = {0}, acked[MAX_SEATS] = {0}, samples[64], ns = 0, start = 0;
     int heard_any = 0, bad_key = 0, bad_seat = 0;  // for the box: anything from the other side; why it can't join
-    char problem[96] = "";
+    char problem[400] = "";
+    int set_state[MAX_SEATS] = {0};  // host: each guest's game set (0 not yet, 1 same, 2 different); guest: [0] = host's
+    char set_problem[MAX_SEATS][400];
+    DWORD set_sent = 0;
+    memset(set_problem, 0, sizeof set_problem);
+    gs_build();
     char pkt[2048];
     for (;;) {
         fd_set rs;
@@ -627,6 +658,29 @@ static void net_handshake(void) {
                 bad_seat = 1;
                 continue;
             }
+            if (g_net == 1 && h.type == PK_SET && h.seat >= 1 && h.seat < (uint32_t)g_seats) {
+                GameSet theirs;
+                int s = (int)h.seat;
+                if (set_read(pkt, n, &theirs)) {
+                    if (!set_state[s]) {
+                        set_state[s] = set_check(&g_set, &theirs, 0, s + 1, set_problem[s], sizeof set_problem[s]);
+                        say("network: seat %d's game set %s\n", s, set_state[s] == 1 ? "matches" : "DIFFERS");
+                    }
+                    g_peer[s] = from;
+                    g_peer_known[s] = 1;
+                    head_init(&r, PK_SET, (uint32_t)s);  // ours back, so the guest can say what differs too
+                    net_send(s, &r, &g_set, 4 + g_set.n * sizeof(GsItem));
+                }
+                continue;
+            }
+            if (g_net == 2 && h.type == PK_SET && h.seat == (uint32_t)g_seat) {
+                GameSet theirs;
+                if (!set_state[0] && set_read(pkt, n, &theirs)) {
+                    set_state[0] = set_check(&theirs, &g_set, 1, g_seat + 1, set_problem[0], sizeof set_problem[0]);
+                    say("network: the host's game set %s\n", set_state[0] == 1 ? "matches" : "DIFFERS");
+                }
+                continue;
+            }
             if (g_net == 1 && (h.type == PK_HELLO || h.type == PK_INPUT) && h.seat >= 1 && h.seat < (uint32_t)g_seats) {
                 int s = (int)h.seat;
                 if (!g_peer_known[s]) say("network: seat %d said hello\n", s);
@@ -649,10 +703,22 @@ static void net_handshake(void) {
         }
         now = GetTickCount();
         if (now - t0 >= 1000) {  // the game window stays black meanwhile: say what we're doing
-            char text[128];
-            int here = 1;
-            for (int s = 1; s < g_seats; s++) here += got[s] > 0;
-            if (problem[0]) {  // someone reached us but can't join: say why
+            char text[512];
+            int here = 1, differs = -1, silent = -1;
+            for (int s = 1; s < g_seats; s++) here += got[s] > 0 && set_state[s] == 1;
+            for (int s = 0; s < g_seats; s++) {
+                if (set_state[s] == 2 && differs < 0) differs = s;
+                // heard plenty from it, but no game set: an older netplay mod
+                if (!set_state[s] && silent < 0 && s != g_seat && (g_net == 1 ? (s > 0 && got[s] >= HS_SAMPLES)
+                                                                              : (s == 0 && ns >= HS_SAMPLES)))
+                    silent = s;
+            }
+            if (differs >= 0) {  // the games aren't the same: say what (step 3 will offer to fix it)
+                snprintf(text, sizeof text, "Can't play together: %s. Fix it, then start again.", set_problem[differs]);
+            } else if (silent >= 0) {
+                snprintf(text, sizeof text, "Can't play together: %s has an older version of the netplay mod",
+                         g_net == 1 ? (silent == 1 ? "Player 2" : silent == 2 ? "Player 3" : "Player 4") : "the host");
+            } else if (problem[0]) {  // someone reached us but can't join: say why
                 snprintf(text, sizeof text, "Can't join: %s", problem);
             } else if (g_net == 1) {
                 snprintf(text, sizeof text, "Waiting for players to join: %d of %d here ...  %lu s", here, g_seats,
@@ -669,7 +735,7 @@ static void net_handshake(void) {
         if (g_net == 1) {
             int all = 1, all_acked = 1;
             for (int s = 1; s < g_seats; s++) {
-                if (got[s] < HS_SAMPLES) all = 0;
+                if (got[s] < HS_SAMPLES || set_state[s] != 1) all = 0;  // everyone here, with the same game
                 if (!acked[s]) all_acked = 0;
             }
             if (!start && all) {
@@ -699,6 +765,12 @@ static void net_handshake(void) {
                     g_delay * 100 / 3);
                 break;
             }
+            if (!set_state[0] && (!set_sent || now - set_sent >= 250)) {  // our game set, until the host's comes
+                NetHead h;
+                head_init(&h, PK_SET, (uint32_t)g_seat);
+                net_send(0, &h, &g_set, 4 + g_set.n * sizeof(GsItem));
+                set_sent = now;
+            }
             if (now - last >= 20) {
                 NetHead h;
                 head_init(&h, PK_HELLO, (uint32_t)g_seat);
@@ -710,9 +782,11 @@ static void net_handshake(void) {
             }
         }
         if (now - t0 > 3 * g_give_up) {  // nobody (or not everybody) came in 3 min: play offline, and say so
-            say("network: not everyone answered in 3 minutes (%s); playing offline\n",
-                heard_any ? "heard from some" : "heard nothing at all");
-            g_ended = 8;  // "couldn't connect" (NetPending; the mod's note)
+            int differs = 0;
+            for (int s = 0; s < g_seats; s++) differs |= set_state[s] == 2;
+            say("network: not everyone answered in %lu s (%s); playing offline\n", (unsigned long)(3 * g_give_up / 1000),
+                differs ? "the games differ" : heard_any ? "heard from some" : "heard nothing at all");
+            g_ended = differs ? 9 : 8;  // "games differ" / "couldn't connect" (NetPending; the mod's note)
             g_net_dead = 1;
             break;
         }
@@ -804,7 +878,8 @@ static uint64_t digest_sum(const DigestRecord* r) {
 }
 
 static void net_send(int to, const NetHead* h, const void* body, size_t len) {
-    char pkt[sizeof(NetHead) + NET_BATCH * REP_WORDS * 4 + NET_BATCH * sizeof(NetDigest)];
+    char pkt[2048];  // the biggest: a FRAME/INPUT batch (~1.3 KB) or a GameSet (~1.3 KB)
+    if (len > sizeof pkt - sizeof *h) return;
     memcpy(pkt, h, sizeof *h);
     memcpy(pkt + sizeof *h, body, len);
     sendto(g_sock, pkt, (int)(sizeof *h + len), 0, (struct sockaddr*)&g_peer[to], sizeof g_peer[to]);
@@ -1028,7 +1103,7 @@ static uint32_t waiting_for(void) {
 static HANDLE g_pop_thread;
 static HWND g_pop, g_game_win;
 static CRITICAL_SECTION g_pop_lock;
-static char g_pop_text[128];
+static char g_pop_text[512];
 #define WM_POP_UPDATE (WM_APP + 1)
 
 static BOOL CALLBACK find_game_window(HWND w, LPARAM lp) {
@@ -1047,7 +1122,7 @@ static LRESULT CALLBACK pop_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
         RECT r;
-        char text[128];
+        char text[512];
         HDC dc = BeginPaint(w, &ps);
         HFONT font = CreateFontA(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
         EnterCriticalSection(&g_pop_lock);
@@ -1059,7 +1134,9 @@ static LRESULT CALLBACK pop_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
         r.left += 14;
-        DrawTextA(dc, text, -1, &r, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+        r.top += 8;
+        r.right -= 14;
+        DrawTextA(dc, text, -1, &r, DT_WORDBREAK | DT_LEFT | DT_NOPREFIX);
         DeleteObject(font);
         EndPaint(w, &ps);
         return 0;
@@ -1077,9 +1154,16 @@ static LRESULT CALLBACK pop_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             HFONT font = CreateFontA(-20, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
                                      "Segoe UI");
             HGDIOBJ old = SelectObject(dc, font);
-            EnterCriticalSection(&g_pop_lock);
-            GetTextExtentPoint32A(dc, g_pop_text, (int)strlen(g_pop_text), &sz);  // the box fits the text
-            LeaveCriticalSection(&g_pop_lock);
+            {  // the box fits the text, wrapped to stay inside the game window (300-900 px)
+                RECT tr = {0, 0, 900, 0}, gr;
+                if (g_game_win && GetClientRect(g_game_win, &gr) && gr.right - 76 < tr.right)
+                    tr.right = gr.right - 76 < 300 ? 300 : gr.right - 76;
+                EnterCriticalSection(&g_pop_lock);
+                DrawTextA(dc, g_pop_text, -1, &tr, DT_CALCRECT | DT_WORDBREAK | DT_LEFT | DT_NOPREFIX);
+                LeaveCriticalSection(&g_pop_lock);
+                sz.cx = tr.right;
+                sz.cy = tr.bottom;
+            }
             SelectObject(dc, old);
             DeleteObject(font);
             ReleaseDC(w, dc);
