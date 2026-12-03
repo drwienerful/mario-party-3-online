@@ -1,6 +1,8 @@
 """Make the two-PC test package (netplay Phase 2 step 5): one folder to copy to every PC that plays.
 
-python -I np_package.py [OUT=D:\\Projects\\mp3-online-test\\package] [--zip]
+python -I np_package.py [OUT=D:\\Projects\\mp3-online-test\\package] [--zip] [--scripts-only]
+
+--scripts-only: rewrite just the .bat files and the guide (works while the package's game is running).
 
 OUT gets a portable copy of the game (portable.txt: settings, saves and mods stay inside OUT), the netplay mod
 (mods/netplay/build) turned on and no other mod, this PC's game settings and saves (so every PC starts from the same
@@ -44,15 +46,21 @@ set MP3NET_HOST=@PORT@
 set MP3NET_SEATS=%PLAYERS%
 set MP3NET_KEY=%ROOM%
 echo.
-echo  Tell the other players ONE of these addresses:
-echo   - on the same home network: one of these
-ipconfig | findstr /c:"IPv4"
-echo   - over the internet: your public address (search "what is my ip" in a browser),
-echo     after forwarding UDP port @PORT@ to this PC in your router
+echo  =====================================================================
+echo   YOUR ADDRESS - tell it to the other players:
+echo.
+echo   On the same home network:
+powershell -NoProfile -Command "$a = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.PrefixOrigin -eq 'Dhcp' -or $_.PrefixOrigin -eq 'Manual' } | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }; if ($a) { $a | ForEach-Object { '      ' + $_.IPAddress + '    (' + $_.InterfaceAlias + ')' } } else { '      (none found: is this PC connected to a network?)' }"
+echo.
+echo   Over the internet: search "what is my ip" in a browser on this PC,
+echo   and forward UDP port @PORT@ to this PC in your router first.
+echo  =====================================================================
 echo.
 echo  If Windows asks whether to allow the game on networks: allow it (Private networks).
 echo  Starting the game. Press Start in its menu; it waits there until everyone has joined.
 start "" MarioParty3Recompiled.exe %MP3_EXTRA%
+rem (This window stays open so the address can still be read; a test run, MP3_EXTRA set, doesn't wait.)
+if not defined MP3_EXTRA (echo. & echo  You can close this window once everyone has joined. & pause >nul)
 exit /b
 
 :logs
@@ -94,8 +102,10 @@ set /a MP3NET_SEAT=%PLAYER%-1
 set MP3NET_SEATS=%PLAYERS%
 set MP3NET_KEY=%ROOM%
 echo.
+echo  Joining %HOSTADDR% as player %PLAYER% of %PLAYERS%.
 echo  Starting the game. Press Start in its menu; it connects to the host from there.
 start "" MarioParty3Recompiled.exe %MP3_EXTRA%
+if not defined MP3_EXTRA (echo. & echo  You can close this window. & pause >nul)
 exit /b
 
 :logs
@@ -149,11 +159,21 @@ def copy_any(src, dst):
         print('  missing (skipped):', src)
 
 
+def write_scripts(out):
+    for name, text in (('Host a game.bat', HOST_BAT), ('Join a game.bat', JOIN_BAT)):
+        open(os.path.join(out, name), 'w', newline='\r\n').write(text.replace('@PORT@', str(PORT)))
+    open(os.path.join(out, 'How to test.txt'), 'w', newline='\r\n').write(GUIDE)
+
+
 def main():
     args = sys.argv[1:]
     pos = [a for a in args if not a.startswith('--')]
     out = os.path.abspath(pos[0] if pos else r'D:\Projects\mp3-online-test\package')
     os.makedirs(os.path.join(out, 'mods'), exist_ok=True)
+    if '--scripts-only' in args:  # just the .bat files and the guide (works while the package's game is running)
+        write_scripts(out)
+        print('scripts refreshed:', out)
+        return
     for name in PROGRAM:
         copy_any(os.path.join(GAME_DIR, name), os.path.join(out, name))
     open(os.path.join(out, 'portable.txt'), 'w').close()
@@ -169,9 +189,7 @@ def main():
     os.makedirs(os.path.join(out, 'netplay-files'), exist_ok=True)
     os.makedirs(os.path.join(out, 'netplay-logs'), exist_ok=True)
     shutil.copy2(os.path.join(REPO, 'mods', 'netplay', 'noise.txt'), os.path.join(out, 'netplay-files', 'noise.txt'))
-    for name, text in (('Host a game.bat', HOST_BAT), ('Join a game.bat', JOIN_BAT)):
-        open(os.path.join(out, name), 'w', newline='\r\n').write(text.replace('@PORT@', str(PORT)))
-    open(os.path.join(out, 'How to test.txt'), 'w', newline='\r\n').write(GUIDE)
+    write_scripts(out)
     print('package ready:', out)
     if '--zip' in args:
         zpath = out.rstrip('\\/') + '.zip'
