@@ -45,21 +45,22 @@ done and tested on one PC before any networking, because the desync checker ther
 Same rules as Phase 1: test copies only, windows on the second monitor, fast-forward, nothing from the ROM in git,
 only hashes ever cross the network.
 
-## Connecting players: decided 2026-12-02 (replaces Tailscale and recomp-net)
+## Connecting players: decided 2026-12-02 (replaces Tailscale and recomp-net; changed the same day)
 
-The user chose all of these, so nobody needs an account to play (Discord is the one optional exception):
+The user first chose five ways (own Cloudflare meeting point, public noticeboards, address codes, Discord, relay),
+then switched the same day to this smaller set, with no server of ours:
 
-1. **Room codes through our own meeting point** (as Dolphin's traversal server): a small Cloudflare Worker (free
-   plan, the user sets up the Cloudflare account once) swaps the host's and guests' public addresses for a short
-   code; then both sides hole-punch with the user's friend's method (`D:\Old HDD stuff\Public\Downloads\mario party
-   3\punch p2p\punch.py`: STUN from public servers + mutual burst; used with the friend's permission, credit him in
-   the repo). The worker never carries game traffic. Free plan: over its limits requests fail (error 1027), no bill.
-2. **Backup meeting point with no server of ours**: public noticeboards (Nostr relays, BitTorrent DHT, public MQTT)
-   keyed by the room code, tried when the worker doesn't answer.
-3. **Address codes**: the host's address packed into a ~10-letter code, for LAN and hosts reachable directly (UPnP
-   or a forwarded port). Needs no internet service at all.
-4. **Discord rooms** (optional): invites through Discord's developer tools; needs a Discord account.
-5. **Relay** (later): for the few connections that can't punch, e.g. on a free cloud VM.
+1. **Main: the friend's two-code punch** (`D:\Old HDD stuff\Public\Downloads\mario party 3\punch p2p\punch.py`,
+   used with his permission; credit him in the repo). Host gets an invite code; each guest pastes it and sends a
+   reply code back; host pastes the replies; everyone hole-punches (STUN from public servers + mutual burst). The
+   game does the waiting and retrying. Star through the host: one punch per guest.
+2. **Discord rooms** (optional): the same punch, with the codes swapped through a Discord lobby automatically.
+   Discord carries no game traffic (no confirmed relay in its Social SDK), so it doesn't help where punching fails.
+3. **Direct connect / address codes**: the host's port opened (UPnP, or forwarded by hand; the friend's relay
+   "front" mode); guests type the host's address (or a short code of it). This covers guests whose connection
+   can't punch: in the star only the host must be reachable. Fails only when the HOST is behind a shared (CGNAT)
+   address: then another player hosts.
+4. **Later, if wanted**: the Cloudflare meeting point (6-letter room codes without Discord) and a relay.
 
 Netcode: our own lockstep (Phase 1 + step 1) with our own small UDP link in the DLL; recomp-net is dropped (it was
 for the link and its lobby, and needs extra build tools). Every game packet carries a session secret.
