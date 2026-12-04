@@ -241,7 +241,7 @@ EXPORT void NetSetDynNoise(uint8_t* rdram, recomp_context* ctx) {
     for (uint32_t i = 0; i < n; i++) {
         uint32_t a = *(uint32_t*)(rdram + (list + i * 8 - 0x80000000u));
         uint32_t len = *(uint32_t*)(rdram + (list + i * 8 + 4 - 0x80000000u));
-        if (a < 0x80000000u || a >= 0x80800000u || len == 0 || len > 0x10000u || a + len > 0x80800000u) continue;
+        if (a < 0x80000000u || a >= 0x80800000u || len == 0 || len > 0x20000u || a + len > 0x80800000u) continue;
         g_dyn_lo[g_dyn_n] = (a - 0x80000000u) & ~3u;
         g_dyn_hi[g_dyn_n++] = (a - 0x80000000u + len + 3) & ~3u;
     }

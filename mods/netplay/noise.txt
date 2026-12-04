@@ -63,6 +63,12 @@
 0x80360000 0x803d0800  # the 3 screen buffers (D_800A1240_main: 0x80360000/0x80385800/0x803ab000, 320x240x2 each)
 0x803d0800 0x803f6000  # depth buffer (320x240x2, right after the screen buffers)
 0x803f6000 0x80400000  # graphics-chip work buffers (D_800A124C_main.., handed only to graphics setup func_8000EA10_main)
+# Drawing commands: the recomp's widescreen patches (patches/widescreen.c, camera_view.c) write a frame's drawing
+# commands and projection by the window's shape (mp_aspect_ratio), so PCs with different window shapes draw the same
+# game with different commands (2026-12-03 internet test: Swinging with Sharks, 16:9-ish vs other window, only these
+# differed; players, random numbers and inputs the same). The 3 drawing lists (D_800D1F38_main) and 3 matrix blocks
+# (D_800CD1B8_main) themselves are left out per frame by mod.c's gfx_dyn_noise; here the list's write position.
+0x800d1ff4 0x800d1ff8  # gMainGfxPos: where the next drawing command goes (only drawing code reads it)
 # The graphics thread writes these while the game runs, so a fingerprint and a dump a moment later can disagree.
 # Cartridge-data loads: the sound thread loads sound data on its own clock through the same queue as the game.
 0x800a9718 0x800a9730  # D_800A9718_main: load-done queue (func_80000FE4 / func_800007FC_main)

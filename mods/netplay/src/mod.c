@@ -53,7 +53,8 @@ static int sSaveAsked;
 static void note_frame(void);
 static void note_status(u32 st);
 static u32 pic_dyn_noise(u32* list);
-static u32 sDyn[2 * (36 * 2 + 1) * 2];
+static u32 gfx_dyn_noise(u32* list);
+static u32 sDyn[2 * (36 * 2 + 1) * 2 + 6 * 2];
 #define NP_FLAG_SOUND_BUSY 1
 
 extern u8 rand8(void);
@@ -182,7 +183,11 @@ RECOMP_PATCH s16 FlushController(void) {
     u16 pressed[4], repeat[4];
 
     take_local_readings();
-    NetSetDynNoise(sDyn, pic_dyn_noise(sDyn));
+    {
+        u32 n = pic_dyn_noise(sDyn);
+        n += gfx_dyn_noise(sDyn + n * 2);
+        NetSetDynNoise(sDyn, n);
+    }
     sAgreed = NetDigestFrame((sound_busy_here() ? NP_FLAG_SOUND_BUSY : 0) | song_flags_here() | voice_flags_here() |
                              pic_flags_here(),
                            &sLocal, &sAgreedPads, noise_mask());
@@ -711,6 +716,32 @@ static u32 pic_dyn_noise(u32* list) {
                 list[n++] = pix;
                 list[n++] = 0x1800;
             }
+        }
+    }
+    return n / 2;
+}
+
+// The desync checker's dynamic noise, drawing: the game's 3 drawing lists (pointers D_800D1F38_main) and 3 matrix
+// blocks (D_800CD1B8_main), one of each per frame in flight, allocated on the perm heap at start. The recomp's
+// widescreen patches fill them by the window's shape (mp_aspect_ratio), so PCs with different windows draw the same
+// game with different commands (noise.txt "Drawing commands"); only the graphics card reads them. Each block's length
+// is its heap header's size (the word 0x10 bytes before it) less the header.
+static u32 gfx_dyn_noise(u32* list) {
+    u32 n = 0;
+    s32 t, i;
+    for (t = 0; t < 2; t++) {
+        u32* tab = (u32*)(t == 0 ? 0x800D1F38 : 0x800CD1B8);
+        for (i = 0; i < 3; i++) {
+            u32 p = tab[i], size;
+            if (p < 0x80000010u || p >= 0x80800000u) {
+                continue;
+            }
+            size = *(u32*)(p - 0x10);
+            if (size <= 0x10 || size > 0x20000) {
+                continue;
+            }
+            list[n++] = p;
+            list[n++] = size - 0x10;
         }
     }
     return n / 2;
