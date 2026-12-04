@@ -1782,6 +1782,11 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)inst; (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        g_attach_ft = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    }
     if (reason == DLL_PROCESS_DETACH) {
         if (g_log) fclose(g_log);
         if (g_rec_out) fclose(g_rec_out);

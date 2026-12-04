@@ -63,6 +63,10 @@ never the ROM or the game program. The host compares the codes before the match 
    "Step 4 - host only - add a test mod.bat" file in the package) that the friend doesn't have, and the friend's
    save is different; the game sorts it out. **Set up 2026-12-03**, rehearsed on one PC through the real .bat files:
    the guest got the mod, closed and restarted its game, rejoined the same waiting host, 900 frames, 0 different.
+   Internet tries 2026-12-03: mod download and rejoin work; window-shape false alarms fixed. Try 4 (Mini-Game
+   House) stuck on the play-again screen: a mod turned on in the host's Mods menu right before Start was running
+   but not yet in the game's saved mod list when netplay read it, so the friend wasn't told and the minigame
+   unlocks differed. Fixed: netplay now waits (up to 4 s) for the game to save its mod list. To re-test.
 
 Not in Phase 3: room codes and the easy launcher (Phase 4). Phase 4's launcher will keep the online game as its
 own separate copy (like the test package), so syncing never touches anyone's normal game.

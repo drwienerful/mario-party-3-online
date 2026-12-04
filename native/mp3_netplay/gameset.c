@@ -29,6 +29,7 @@ typedef struct {
 static GameSet g_set;             // this PC's
 static int g_set_ready;           // g_set was made
 static wchar_t g_data_dir[MAX_PATH];
+static ULONGLONG g_attach_ft;     // when the game loaded this DLL (file time; DllMain): the game had just started
 
 // ---- SHA-256 (Windows' own) ----
 typedef struct { BCRYPT_ALG_HANDLE alg; BCRYPT_HASH_HANDLE h; } Sha;
@@ -536,6 +537,30 @@ static void gs_build(void) {
     }
     // turned-on mods, in load order (mods.json: mod_order, then any turned-on one not in it)
     swprintf(path, MAX_PATH, L"%ls\\mods.json", g_data_dir);
+    // The game writes mods.json on a thread of its own, at least 1 s after the last change, and always once after
+    // the game starts (librecomp mods.cpp: mod config thread, set_latest_game_mode_id). A mod turned on in the Mods
+    // menu just before Start is running but not in the file yet (2026-12-03 internet test: the host's Unlock All ran
+    // while its game set said off, so the minigame unlocks differed). So: wait for a write after this DLL was loaded
+    // (that is, after the game started), up to 4 s; if it already happened before, the file is up to date anyway.
+    {
+        DWORD t0 = GetTickCount();
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        int fresh = 0;
+        for (;;) {
+            if (GetFileAttributesExW(path, GetFileExInfoStandard, &fa)) {
+                ULONGLONG mt = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+                if (mt >= g_attach_ft) {
+                    fresh = 1;
+                    break;
+                }
+            }
+            if (GetTickCount() - t0 >= 4000) break;
+            Sleep(50);
+        }
+        if (fresh) Sleep(100);  // let the write finish
+        say("mods.json: %s after %u ms\n", fresh ? "the game saved its mod list" : "no new save from the game; using the file",
+            (unsigned)(GetTickCount() - t0));
+    }
     js = read_whole(path, NULL);
     n_en = js ? json_list(js, "enabled_mods", enabled, GS_MAX) : 0;
     n_ord = js ? json_list(js, "mod_order", order, 64) : 0;
