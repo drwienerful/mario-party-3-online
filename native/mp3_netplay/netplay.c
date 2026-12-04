@@ -278,9 +278,28 @@ static void say(const char* fmt, ...) {
         g_report = fopen(path, "w");
         if (!g_report) return;
     }
+    // (the Windows user folder holds the user's name: written as %USERPROFILE%, since logs get shared)
+    static char prof[MAX_PATH];
+    static int prof_n = -1;
+    char text[8192], *start, *p;
+    if (prof_n < 0) {
+        DWORD n = GetEnvironmentVariableA("USERPROFILE", prof, sizeof prof);
+        prof_n = n > 3 && n < sizeof prof ? (int)n : 0;
+    }
     va_start(ap, fmt);
-    vfprintf(g_report, fmt, ap);
+    vsnprintf(text, sizeof text, fmt, ap);
     va_end(ap);
+    start = p = text;
+    while (prof_n && *p) {
+        if (_strnicmp(p, prof, (size_t)prof_n) == 0) {
+            fwrite(start, 1, (size_t)(p - start), g_report);
+            fputs("%USERPROFILE%", g_report);
+            start = p = p + prof_n;
+        } else {
+            p++;
+        }
+    }
+    fputs(start, g_report);
     fflush(g_report);
 }
 
