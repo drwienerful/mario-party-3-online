@@ -1787,6 +1787,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         GetSystemTimeAsFileTime(&ft);
         g_attach_ft = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
     }
+    if (reason == DLL_PROCESS_DETACH && g_snap && g_frame > 0) {
+        // The game is closing: save the newest kept frame's memory too, so a screen that got stuck (players closed
+        // the game to get out) can be taken apart afterwards (2026-12-03: Mini-Game House play-again screen).
+        uint32_t best = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < g_snap_n; i++)
+            if (g_snap_frame[i] != 0xFFFFFFFFu && (best == 0xFFFFFFFFu || g_snap_frame[i] > best)) best = g_snap_frame[i];
+        if (best != 0xFFFFFFFFu) snap_save(best, "game closed");
+    }
     if (reason == DLL_PROCESS_DETACH) {
         if (g_log) fclose(g_log);
         if (g_rec_out) fclose(g_rec_out);
