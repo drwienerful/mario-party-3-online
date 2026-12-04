@@ -156,6 +156,8 @@ you start it on a PC, the game asks for your own Mario Party 3 ROM file (the sam
 1. Copy this whole folder to every PC that plays (a USB stick or a shared folder is fine).
 2. On every PC: start "Host a game.bat" or "Join a game.bat" once, pick the ROM file when the game asks, then close
    the game. (Only needed the first time on each PC.)
+   Mod test (Phase 3 step 4): the HOST only also double-clicks "Step 4 - host only - add a test mod.bat" once. The
+   others don't: their game will offer to get that mod from the host.
 3. Each player plugs in one controller (it plays as their player) and checks it works in the game's own menu.
 4. The host double-clicks "Host a game.bat", answers its questions (number of players, a room password) and tells
    the others the address it shows. On the same home network use the "IPv4" address it lists. Over the internet,
