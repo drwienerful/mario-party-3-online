@@ -262,8 +262,11 @@ def main():
     os.makedirs(os.path.join(out, 'netplay-logs'), exist_ok=True)
     shutil.copy2(os.path.join(REPO, 'mods', 'netplay', 'noise.txt'), os.path.join(out, 'netplay-files', 'noise.txt'))
     os.makedirs(os.path.join(out, 'netplay-files', 'step4'), exist_ok=True)  # the host-only test mod (our own mod)
-    shutil.copy2(os.path.join(REPO, 'mods', 'unlock_all', 'build', 'mp3_unlock_all.nrm'),
-                 os.path.join(out, 'netplay-files', 'step4', 'mp3_unlock_all.nrm'))
+    test_mod = os.path.join(REPO, 'mods', 'unlock_all', 'build', 'mp3_unlock_all.nrm')  # (the mods repo's)
+    if os.path.exists(test_mod):
+        shutil.copy2(test_mod, os.path.join(out, 'netplay-files', 'step4', 'mp3_unlock_all.nrm'))
+    else:
+        print('  no mods/unlock_all build here: the "add a test mod" step is left without its mod')
     write_scripts(out)
     print('package ready:', out)
     if '--zip' in args:

@@ -11,7 +11,7 @@ import watch  # our own tool: to_side_monitor
 
 ROOT = r'D:\Projects\mp3-online-test\launcher-rehearse'
 H, G = os.path.join(ROOT, 'H'), os.path.join(ROOT, 'G')
-GAME = r'D:\Old HDD stuff\Public\Downloads\mario party 3\MarioParty3Recompiled-v0.2.18-windows-x64\MarioParty3Recompiled.exe'
+GAME = os.environ.get('MP3_GAME_EXE', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'MarioParty3Recompiled.exe'))  # the normal game (this repo sits in its folder)
 CODES = os.path.join(ROOT, 'codes')
 u32 = ctypes.windll.user32
 
