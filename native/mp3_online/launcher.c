@@ -6,7 +6,8 @@
 //   - launcher.ini: the last answers and where the normal game is.
 // First run: finds the normal game (this folder, the one above it, or asks for MarioParty3Recompiled.exe) and copies
 // the game program, the stored ROM copy, settings, save, mods and mod list into the online copy, all on this PC.
-// Nothing is downloaded and nothing is sent anywhere by the launcher itself.
+// Nothing is downloaded for that, and nothing is sent anywhere by the launcher itself, except the update check
+// (update.c: asks GitHub for the newest version; downloads it only when the player clicks Update).
 // Every start: writes the netplay mod packed inside this .exe into the copy (a newer launcher = a newer mod), puts
 // mods got from a host in place (mods_incoming\install.cmd, made by the netplay mod), sets the MP3NET_* answers the
 // netplay mod reads (the same ones the .bat files set) and starts the game with --boot (no game menu). The invite /
@@ -38,7 +39,7 @@
 #define WM_APP_COPY_DONE (WM_APP + 2)
 #define WM_APP_STATUS (WM_APP + 3)
 
-enum { ID_HOST = 10, ID_JOIN, ID_PLAYERS, ID_CODE, ID_PLAYER, ID_START, ID_SETTINGS, ID_RECOPY, ID_LOGS, ID_PASTE };
+enum { ID_HOST = 10, ID_JOIN, ID_PLAYERS, ID_CODE, ID_PLAYER, ID_START, ID_SETTINGS, ID_RECOPY, ID_LOGS, ID_PASTE, ID_UPDATE };
 
 static wchar_t g_self_dir[MAX_PATH], g_online[MAX_PATH], g_ini[MAX_PATH], g_game_dir[MAX_PATH];
 static HWND g_win, g_host, g_join, g_players, g_code, g_player, g_start, g_settings, g_recopy, g_status;
@@ -449,6 +450,8 @@ locked:
     return 0;
 }
 
+#include "update.c"
+
 // ---- the window ----
 
 static int is_host(void) { return SendMessageW(g_host, BM_GETCHECK, 0, 0) == BST_CHECKED; }
@@ -458,6 +461,7 @@ static void set_buttons(void) {
     EnableWindow(g_start, idle);
     EnableWindow(g_settings, idle);
     EnableWindow(g_recopy, idle && copy_made());
+    EnableWindow(g_update, idle);
     EnableWindow(g_host, idle);
     EnableWindow(g_join, idle);
     EnableWindow(g_players, idle && host);
@@ -621,7 +625,11 @@ static void build_ui(void) {
     mk(L"BUTTON", L"Open logs folder", WS_TABSTOP, 300, 246, 130, 28, ID_LOGS);
     g_recopy = mk(L"BUTTON", L"Copy my normal game again", WS_TABSTOP, 16, 430, 200, 26, ID_RECOPY);
 
-    g_status = mk(L"STATIC", L"", SS_LEFT, 16, 290, 548, 130, 0);
+    g_status = mk(L"STATIC", L"", SS_LEFT, 16, 290, 548, 100, 0);
+    g_update_lbl = mk(L"STATIC", L"", SS_LEFT, 16, 396, 410, 34, 0);
+    g_update = mk(L"BUTTON", L"Update", WS_TABSTOP, 440, 398, 124, 28, ID_UPDATE);
+    ShowWindow(g_update_lbl, SW_HIDE);
+    ShowWindow(g_update, SW_HIDE);
     g_where = mk(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS, 226, 434, 338, 22, 0);
     show_where();
     if (copy_made())
@@ -685,6 +693,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (clean_code(c)) SetWindowTextW(g_code, c);
             }
             return 0;
+        case ID_UPDATE:
+            if (g_game || g_busy) return 0;
+            if (update_install()) DestroyWindow(h);
+            return 0;
         case ID_LOGS:
             open_logs();
             return 0;
@@ -710,6 +722,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_pending_start = 0;
         }
         set_buttons();
+        return 0;
+    case WM_APP_UPDATE:
+        update_offer();
         return 0;
     case WM_APP_GAME_END:
         game_ended();
@@ -785,10 +800,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     r.right = S(580);
     r.bottom = S(470);
     AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    g_win = CreateWindowExW(0, wc.lpszClassName, L"Mario Party 3 online",
+    g_win = CreateWindowExW(0, wc.lpszClassName, L"Mario Party 3 online  (version " LAUNCHER_VERSION ")",
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
                             r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
     build_ui();
+    update_start_check();
     ShowWindow(g_win, g_auto_start ? SW_SHOWNOACTIVATE : show);
     UpdateWindow(g_win);
     if (g_auto_start) PostMessageW(g_win, WM_COMMAND, MAKEWPARAM(ID_START, BN_CLICKED), 0);
