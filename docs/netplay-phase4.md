@@ -53,8 +53,9 @@ without the .bat) and, if needed, a run with the new memory-save-on-close.
 ## Status
 
 - Step 1 built 2026-12-03. On this PC: two copies joined by code, through the real .bat files, with the mod download
-  and rejoin, and stayed identical. Waiting on the real test with the friend (package port is now 27016, so the
-  old forwarded port 27015 plays no part).
+  and rejoin, and stayed identical.
+- Step 1 friend test PASSED 2026-12-03: joined over the internet with codes, no port forward (port 27016), ping 47 ms,
+  4 minutes of play, the two games never differed. Next: step 2, the launcher.
 
 ## Your choices (answered 2026-12-03: both recommended)
 
