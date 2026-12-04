@@ -16,6 +16,15 @@
 // Tests: MP3NET_CODE_DIR=dir: the host writes dir\invite.txt and reads dir\reply-<seat>.txt; MP3NET_JOIN=@file
 // makes a guest wait for the invite in that file and write its reply to dir\reply-<seat>.txt.
 //
+// Phase 5 (short codes, no reply): when the mailbox is on (mailbox.c; MP3NET_MAILBOX, default ntfy.sh), the host's
+// invite is SHORT: only a random secret. The match key, the mailbox name and its encryption key all come from it.
+// The host posts a HOST note (its addresses, the number of players); each player posts a JOIN note (an id that
+// stays the same when the player restarts, the player number it asks for or 0 = any, its addresses); the host
+// answers each with a SEAT note (the player number it gives: the one asked for if free, else the lowest free one,
+// the same one again for the same id) and punches to the player's addresses, as after a reply code. The player
+// punches to the host's addresses once it has its number. The long invite and reply codes still work (the host's
+// window shows the long one under "Manual codes"), for when the mailbox can't be reached.
+//
 // Codes: bytes in Crockford base 32 (no I, L, O, U; those typed by mistake are read as 1, 1, 0, V), in groups of 5
 // with dashes; the last byte is a check, so a mistyped code is caught. Nothing from the game is in them.
 #define PK_PUNCH 10
@@ -24,6 +33,11 @@ static BOOL CALLBACK find_game_window(HWND w, LPARAM lp);
 #define CODE_INVITE 0xA1
 #define CODE_REPLY  0xB1
 #define CODE_MAX_LAN 3
+#define CODE_SHORT  0xC1
+#define SECRET_N 10
+#define NOTE_HOST 'H'
+#define NOTE_JOIN 'J'
+#define NOTE_SEAT 'A'
 
 static const char B32[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -46,6 +60,18 @@ static DWORD g_paste_err_at;
 static char g_code_dir[MAX_PATH];
 static char g_my_code[96];            // host: the invite; guest: the reply ("" until STUN is done)
 static int g_code_written;
+static int g_short;                   // short invite code + mailbox (Phase 5)
+static uint8_t g_secret[SECRET_N];
+static char g_long_code[96];          // host: the Phase 4 invite, for "Manual codes"
+static int g_seat_ready = 1;          // guest: 0 until the host gave us a player number (short codes)
+static int g_seat_given = -1;         // guest: the number the host gave (-1 none yet)
+static int g_want_seat;               // guest: MP3NET_SEAT if set, else 0 (any)
+static uint8_t g_gid[8];              // guest: our id in the mailbox (the same after a restart)
+static int g_have_host_note, g_mb_full;
+static DWORD g_note_at;               // last HOST (host) / JOIN (guest) note posted
+static uint8_t g_seat_gid[MAX_SEATS][8];
+static int g_seat_taken[MAX_SEATS];
+static DWORD g_seat_note_at[MAX_SEATS];
 
 // ---- codes ----
 static uint8_t code_check(const uint8_t* b, int n) {
@@ -186,6 +212,48 @@ static struct sockaddr_in ep_addr(uint32_t ip, uint16_t port) {
     return a;
 }
 
+#include "mailbox.c"  // the encrypted mailbox (Phase 5)
+
+static void make_short(char* out, size_t cap) {
+    uint8_t b[16];
+    b[0] = CODE_SHORT;
+    memcpy(b + 1, g_secret, SECRET_N);
+    b[1 + SECRET_N] = code_check(b, 1 + SECRET_N);
+    code_enc(b, 2 + SECRET_N, out, cap);
+}
+static int read_short(const char* s, uint8_t* secret) {  // 1 = a short invite code
+    uint8_t b[64];
+    int n = code_dec(s, b, sizeof b);
+    if (n != 2 + SECRET_N || b[0] != CODE_SHORT || code_check(b, n - 1) != b[n - 1]) return 0;
+    memcpy(secret, b + 1, SECRET_N);
+    return 1;
+}
+static uint64_t secret_key(void) {  // the match key (in every game packet), from the secret
+    uint8_t buf[32], h[32];
+    uint64_t k;
+    memcpy(buf, g_secret, SECRET_N);
+    memcpy(buf + SECRET_N, "mp3o-key", 8);
+    sha_mem(buf, SECRET_N + 8, h);
+    memcpy(&k, h, 8);
+    return k;
+}
+static void note_post(uint8_t type, const uint8_t* body, int n) {
+    uint8_t b[MB_NOTE_MAX];
+    b[0] = 'M', b[1] = '3', b[2] = 1, b[3] = type;
+    memcpy(b + 4, body, (size_t)n);
+    mb_post(b, 4 + n);
+}
+// The log was opened under the number the player started with; the host gave another: rename it.
+static void report_reseat(int old) {
+    char a[MAX_PATH], b[MAX_PATH];
+    if (!g_report || old == g_seat) return;
+    fclose(g_report);
+    snprintf(a, sizeof a, "%s\\autopsy-seat%d.txt", g_dir, old);
+    snprintf(b, sizeof b, "%s\\autopsy-seat%d.txt", g_dir, g_seat);
+    MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING);
+    g_report = fopen(b, "a");
+}
+
 // ---- our own home-network addresses: the one the internet route uses first, then the PC's others ----
 static void find_lan(void) {
     struct sockaddr_in me, to;
@@ -287,6 +355,8 @@ static HWND g_cw, g_cw_code, g_cw_paste, g_cw_status;
 static CRITICAL_SECTION g_cw_lock;
 static char g_cw_code_text[96], g_cw_status_text[512], g_cw_pasted[MAX_SEATS * 2][96];
 static int g_cw_npasted;
+static int g_cw_manual;  // host, short codes: "Manual codes" clicked (show the long invite code and the paste box)
+static HWND g_cw_manual_btn, g_cw_note, g_cw_paste_label, g_cw_add;
 #define WM_CW_UPDATE (WM_APP + 2)
 
 static void cw_copy(HWND w) {
@@ -295,6 +365,7 @@ static void cw_copy(HWND w) {
     EnterCriticalSection(&g_cw_lock);
     memcpy(t, g_cw_code_text, sizeof t);
     LeaveCriticalSection(&g_cw_lock);
+    if (g_cw_manual && t[0]) snprintf(t, sizeof t, "%s", g_long_code);
     if (!t[0] || !OpenClipboard(w)) return;
     EmptyClipboard();
     if ((g = GlobalAlloc(GMEM_MOVEABLE, strlen(t) + 1))) {
@@ -307,6 +378,16 @@ static void cw_copy(HWND w) {
 static LRESULT CALLBACK cw_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_COMMAND && LOWORD(wp) == 1) {
         cw_copy(w);
+        return 0;
+    }
+    if (msg == WM_COMMAND && LOWORD(wp) == 3) {  // Manual codes (short codes only)
+        g_cw_manual = 1;
+        ShowWindow(g_cw_manual_btn, SW_HIDE);
+        ShowWindow(g_cw_note, SW_HIDE);
+        ShowWindow(g_cw_paste_label, SW_SHOW);
+        ShowWindow(g_cw_paste, SW_SHOW);
+        ShowWindow(g_cw_add, SW_SHOW);
+        PostMessageA(w, WM_CW_UPDATE, 0, 0);
         return 0;
     }
     if (msg == WM_COMMAND && LOWORD(wp) == 2 && g_cw_paste) {  // Add
@@ -328,6 +409,7 @@ static LRESULT CALLBACK cw_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(w);
             return 0;
         }
+        if (g_cw_manual && code[0]) snprintf(code, sizeof code, "%s", g_long_code);
         SetWindowTextA(g_cw_code, code[0] ? code : "(finding your internet address ...)");
         SetWindowTextA(g_cw_status, status);
         return 0;
@@ -375,13 +457,27 @@ static DWORD WINAPI cw_thread(LPVOID arg) {
     CW_CHILD("BUTTON", "Copy", BS_PUSHBUTTON, 604, y, 90, 30, 1, font);
     y += 44;
     if (host) {
+        if (g_short) {  // short codes: the paste box (manual reply codes) stays hidden until "Manual codes" is clicked
+            CW_CHILD("BUTTON", "Manual codes", BS_PUSHBUTTON, 14, y, 150, 30, 3, font);
+            g_cw_manual_btn = c;
+            CW_CHILD("STATIC", "(only if a player can't join: shows a longer code for them)", 0, 176, y + 5, 510, 22, 0,
+                     font);
+            g_cw_note = c;
+        }
         CW_CHILD("STATIC", "Paste a player's REPLY code here, then click Add (once per player):", 0, 14, y, 680, 22, 0,
                  font);
+        g_cw_paste_label = c;
         y += 26;
         CW_CHILD("EDIT", "", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 14, y, 580, 30, 0, mono);
         g_cw_paste = c;
         CW_CHILD("BUTTON", "Add", BS_DEFPUSHBUTTON, 604, y, 90, 30, 2, font);
+        g_cw_add = c;
         y += 44;
+        if (g_short) {
+            ShowWindow(g_cw_paste_label, SW_HIDE);
+            ShowWindow(g_cw_paste, SW_HIDE);
+            ShowWindow(g_cw_add, SW_HIDE);
+        }
     }
     CW_CHILD("STATIC", "", 0, 14, y, 680, h - y - 50, 0, font);
     g_cw_status = c;
@@ -436,6 +532,11 @@ static void punch_host_setup(void) {
     g_codes = 1;
     BCryptGenRandom(NULL, (PUCHAR)&g_key, sizeof g_key, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     GetEnvironmentVariableA("MP3NET_CODE_DIR", g_code_dir, sizeof g_code_dir);
+    BCryptGenRandom(NULL, g_secret, SECRET_N, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (mb_start(g_secret, SECRET_N)) {  // short codes: the key comes from the secret
+        g_short = 1;
+        g_key = secret_key();
+    }
 }
 // Guest: MP3NET_JOIN holds an invite code (or @file, tests). 1 = it does (g_peer[0], seats and key are set).
 static int punch_guest_setup(const char* join) {
@@ -456,6 +557,18 @@ static int punch_guest_setup(const char* join) {
             }
             if (!text[0]) Sleep(100);
         }
+    }
+    if (read_short(text, g_secret)) {  // Phase 5: the rest comes through the mailbox
+        char t[8];
+        g_codes = 1;
+        g_short = 1;
+        g_key = secret_key();
+        g_want_seat = GetEnvironmentVariableA("MP3NET_SEAT", t, sizeof t) ? atoi(t) : 0;
+        g_seat_ready = 0;
+        g_peer_known[0] = 0;
+        if (!mb_start(g_secret, SECRET_N)) say("network: a short invite code needs the mailbox, but it is turned off\n");
+        snprintf(g_join_text, sizeof g_join_text, "the host");
+        return 1;
     }
     if (strchr(text, '.') || !read_invite(text, &e, &seats, &key)) return 0;
     g_codes = 1;
@@ -494,10 +607,32 @@ static void punch_start(void) {
     if (!g_codes) return;
     find_lan();
     stun_begin();
-    cw_set("", g_net == 1 ? "Finding this PC's internet address ..." : "Finding this PC's internet address ...");
+    if (g_short && g_net == 2) {  // our id in the mailbox: the same each time this game copy joins this match
+        uint8_t buf[SECRET_N + 2 * MAX_PATH + 64], h[32];
+        char pc[64] = "";
+        DWORD pn = sizeof pc;
+        size_t k = SECRET_N, dl = wcslen(g_data_dir) * 2;
+        memcpy(buf, g_secret, SECRET_N);
+        memcpy(buf + k, g_data_dir, dl), k += dl;
+        GetComputerNameA(pc, &pn);
+        memcpy(buf + k, pc, strlen(pc)), k += strlen(pc);
+        sha_mem(buf, k, h);
+        memcpy(g_gid, h, 8);
+    }
+    if (!(g_short && g_net == 2)) cw_set("", "Finding this PC's internet address ...");  // (short: no window)
 }
 static void punch_stop(void) {
-    if (g_codes) cw_set("", "");
+    if (g_codes && !(g_short && g_net == 2)) cw_set("", "");
+    mb_stop();
+}
+// What a short-code player is waiting for (the "waiting" box over the game).
+static const char* punch_guest_status(void) {
+    if (g_mb_full) return "The host's game is full (all player numbers are taken).";
+    if (!g_mb_connected && g_mb_failures >= 3)
+        return "Can't reach the mailbox (check your internet). If it keeps failing, ask the host for the manual "
+               "codes (Manual codes in their codes window).";
+    if (!g_have_host_note) return "Joining the host's game: looking for it ...";
+    return "Joining the host's game: waiting for a player number from the host ...";
 }
 
 // A packet that isn't a normal game packet (STUN), or a PK_PUNCH: handled here. 1 = done with it.
@@ -547,15 +682,110 @@ static void punch_tick(DWORD now, const uint32_t* got) {
     }
     if (g_stun_done && !g_my_code[0]) {
         if (g_net == 1) {
-            make_invite(g_my_code, sizeof g_my_code);
-            say("network: invite code %s\n", g_my_code);
+            make_invite(g_short ? g_long_code : g_my_code, sizeof g_my_code);
+            if (g_short) {
+                make_short(g_my_code, sizeof g_my_code);
+                say("network: invite code %s (mailbox %hs; manual code %s)\n", g_my_code, g_mb_topic, g_long_code);
+            } else {
+                say("network: invite code %s\n", g_my_code);
+            }
             code_file_write("invite.txt", g_my_code);
+            if (g_short) code_file_write("invite-manual.txt", g_long_code);  // (tests: np_test --manual-codes)
+        } else if (g_short) {
+            // (no reply code: the JOIN note carries our addresses)
         } else {
             char name[32];
             make_reply(g_my_code, sizeof g_my_code);
             say("network: reply code %s\n", g_my_code);
             snprintf(name, sizeof name, "reply-%d.txt", g_seat);
             code_file_write(name, g_my_code);
+        }
+    }
+    if (g_short && g_stun_done && g_net == 1) {  // ---- mailbox, host ----
+        uint8_t b[MB_NOTE_MAX], body[64];
+        int n;
+        if (!g_note_at || now - g_note_at >= 60000) {  // our HOST note (again now and then: a lost post)
+            body[0] = (uint8_t)g_seats;
+            n = 1 + eps_put(body + 1, &g_me);
+            note_post(NOTE_HOST, body, n);
+            g_note_at = now;
+        }
+        while ((n = mb_take(b)) > 0) {
+            Eps e;
+            int s = -1;
+            if (n < 13 || b[0] != 'M' || b[1] != '3' || b[3] != NOTE_JOIN || eps_get(b + 13, n - 13, &e) < 0) continue;
+            for (int i = 1; i < g_seats; i++)  // the same player again (e.g. back after getting our mods)
+                if (g_seat_taken[i] && !memcmp(g_seat_gid[i], b + 4, 8)) s = i;
+            if (s < 0 && b[12] >= 1 && b[12] < g_seats && !g_seat_taken[b[12]]) s = b[12];
+            for (int i = 1; i < g_seats && s < 0; i++)
+                if (!g_seat_taken[i]) s = i;
+            memcpy(body, b + 4, 8);
+            body[8] = s < 0 ? 0xFF : (uint8_t)s;
+            if (s < 0) {
+                note_post(NOTE_SEAT, body, 9);
+                continue;
+            }
+            if (!g_seat_taken[s]) say("network: player %d joined through the mailbox\n", s + 1);
+            g_seat_taken[s] = 1;
+            memcpy(g_seat_gid[s], b + 4, 8);
+            g_guest_eps[s] = e;
+            g_guest_has_reply[s] = 1;
+            if (!g_seat_note_at[s] || now - g_seat_note_at[s] >= 1500) {
+                note_post(NOTE_SEAT, body, 9);
+                g_seat_note_at[s] = now;
+            }
+        }
+    }
+    if (g_short && g_net == 2) {  // ---- mailbox, player ----
+        uint8_t b[MB_NOTE_MAX], body[64];
+        int n;
+        if (g_stun_done && g_seat_given < 0 && !g_mb_full && (!g_note_at || now - g_note_at >= 8000)) {
+            memcpy(body, g_gid, 8);
+            body[8] = (uint8_t)g_want_seat;
+            n = 9 + eps_put(body + 9, &g_me);
+            note_post(NOTE_JOIN, body, n);
+            g_note_at = now;
+        }
+        while ((n = mb_take(b)) > 0) {
+            if (n < 4 || b[0] != 'M' || b[1] != '3') continue;
+            if (b[3] == NOTE_HOST && n >= 5 && !g_have_host_note) {
+                Eps e;
+                if (eps_get(b + 5, n - 5, &e) < 0 || b[4] < 2 || b[4] > MAX_SEATS) continue;
+                g_host_eps = e;
+                g_seats = b[4];
+                g_peer[0] = e.pub.ip ? ep_addr(e.pub.ip, e.pub.port) : ep_addr(e.lan[0], e.lan_port);
+                g_peer_known[0] = 1;
+                g_have_host_note = 1;
+                {
+                    char t[32], c8[8];
+                    ep_text(&e.pub, t, sizeof t);
+                    say("network: the host's note: at %s (internet)", e.pub.ip ? t : "(unknown)");
+                    for (int i = 0; i < e.nlan; i++) {
+                        Ep l = {e.lan[i], e.lan_port};
+                        ep_text(&l, t, sizeof t);
+                        say(", %s (home)", t);
+                    }
+                    say("; %d players\n", g_seats);
+                    if (GetEnvironmentVariableA("MP3NET_CODES_NO_LAN", c8, sizeof c8) && atoi(c8) && e.pub.ip) {
+                        g_host_eps.nlan = 0;
+                        say("network: MP3NET_CODES_NO_LAN: trying only the host's internet address (test)\n");
+                    }
+                }
+            } else if (b[3] == NOTE_SEAT && n >= 13 && !memcmp(b + 4, g_gid, 8) && g_seat_given < 0) {
+                if (b[12] == 0xFF) {
+                    if (!g_mb_full) say("network: the host's game is full\n");
+                    g_mb_full = 1;
+                    continue;
+                }
+                g_seat_given = b[12];
+            }
+        }
+        if (!g_seat_ready && g_have_host_note && g_seat_given >= 1 && g_seat_given < g_seats) {
+            int old = g_seat;
+            g_seat = g_seat_given;
+            report_reseat(old);
+            g_seat_ready = 1;
+            say("network: the host made this PC player %d of %d\n", g_seat + 1, g_seats);
         }
     }
     if (g_net == 1) {
@@ -593,6 +823,7 @@ static void punch_tick(DWORD now, const uint32_t* got) {
             if (!g_guest_has_reply[s]) say("network: got player %d's reply code\n", s + 1);
             g_guest_eps[s] = e;
             g_guest_has_reply[s] = 1;
+            g_seat_taken[s] = 1;  // (a manual player: the mailbox gives this number to nobody else)
         }
         // punch to every player whose reply we have, all through the wait (one that restarts after getting our mods
         // comes back on the same port and needs the path kept open)
@@ -610,11 +841,19 @@ static void punch_tick(DWORD now, const uint32_t* got) {
             char line[96];
             snprintf(line, sizeof line, "Player %d: %s\n", s + 1,
                      got[s] ? "connected"
-                     : g_guest_has_reply[s] ? "reply code added, connecting ..."
+                     : g_guest_has_reply[s] ? (g_short ? "joining ..." : "reply code added, connecting ...")
+                     : g_short && !g_cw_manual ? "waiting for them (they paste your code and click Start)"
                                             : "waiting for their reply code");
             strncat(status, line, sizeof status - strlen(status) - 1);
         }
         cw_set(g_my_code, status);
+    } else if (g_short) {
+        if (g_seat_ready && !g_peer_locked && now - g_punch_last >= 50) {  // every address of the host
+            const Eps* e = &g_host_eps;
+            punch_send(e->pub.ip, e->pub.port, (uint32_t)g_seat);
+            for (int i = 0; i < e->nlan; i++) punch_send(e->lan[i], e->lan_port, (uint32_t)g_seat);
+            g_punch_last = now;
+        }
     } else {
         if (!g_peer_locked && now - g_punch_last >= 50) {  // every address of the host, until one answers
             const Eps* e = &g_host_eps;

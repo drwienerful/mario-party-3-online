@@ -1030,7 +1030,9 @@ static void net_handshake(void) {
             } else if (g_net == 1) {
                 snprintf(text, sizeof text, "Waiting for players to join: %d of %d here ...  %lu s", here, g_seats,
                          (unsigned long)((now - t0) / 1000));
-            } else if (g_codes && !heard_any) {
+            } else if (g_net == 2 && g_short && !g_seat_ready) {
+                snprintf(text, sizeof text, "%s  %lu s", punch_guest_status(), (unsigned long)((now - t0) / 1000));
+            } else if (g_codes && !g_short && !heard_any) {
                 snprintf(text, sizeof text, "Connecting to the host: send the host your reply code (in the codes "
                                             "window) ...  %lu s", (unsigned long)((now - t0) / 1000));
             } else if (!heard_any && now - t0 >= 5000) {
@@ -1063,7 +1065,7 @@ static void net_handshake(void) {
                     g_delay_auto ? ", picked from the worst ping" : ", as set");
             }
             if (start && (all_acked || now - decided_at > 3000)) break;  // the rest hear it in the frame packets
-        } else {
+        } else if (g_seat_ready) {  // (short codes: once the host gave us a player number)
             if (start) {
                 NetHead h;
                 g_delay = start - 1;
@@ -1205,7 +1207,8 @@ static void net_setup(void) {
                 me.sin_port = 0;
                 bind(g_sock, (struct sockaddr*)&me, sizeof me);
             }
-            say("network: joining with an invite code as seat %d of %d\n", g_seat, g_seats);
+            if (g_short) say("network: joining with a short invite code (the host gives the player number)\n");
+            else say("network: joining with an invite code as seat %d of %d\n", g_seat, g_seats);
             goto joined;
         }
         colon = strrchr(buf, ':');

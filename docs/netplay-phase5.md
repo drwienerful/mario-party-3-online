@@ -51,6 +51,15 @@ on numbers first. The launcher's Join side becomes: paste the code, click Start.
 If both routes fail (rare: some strict work or school networks), the launcher's **Advanced** button still offers
 the Phase 4 way (long invite code with addresses, reply codes). Direct connect with a forwarded port stays too.
 
+## Status
+
+- 2026-12-04: choices made (all three recommended: ntfy.sh, automatic player numbers, UPnP with the mailbox as
+  backup). **Step 1 done**: the netplay DLL has the mailbox, short codes (e.g. `R5ACH-R87RX-3EC1Z-YRYB0`) and
+  automatic player numbers. Tested on this PC: 2 players, 4 players (one asking for a number, a third of the notes
+  lost on purpose), 3 players with one getting the host's mods and restarting (same number back), the real ntfy.sh,
+  mailbox off (Phase 4 codes) and the "Manual codes" fallback. The launcher still has the old Join screen until
+  step 3.
+
 ## Steps (check in after each)
 
 1. **The mailbox (route 2) and short codes.** In the netplay DLL: post and read encrypted notes, short invite

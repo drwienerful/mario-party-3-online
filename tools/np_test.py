@@ -32,9 +32,18 @@ transatlantic, hell: lag each way, jitter, loss, reordering, duplicates; fixed s
 real milliseconds, so use normal speed (no --speed) to see what players would feel. The report adds the relay's
 packet counts and each seat's time spent waiting.
 --codes: with --net, the players join with invite / reply codes (Phase 4: MP3NET_CODES on the host, the codes
-swapped through files in OUT\codes, MP3NET_CODE_DIR), the host listening on all addresses.
+swapped through files in OUT/codes, MP3NET_CODE_DIR), the host listening on all addresses. Phase 5: the invite is
+the short code and the rest goes through the mailbox (--mailbox local = tools/fake_ntfy.py on this PC, the default;
+ntfy = the real ntfy.sh; off = the Phase 4 long codes; or a server address. --mailbox-drop N: the local mailbox
+loses every Nth note).
+--manual-codes: with --codes, the host uses the short code + mailbox but the players join with its long manual code
+(the "Manual codes" fallback) and reply codes.
+--auto-seats: with --codes, the players don't pick their numbers: the host gives them in join order (--seat-want
+COPY:N: that copy asks for seat N, 1-3 = player 2-4). The report says which player each copy became; seatN = player N+1.
 --outage S:MS: with --chaos, cut the connection for MS milliseconds, S seconds after the copies start.
 --drop SEAT:S: that copy's game is closed after S seconds (its watch.py runs S seconds), as if the player left.
+--rejoin SEAT:S: that copy's game closes after S seconds and starts again 3 s later (its usual mods: e.g. after
+getting the host's mods with --seat-mods and --auto-accept 1); its second game's output is seatN, the first's seatNfirst.
 --window SEAT:WxH: that copy's game window is W x H (default 640x480 for all), e.g. 1:854x480 for a 16:9 window
 (the test copies' Aspect Ratio is Expand, so the picture takes the window's shape).
 --give-up SECS: with --net, how long a copy waits for a missing player before the match ends (MP3NET_GIVE_UP;
@@ -129,6 +138,7 @@ def main():
     net_port = 27000 + os.getpid() % 1000
     net_key = '%016x' % random.getrandbits(64)
     procs = []
+    rejoins = []  # --rejoin: (when, copy, watch.py command, env)
     join_port = net_port
     chaos = None
     if '--chaos' in args:  # the lag box: guests -> relay -> host (one relay socket per guest, like a router)
@@ -145,8 +155,22 @@ def main():
             time.sleep(0.1)
         chaos_info = json.load(open(info))
         join_port = chaos_info['listen']
+    # The mailbox for short codes (Phase 5): local = tools/fake_ntfy.py on this PC (default: saves ntfy.sh's daily
+    # limits), ntfy = the real https://ntfy.sh, off = none (long codes), or a server's address.
+    mailbox = args[args.index('--mailbox') + 1] if '--mailbox' in args else 'local'
+    mailbox_proc = None
+    if mailbox == 'local' and '--codes' in args:
+        mport = 8790 + os.getpid() % 100
+        mailbox_proc = subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'fake_ntfy.py'), str(mport), '--log',
+                                         os.path.join(out, 'mailbox.log')] +
+                                        (['--drop', args[args.index('--mailbox-drop') + 1]] if '--mailbox-drop' in args
+                                         else []), stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        mailbox = 'http://127.0.0.1:%d' % mport
+        time.sleep(0.5)
+    elif mailbox == 'ntfy':
+        mailbox = 'https://ntfy.sh'
     if '--replay' in args:
-        rec = os.path.abspath(args[args.index('--replay') + 1])
+        rec =os.path.abspath(args[args.index('--replay') + 1])
         d = os.path.join(out, 'replay')
         os.makedirs(d, exist_ok=True)
         env = dict(os.environ, MP3NET_REPLAY=rec, MP3NET_LOG=os.path.abspath(d))
@@ -222,9 +246,16 @@ def main():
                 if s == 0:
                     env.update(MP3NET_HOST=str(net_port), MP3NET_CODES='1')
                 else:
-                    env['MP3NET_JOIN'] = '@' + os.path.join(codes, 'invite.txt')
+                    env['MP3NET_JOIN'] = '@' + os.path.join(codes, 'invite-manual.txt' if '--manual-codes' in args
+                                                            else 'invite.txt')
                     if '--codes-no-lan' in args:  # only the host's internet address (needs the router to loop back)
                         env['MP3NET_CODES_NO_LAN'] = '1'
+                    if '--auto-seats' in args:  # short codes: the host gives the numbers (asked-for ones: --seat-want)
+                        del env['MP3NET_SEAT']
+                        for ss, v in per_seat('--seat-want'):
+                            if ss == s:
+                                env['MP3NET_SEAT'] = v
+                env['MP3NET_MAILBOX'] = mailbox
             elif s == 0:
                 env.update(MP3NET_HOST=str(net_port), MP3NET_BIND='127.0.0.1')
             else:
@@ -268,6 +299,12 @@ def main():
                 if off:
                     seat_mods += ['--off', ','.join(off)]
                 say('seat %d: mods %s' % (s, v))
+        for ss, v in per_seat('--rejoin'):  # this copy closes after V s, then starts again (its usual mods)
+            if ss == s:
+                run_secs = v
+                rejoins.append((time.time() + float(v) + 3, s, [sys.executable, '-I', os.path.join(HERE, 'watch.py'),
+                                str(max(30, int(float(secs) - float(v) - 3))), '--every', every, '--game-dir', c,
+                                '--out', d + 'r'] + mods + size, dict(env)))
         procs.append(subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'watch.py'), run_secs, '--every', every,
                                        '--game-dir', c, '--out', d] + seat_mods + size,
                                       env=env, stdout=log, stderr=subprocess.STDOUT))
@@ -282,8 +319,37 @@ def main():
         subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(chaos_info['rpc']), 'disconnect',
                         json.dumps({'duration_ms': int(ms)})], capture_output=True)
         say('outage: connection cut for %s ms' % ms)
+    for at, s, cmd, env in sorted(rejoins):  # (after the copy's first game closed)
+        procs[s].wait()
+        time.sleep(max(0.0, at - time.time()))
+        say('copy %s starts its game again' % chr(65 + s))
+        procs.append(subprocess.Popen(cmd, env=env, stdout=open(os.path.join(out, 'seat%dr.log' % s), 'w'),
+                                      stderr=subprocess.STDOUT))
     for p in procs:
         p.wait()
+    for _, s, _, _ in rejoins:  # the second game's folder becomes the copy's (the first: seatNfirst)
+        os.rename(os.path.join(out, 'seat%d' % s), os.path.join(out, 'seat%dfirst' % s))
+        os.rename(os.path.join(out, 'seat%dr' % s), os.path.join(out, 'seat%d' % s))
+    if mailbox_proc:
+        mailbox_proc.kill()
+    if '--auto-seats' in args:  # which player each copy became; the out folders renamed to match (seatN = player N+1)
+        got = {}
+        for s in range(seats):
+            found = glob.glob(os.path.join(out, 'seat%d' % s, 'autopsy-seat*.txt'))
+            n = int(re.search(r'autopsy-seat(\d+)', found[0]).group(1)) if len(found) == 1 else -1
+            say('copy %s became player %s%s' % (chr(65 + s), n + 1 if n >= 0 else '?',
+                                                 '' if len(found) == 1 else ' (%d reports)' % len(found)))
+            got[s] = n
+        if sorted(got.values()) != list(range(seats)):
+            say('FAIL: the player numbers given out are not 1 to %d once each' % seats)
+        elif any(n != s for s, n in got.items()):
+            for s in range(seats):
+                os.rename(os.path.join(out, 'seat%d' % s), os.path.join(out, 'tmp%d' % s))
+            for s, n in got.items():
+                os.rename(os.path.join(out, 'tmp%d' % s), os.path.join(out, 'seat%d' % n))
+            copies = [copies[[s for s in got if got[s] == n][0]] for n in range(seats)]
+            own_save = [own_save[[s for s in got if got[s] == n][0]] for n in range(seats)]
+            save_before = [save_before[[s for s in got if got[s] == n][0]] for n in range(seats)]
     if chaos:
         r = subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(chaos_info['rpc']), 'stats'],
                            capture_output=True, text=True)
