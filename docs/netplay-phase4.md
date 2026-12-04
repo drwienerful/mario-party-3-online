@@ -60,7 +60,10 @@ without the .bat) and, if needed, a run with the new memory-save-on-close.
   launcher copies made their online copies from the normal game, joined by code, and a guest missing a mod got it,
   closed, had it put in place by the launcher and rejoined with Start; 0 differences; the normal game's mods and mod
   list unchanged. For players: tools/np_launcher_pack.py makes "Mario Party 3 Online.zip" (the .exe + Read me.txt,
-  0.1 MB). Waiting on the real test with the friend.
+  0.1 MB).
+- Step 2 friend test PASSED 2026-12-03: "no issues whatsoever". Over the internet, about 4 minutes, less waiting
+  than before. One 4-frame blip during the board loading step (a few colour values of something being drawn),
+  which matched again by itself; to look into later. Next: step 3, a test with 3-4 players.
 
 ## Step 2 design (2026-12-03)
 
