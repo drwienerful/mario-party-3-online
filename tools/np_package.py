@@ -25,7 +25,7 @@ PROGRAM = ['MarioParty3Recompiled.exe', 'SDL2.dll', 'dxcompiler.dll', 'dxil.dll'
            'LICENSE']
 SETTINGS = ['controls.json', 'general.json', 'graphics.json', 'sound.json']  # NOT the stored ROM copy
 SETTING_DIRS = ['saves', 'mod_config']
-PORT = 27015
+PORT = 27016  # Phase 4: not the old forwarded 27015, so a test proves the punch works without it
 
 HOST_BAT = r'''@echo off
 rem Mario Party 3 online test: start the game as the HOST (player 1). Made by mp3-mods tools/np_package.py.
@@ -40,29 +40,20 @@ rem (Answers already set beforehand, e.g. by a test, are used as they are.)
 :ask_players
 if not defined PLAYERS set /p "PLAYERS=How many players in total, you included (2, 3 or 4)? "
 if not "%PLAYERS%"=="2" if not "%PLAYERS%"=="3" if not "%PLAYERS%"=="4" (set PLAYERS=& echo  Please type 2, 3 or 4.& goto ask_players)
-:ask_room
-if not defined ROOM set /p "ROOM=Make up a room password (everyone types the same one): "
-if not defined ROOM goto ask_room
 call :logs
+rem (Players join with codes: the game makes a fresh invite code and match password each time.)
 set MP3NET_HOST=@PORT@
 set MP3NET_SEATS=%PLAYERS%
-set MP3NET_KEY=%ROOM%
-echo.
-echo  =====================================================================
-echo   YOUR ADDRESS - tell it to the other players:
-echo.
-echo   On the same home network:
-powershell -NoProfile -Command "$a = Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.PrefixOrigin -eq 'Dhcp' -or $_.PrefixOrigin -eq 'Manual' } | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }; if ($a) { $a | ForEach-Object { '      ' + $_.IPAddress + '    (' + $_.InterfaceAlias + ')' } } else { '      (none found: is this PC connected to a network?)' }"
-echo.
-echo   Over the internet: search "what is my ip" in a browser on this PC,
-echo   and forward UDP port @PORT@ to this PC in your router first.
-echo  =====================================================================
+set MP3NET_CODES=1
 echo.
 echo  If Windows asks whether to allow the game on networks: allow it (Private networks).
-echo  Starting the game. Press Start in its menu; it waits there until everyone has joined.
+echo  Starting the game. Press Start in its menu. A window "codes" then opens:
+echo    1. Click Copy and paste your INVITE code to the other players (any chat).
+echo    2. Each player sends you back a REPLY code: paste each one in and click Add.
+echo  The game starts on every PC once everyone is in.
 start "" MarioParty3Recompiled.exe %MP3_EXTRA%
-rem (This window stays open so the address can still be read; a test run, MP3_EXTRA set, doesn't wait.)
-if not defined MP3_EXTRA (echo. & echo  You can close this window once everyone has joined. & pause >nul)
+rem (This window stays open so the steps can still be read; a test run, MP3_EXTRA set, doesn't wait.)
+if not defined MP3_EXTRA (echo. & echo  You can close this window. & pause >nul)
 exit /b
 
 :logs
@@ -89,7 +80,8 @@ rem Last time's answers (netplay-files\last-join.txt), e.g. when starting again 
 if defined HOSTADDR goto ask_host
 if not exist "netplay-files\last-join.txt" goto ask_host
 (set /p LAST_HOST=& set /p LAST_PLAYERS=& set /p LAST_PLAYER=& set /p LAST_ROOM=) < "netplay-files\last-join.txt"
-echo  Last time you joined %LAST_HOST% as player %LAST_PLAYER% of %LAST_PLAYERS%.
+if "%LAST_PLAYERS%"=="code" (echo  Last time you joined with an invite code, as player %LAST_PLAYER%.) else (echo  Last time you joined %LAST_HOST% as player %LAST_PLAYER% of %LAST_PLAYERS%.)
+echo  (Same game = the host's game is still open, e.g. you're back after getting the host's mods.)
 set SAME=
 set /p "SAME=Join the same game again? Press Enter for yes, or type N and Enter to answer again: "
 if /i "%SAME%"=="n" goto ask_host
@@ -98,19 +90,23 @@ set PLAYERS=%LAST_PLAYERS%
 set PLAYER=%LAST_PLAYER%
 set ROOM=%LAST_ROOM%
 :ask_host
-if not defined HOSTADDR set /p "HOSTADDR=The host's address (for example 192.168.1.20): "
+if not defined HOSTADDR set /p "HOSTADDR=Paste the host's INVITE code (right-click or Ctrl+V), then Enter: "
 if not defined HOSTADDR goto ask_host
 set "HOSTADDR=%HOSTADDR: =%"
-rem (four numbers with dots, or a name, and maybe :port; e.g. an address typed twice is caught here)
-powershell -NoProfile -Command "if ($env:HOSTADDR -match '^((25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}|[A-Za-z][A-Za-z0-9.-]*)(:\d{1,5})?$') { exit 0 } else { exit 1 }" || (echo  "%HOSTADDR%" isn't an address. Type it again, like 192.168.1.20 or 203.0.113.5.& set HOSTADDR=& goto ask_host)
+rem (An invite code: letters, digits and dashes. The old way, an address, still works: then the questions below.)
+powershell -NoProfile -Command "if ($env:HOSTADDR -match '^[0-9A-Za-z]{5}(-[0-9A-Za-z]{1,5}){4,}$') { exit 0 } else { exit 1 }" && (set PLAYERS=code& set ROOM=-& goto ask_player)
+powershell -NoProfile -Command "if ($env:HOSTADDR -match '^((25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}|[A-Za-z][A-Za-z0-9.-]*)(:\d{1,5})?$') { exit 0 } else { exit 1 }" || (echo  That isn't an invite code. Copy it again: the whole line, like ABCDE-12345-...& set HOSTADDR=& goto ask_host)
 :ask_players
 if not defined PLAYERS set /p "PLAYERS=How many players in total (the same number the host typed)? "
 if not "%PLAYERS%"=="2" if not "%PLAYERS%"=="3" if not "%PLAYERS%"=="4" (set PLAYERS=& echo  Please type 2, 3 or 4.& goto ask_players)
 :ask_player
-if not defined PLAYER set /p "PLAYER=Which player are you (2 up to %PLAYERS%; everyone different)? "
+set MAXP=%PLAYERS%
+if "%PLAYERS%"=="code" set MAXP=4
+if not defined PLAYER set /p "PLAYER=Which player are you (2 up to %MAXP%; each player a different number)? "
 set OK=
-for /l %%n in (2,1,%PLAYERS%) do if "%PLAYER%"=="%%n" set OK=1
-if not defined OK (set PLAYER=& echo  Please type a number from 2 to %PLAYERS%.& goto ask_player)
+for /l %%n in (2,1,%MAXP%) do if "%PLAYER%"=="%%n" set OK=1
+if not defined OK (set PLAYER=& echo  Please type a number from 2 to %MAXP%.& goto ask_player)
+if "%PLAYERS%"=="code" goto join_code
 :ask_room
 if not defined ROOM set /p "ROOM=The room password: "
 if not defined ROOM goto ask_room
@@ -125,6 +121,23 @@ set MP3NET_KEY=%ROOM%
 echo.
 echo  Joining %HOSTADDR% as player %PLAYER% of %PLAYERS%.
 echo  Starting the game. Press Start in its menu; it connects to the host from there.
+start "" MarioParty3Recompiled.exe %MP3_EXTRA%
+if not defined MP3_EXTRA (echo. & echo  You can close this window. & pause >nul)
+exit /b
+
+:join_code
+rem (The invite code holds the host's addresses, the number of players and the match password.)
+(echo %HOSTADDR%& echo code& echo %PLAYER%& echo -) > "netplay-files\last-join.txt"
+call :logs
+set MP3NET_JOIN=%HOSTADDR%
+set /a MP3NET_SEAT=%PLAYER%-1
+rem (The same network port each time, so a restart, e.g. after getting the host's mods, can keep the same reply code.)
+set /a MP3NET_LOCAL_PORT=@PORT@+10+%PLAYER%
+echo.
+echo  If Windows asks whether to allow the game on networks: allow it (Private networks).
+echo  Starting the game as player %PLAYER%. Press Start in its menu. A window "codes" then opens:
+echo    click Copy and send your REPLY code back to the host (same chat).
+echo  The game starts on every PC once the host has pasted everyone's reply code.
 start "" MarioParty3Recompiled.exe %MP3_EXTRA%
 if not defined MP3_EXTRA (echo. & echo  You can close this window. & pause >nul)
 exit /b
@@ -176,11 +189,13 @@ you start it on a PC, the game asks for your own Mario Party 3 ROM file (the sam
    Mod test (Phase 3 step 4): the HOST only also double-clicks "Step 4 - host only - add a test mod.bat" once. The
    others don't: their game will offer to get that mod from the host.
 3. Each player plugs in one controller (it plays as their player) and checks it works in the game's own menu.
-4. The host double-clicks "Host a game.bat", answers its questions (number of players, a room password) and tells
-   the others the address it shows. On the same home network use the "IPv4" address it lists. Over the internet,
-   the host forwards UDP port {port} to their PC in the router and gives their public address instead.
-5. Everyone else double-clicks "Join a game.bat" and types the host's address, their player number (2, 3 or 4,
-   each different), the number of players and the password.
+4. The host double-clicks "Host a game.bat", types the number of players and presses Start in the game's menu.
+   A window "Mario Party 3 online: codes" opens with an INVITE code: click Copy and paste it to the others in any
+   chat (Discord, text message...). No router settings are needed.
+5. Everyone else double-clicks "Join a game.bat", pastes the invite code, types their player number (2, 3 or 4,
+   each different) and presses Start in the game's menu. Their codes window shows a REPLY code: Copy it and send it
+   back to the host. The host pastes each reply code into the box in their codes window and clicks Add.
+   (The old way still works too: the host's address instead of the invite code, with UDP port {port} forwarded.)
 6. Everyone presses Start in the game's menu. A small box says "Waiting for players to join" / "Connecting to the
    host" until everyone is in; then the game starts on every PC at once and a note in the corner shows the input
    delay and the ping.
@@ -190,6 +205,8 @@ you start it on a PC, the game asks for your own Mario Party 3 ROM file (the sam
 What you might see
 - "Waiting for Player N ... s": that player's inputs are late (slow connection or their game froze). After 60 s
   everyone gets "Player N left: the online match has ended" and the game goes on offline.
+- The codes window says "connected" per player once the PCs reach each other. If a player stays "reply code added,
+  connecting ..." for a minute, the networks block it: send the logs from both PCs.
 - Windows asks whether to let the game use networks: allow it (Private networks).
 - A window "get the host's mods?" (Yes/No, players 2-4 only): your game's mods, mod options or
   game settings differ from the host's. Yes = the game downloads the host's mods (checked piece by piece), then a

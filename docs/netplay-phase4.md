@@ -50,7 +50,13 @@ Still open from Phase 3: the Mini-Game House after-minigame screen freezes in on
 the menu never starts). Waiting on the offline check (normal game with Unlock All, then the package's game started
 without the .bat) and, if needed, a run with the new memory-save-on-close.
 
-## Your choices
+## Status
+
+- Step 1 built 2026-12-03. On this PC: two copies joined by code, through the real .bat files, with the mod download
+  and rejoin, and stayed identical. Waiting on the real test with the friend (package port is now 27016, so the
+  old forwarded port 27015 plays no part).
+
+## Your choices (answered 2026-12-03: both recommended)
 
 1. **Where the codes go.** Recommended: **step 1 in the game's own netplay windows, then the launcher (step 2)
    takes them over.** Alternative: straight to the launcher, skipping the in-game version (fewer test rounds for

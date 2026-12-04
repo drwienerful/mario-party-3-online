@@ -619,6 +619,7 @@ static uint32_t percentile90(const uint32_t* v, uint32_t n) {
 static void pop_say(const char* text);
 #include "gameset.c"  // the game set: what must match on every PC (Phase 3)
 #include "modfix.c"   // a guest getting the host's mods (Phase 3 step 3)
+#include "punch.c"    // connecting with invite / reply codes, no port forwarding (Phase 4 step 1)
 
 // A guest's game set, sent while connecting: same as the host's -> 1, different -> 2 (lines say what).
 static int set_check(const GameSet* host, const GameSet* guest, int you, int player, char* problem, size_t cap) {
@@ -737,6 +738,7 @@ static void net_handshake(void) {
         say("network: sending this PC's save to the others (code %s)\n", hx);
     }
     char pkt[2048];
+    punch_start();
     for (;;) {
         fd_set rs;
         struct timeval tv = {0, 5000};
@@ -746,11 +748,13 @@ static void net_handshake(void) {
         FD_ZERO(&rs);
         FD_SET(g_sock, &rs);
         select(0, &rs, NULL, NULL, &tv);
-        while ((n = recvfrom(g_sock, pkt, sizeof pkt, 0, (struct sockaddr*)&from, &fl)) >= (int)sizeof(NetHead)) {
+        while ((n = recvfrom(g_sock, pkt, sizeof pkt, 0, (struct sockaddr*)&from, &fl)) >= 0) {
             NetHead h, r;
             char who[INET_ADDRSTRLEN] = "?";
-            memcpy(&h, pkt, sizeof h);
             fl = sizeof from;
+            if (punch_packet(pkt, n, &from)) continue;  // STUN answers, punch packets (codes)
+            if (n < (int)sizeof h) continue;
+            memcpy(&h, pkt, sizeof h);
             inet_ntop(AF_INET, &from.sin_addr, who, sizeof who);
             if (h.magic != NET_MAGIC) continue;  // not our game's
             heard_any = 1;
@@ -958,6 +962,7 @@ static void net_handshake(void) {
             }
         }
         now = GetTickCount();
+        punch_tick(now, got);
         if (now - t0 >= 1000) {  // the game window stays black meanwhile: say what we're doing
             char text[512];
             int here = 1, differs = -1, silent = -1;
@@ -1006,6 +1011,9 @@ static void net_handshake(void) {
             } else if (g_net == 1) {
                 snprintf(text, sizeof text, "Waiting for players to join: %d of %d here ...  %lu s", here, g_seats,
                          (unsigned long)((now - t0) / 1000));
+            } else if (g_codes && !heard_any) {
+                snprintf(text, sizeof text, "Connecting to the host: send the host your reply code (in the codes "
+                                            "window) ...  %lu s", (unsigned long)((now - t0) / 1000));
             } else if (!heard_any && now - t0 >= 5000) {
                 snprintf(text, sizeof text, "No answer from %s yet ...  %lu s  (check the address; the host's firewall)",
                          g_join_text, (unsigned long)((now - t0) / 1000));
@@ -1118,6 +1126,7 @@ static void net_handshake(void) {
             break;
         }
     }
+    punch_stop();
     pop_say("");
 }
 
@@ -1151,12 +1160,13 @@ static void net_setup(void) {
             g_sock = INVALID_SOCKET;
             return;
         }
-        say("network: hosting on %s:%s, %d seats, input delay %s\n", bind_addr, buf, g_seats,
-            g_delay_auto ? "from the ping" : "as set");
+        punch_host_setup();
+        say("network: hosting on %s:%s, %d seats, input delay %s%s\n", bind_addr, buf, g_seats,
+            g_delay_auto ? "from the ping" : "as set", g_codes ? "; players join with codes" : "");
     } else if (GetEnvironmentVariableA("MP3NET_JOIN", buf, sizeof buf)) {
         struct addrinfo hints, *res = NULL;
         char* colon;
-        {  // spaces typed around the address or the port are not part of it
+        if (buf[0] != '@') {  // spaces typed around the address or the port are not part of it (@file: tests)
             char tmp[256];
             size_t k = 0;
             for (const char* c = buf; *c && k + 1 < sizeof tmp; c++) {
@@ -1165,9 +1175,21 @@ static void net_setup(void) {
             tmp[k] = 0;
             memcpy(buf, tmp, k + 1);
         }
-        colon = strrchr(buf, ':');
         g_net = 2;
         if (g_seat < 1) g_seat = 1;
+        if (punch_guest_setup(buf)) {  // an invite code instead of an address
+            char lp[16];
+            // MP3NET_LOCAL_PORT: the same port each start, so a restart can keep its reply code; else (or if it's
+            // taken) any port
+            if (GetEnvironmentVariableA("MP3NET_LOCAL_PORT", lp, sizeof lp)) me.sin_port = htons((u_short)atoi(lp));
+            if (bind(g_sock, (struct sockaddr*)&me, sizeof me) != 0) {
+                me.sin_port = 0;
+                bind(g_sock, (struct sockaddr*)&me, sizeof me);
+            }
+            say("network: joining with an invite code as seat %d of %d\n", g_seat, g_seats);
+            goto joined;
+        }
+        colon = strrchr(buf, ':');
         if (!colon) return;
         *colon = 0;
         memset(&hints, 0, sizeof hints);
@@ -1184,6 +1206,7 @@ static void net_setup(void) {
         bind(g_sock, (struct sockaddr*)&me, sizeof me);  // any local port
         say("network: joining %s:%s as seat %d of %d\n", buf, colon + 1, g_seat, g_seats);
     }
+joined:
     if (GetEnvironmentVariableA("MP3NET_GIVE_UP", buf, sizeof buf) && atoi(buf) > 0) g_give_up = (DWORD)atoi(buf) * 1000;
     if (GetEnvironmentVariableA("MP3NET_SNAPS", buf, sizeof buf) && atoi(buf) > 0) {
         g_snap_n = (uint32_t)atoi(buf);

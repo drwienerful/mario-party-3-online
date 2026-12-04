@@ -31,6 +31,8 @@ D:/Projects/mp3-netplay-refs/coop-anything/tools/chaos; profiles lan, good_wifi,
 transatlantic, hell: lag each way, jitter, loss, reordering, duplicates; fixed seed so runs repeat). Its delays are
 real milliseconds, so use normal speed (no --speed) to see what players would feel. The report adds the relay's
 packet counts and each seat's time spent waiting.
+--codes: with --net, the players join with invite / reply codes (Phase 4: MP3NET_CODES on the host, the codes
+swapped through files in OUT\codes, MP3NET_CODE_DIR), the host listening on all addresses.
 --outage S:MS: with --chaos, cut the connection for MS milliseconds, S seconds after the copies start.
 --drop SEAT:S: that copy's game is closed after S seconds (its watch.py runs S seconds), as if the player left.
 --window SEAT:WxH: that copy's game window is W x H (default 640x480 for all), e.g. 1:854x480 for a 16:9 window
@@ -209,7 +211,21 @@ def main():
             del env['MP3NET_PAIR']
             env['MP3NET_KEY'] = net_key
             env['MP3NET_SNAPS'] = '48'  # the last 48 frames' memory, saved for rdiff when the host finds a difference
-            if s == 0:
+            if '--codes' in args:  # invite / reply codes (Phase 4), swapped through files in OUT\codes
+                codes = os.path.join(out, 'codes')
+                os.makedirs(codes, exist_ok=True)
+                if s == 0:
+                    for f in os.listdir(codes):
+                        os.remove(os.path.join(codes, f))
+                env['MP3NET_CODE_DIR'] = codes
+                del env['MP3NET_KEY']
+                if s == 0:
+                    env.update(MP3NET_HOST=str(net_port), MP3NET_CODES='1')
+                else:
+                    env['MP3NET_JOIN'] = '@' + os.path.join(codes, 'invite.txt')
+                    if '--codes-no-lan' in args:  # only the host's internet address (needs the router to loop back)
+                        env['MP3NET_CODES_NO_LAN'] = '1'
+            elif s == 0:
                 env.update(MP3NET_HOST=str(net_port), MP3NET_BIND='127.0.0.1')
             else:
                 env['MP3NET_JOIN'] = '127.0.0.1:%d' % join_port
