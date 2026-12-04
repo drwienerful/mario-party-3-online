@@ -149,7 +149,7 @@ static int g_noise_n;
 static uint32_t g_noise_mask;        // this frame's (NetDigestFrame a3): which conditional ranges apply
 // This frame's ranges to leave out: the static ones whose condition holds, plus the mod's dynamic ones
 // (NetSetDynNoise: picture-loader buffers still being filled by its threads), sorted by start.
-#define MAX_DYN 160
+#define MAX_DYN 1400  // picture loaders (up to 146), drawing lists/matrices (6), sprites' matrices (up to 1024)
 static uint32_t g_dyn_lo[MAX_DYN], g_dyn_hi[MAX_DYN];
 static int g_dyn_n;
 static uint32_t g_act_lo[MAX_NOISE + MAX_DYN], g_act_hi[MAX_NOISE + MAX_DYN];
@@ -179,13 +179,24 @@ static uint64_t hash_region(const uint8_t* rdram, uint32_t addr, uint32_t len) {
     return hash_words(rdram + (addr - 0x80000000u), len, 0x9E3779B97F4A7C15ull ^ len);
 }
 
+static int cmp_u64(const void* a, const void* b) {
+    uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b;
+    return x < y ? -1 : x > y;
+}
+
 // One bucket, leaving out the noise ranges.
 static uint64_t hash_bucket(const uint8_t* rdram, uint32_t b) {
     uint32_t lo = b * BUCKET_SIZE, hi = lo + BUCKET_SIZE, cur = lo;
     uint64_t h = 0x9E3779B97F4A7C15ull ^ b;
-    for (int i = 0; i < g_act_n; i++) {  // sorted by start (they may overlap)
+    int first = 0, last = g_act_n;  // sorted, apart: the first range ending past this bucket's start
+    while (first < last) {
+        int mid = (first + last) / 2;
+        if (g_act_hi[mid] <= lo) first = mid + 1; else last = mid;
+    }
+    for (int i = first; i < g_act_n; i++) {
         uint32_t nlo = g_act_lo[i], nhi = g_act_hi[i];
-        if (nhi <= cur || nlo >= hi) continue;
+        if (nlo >= hi) break;
+        if (nhi <= cur) continue;
         if (nlo > cur) h = hash_words(rdram + cur, nlo - cur, h);
         cur = nhi < hi ? nhi : hi;
     }
@@ -202,13 +213,25 @@ static void build_active(void) {
         g_act_hi[g_act_n++] = g_noise_hi[i];
     }
     for (int i = 0; i < g_dyn_n; i++) {
-        int j = g_act_n++;
-        for (; j > 0 && g_act_lo[j - 1] > g_dyn_lo[i]; j--) {  // insert in order
-            g_act_lo[j] = g_act_lo[j - 1];
-            g_act_hi[j] = g_act_hi[j - 1];
+        g_act_lo[g_act_n] = g_dyn_lo[i];
+        g_act_hi[g_act_n++] = g_dyn_hi[i];
+    }
+    // sorted by start, overlapping ones joined (hash_bucket looks ranges up by binary search)
+    {
+        static uint64_t pairs[MAX_NOISE + MAX_DYN];
+        int n = 0;
+        for (int i = 0; i < g_act_n; i++) pairs[i] = ((uint64_t)g_act_lo[i] << 32) | g_act_hi[i];
+        qsort(pairs, (size_t)g_act_n, sizeof pairs[0], cmp_u64);
+        for (int i = 0; i < g_act_n; i++) {
+            uint32_t lo = (uint32_t)(pairs[i] >> 32), hi = (uint32_t)pairs[i];
+            if (n > 0 && lo <= g_act_hi[n - 1]) {
+                if (hi > g_act_hi[n - 1]) g_act_hi[n - 1] = hi;
+            } else {
+                g_act_lo[n] = lo;
+                g_act_hi[n++] = hi;
+            }
         }
-        g_act_lo[j] = g_dyn_lo[i];
-        g_act_hi[j] = g_dyn_hi[i];
+        g_act_n = n;
     }
 }
 
@@ -241,7 +264,7 @@ EXPORT void NetSetDynNoise(uint8_t* rdram, recomp_context* ctx) {
     for (uint32_t i = 0; i < n; i++) {
         uint32_t a = *(uint32_t*)(rdram + (list + i * 8 - 0x80000000u));
         uint32_t len = *(uint32_t*)(rdram + (list + i * 8 + 4 - 0x80000000u));
-        if (a < 0x80000000u || a >= 0x80800000u || len == 0 || len > 0x20000u || a + len > 0x80800000u) continue;
+        if (a < 0x80000000u || a >= 0x80800000u || len == 0 || len > 0x800000u || a + len > 0x80800000u) continue;
         g_dyn_lo[g_dyn_n] = (a - 0x80000000u) & ~3u;
         g_dyn_hi[g_dyn_n++] = (a - 0x80000000u + len + 3) & ~3u;
     }

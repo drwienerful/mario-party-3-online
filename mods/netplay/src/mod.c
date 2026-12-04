@@ -54,7 +54,8 @@ static void note_frame(void);
 static void note_status(u32 st);
 static u32 pic_dyn_noise(u32* list);
 static u32 gfx_dyn_noise(u32* list);
-static u32 sDyn[2 * (36 * 2 + 1) * 2 + 6 * 2];
+#define NP_SPRITE_RANGES 1024
+static u32 sDyn[2 * (36 * 2 + 1) * 2 + 6 * 2 + NP_SPRITE_RANGES * 2];
 #define NP_FLAG_SOUND_BUSY 1
 
 extern u8 rand8(void);
@@ -744,7 +745,102 @@ static u32 gfx_dyn_noise(u32* list) {
             list[n++] = size - 0x10;
         }
     }
+    // Every sprite's three per-frame matrices (HuSprite unk_140[3], 0x140..0x200 of the 0x210 bytes each sprite
+    // HuSprGrpCreate allocates): graphics-card matrices the sprite drawing builds each frame, which the recomp's HUD
+    // placement shifts by the window's shape (np_test 854x480 vs 640x480: the s16 x of a board sprite's matrix 84 vs
+    // 138). Game logic keeps a sprite's place in its floats (unk_48..), which stay compared. Two ways, as a sprite may
+    // outlive its group: a screen change can empty HuSprGrpData while the old sprites' heap blocks stay (np_test frame
+    // 8214, boardcall: no groups, two sprite blocks with different matrices). 1) The perm heap's blocks (perm_heap_addr
+    // 0x800B1A10; HeapNode: size, 0xA5, active, prev, next @0xC, data after 0x10) of a sprite's size (0x240) that carry
+    // its unk_208/unk_20A = 320, 240 (sprman.c sets them when it makes a sprite). 2) The groups: HuSprGrpData[256]
+    // (0x800CDD70), each with its member count at +0x0A and its members at +0x10. (A sprite in both is listed twice;
+    // the DLL joins overlapping ranges.)
+    // Also every FREE heap block's bytes (perm and temp heaps): leftovers of whatever was there before, e.g. those
+    // sprites' matrices after the game let them go (np_test frame 15782: inside a free block of 0x89e90). A new owner
+    // writes them before use; anything read from them uninitialised would show up once the block is in use again,
+    // where it is compared.
+    {
+        u32* groups = (u32*)0x800CDD70;
+        u32 sprites = 0, steps = 0, heap;
+        for (heap = 0; heap < 2; heap++) {
+            u32 node = *(u32*)(heap == 0 ? 0x800B1A10 : 0x800B1A20);
+            while (node >= 0x80000000u && node < 0x807FFDC0u && steps < 8192 && sprites < NP_SPRITE_RANGES / 2) {
+                u32 next = *(u32*)(node + 0x0C), size = *(u32*)node;
+                if (*(u8*)(node + 4) != 0xA5) {
+                    break;  // not a block header: stop walking this heap
+                }
+                if (*(u8*)(node + 5) == 0) {
+                    if (size > 0x10 && node + size <= 0x80800000u) {
+                        list[n++] = node + 0x10;
+                        list[n++] = size - 0x10;
+                        sprites++;
+                    }
+                } else if (size == 0x240 && *(u16*)(node + 0x10 + 0x208) == 0x140 &&
+                           *(u16*)(node + 0x10 + 0x20A) == 0xF0) {
+                    list[n++] = node + 0x10 + 0x140;
+                    list[n++] = 0xC0;
+                    sprites++;
+                }
+                if (next <= node) {
+                    break;
+                }
+                node = next;
+                steps++;
+            }
+        }
+        for (i = 0; i < 256 && sprites < NP_SPRITE_RANGES; i++) {
+            u32 g = groups[i], count, m;
+            if (g < 0x80000000u || g >= 0x807FFF00u) {
+                continue;
+            }
+            count = *(u16*)(g + 0x0A);
+            for (m = 0; m < count && m < 64 && sprites < NP_SPRITE_RANGES; m++) {
+                u32 s = *(u32*)(g + 0x10 + m * 4);
+                if (s < 0x80000000u || s >= 0x807FFDF0u) {
+                    continue;
+                }
+                list[n++] = s + 0x140;
+                list[n++] = 0xC0;
+                sprites++;
+            }
+        }
+    }
     return n / 2;
+}
+
+// A sprite's matrices differ between PCs with different window shapes (gfx_dyn_noise), and when the game lets a
+// sprite go, its bytes stay in the heap and can end up inside another block, unwritten by its new owner (np_test
+// frame 6553: a 0x450 block holding an old sprite's matrices), where the checker compares them. So as the game kills a
+// sprite group (HuSprGrpKill) or starts the sprite manager over (func_80052330_main, which forgets every group without
+// killing it), its sprites' matrices are zeroed on every PC alike. Only the drawing code reads them, and a sprite the
+// game makes again gets fresh ones (sprman.c sets them up).
+static void spr_zero_mtx(u32 g) {
+    u32 count, m, k;
+    if (g < 0x80000010u || g >= 0x807FFF00u || *(u8*)(g - 0x10 + 4) != 0xA5) {  // a heap block's data, or nothing
+        return;
+    }
+    count = *(u16*)(g + 0x0A);
+    for (m = 0; m < count && m < 64; m++) {
+        u32 s = *(u32*)(g + 0x10 + m * 4);
+        // only a sprite's own heap block (HuMemAlloc(0x210): a 0x240 block)
+        if (s < 0x80000010u || s >= 0x807FFDF0u || *(u32*)(s - 0x10) != 0x240 || *(u8*)(s - 0x10 + 4) != 0xA5) {
+            continue;
+        }
+        for (k = 0; k < 0xC0; k += 4) {
+            *(u32*)(s + 0x140 + k) = 0;
+        }
+    }
+}
+RECOMP_HOOK("HuSprGrpKill") void netplay_spr_kill(s16 group) {
+    if (group >= 0 && group < 256) {
+        spr_zero_mtx(((u32*)0x800CDD70)[group]);
+    }
+}
+RECOMP_HOOK("func_80052330_main") void netplay_spr_reset(void) {
+    s32 i;
+    for (i = 0; i < 256; i++) {
+        spr_zero_mtx(((u32*)0x800CDD70)[i]);
+    }
 }
 
 static void pic_drain(NpMesgQueue* q) {
