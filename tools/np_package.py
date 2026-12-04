@@ -85,9 +85,24 @@ echo.
 echo  Mario Party 3 online test - JOIN a game
 echo.
 rem (Answers already set beforehand, e.g. by a test, are used as they are.)
+rem Last time's answers (netplay-files\last-join.txt), e.g. when starting again after getting the host's mods.
+if defined HOSTADDR goto ask_host
+if not exist "netplay-files\last-join.txt" goto ask_host
+(set /p LAST_HOST=& set /p LAST_PLAYERS=& set /p LAST_PLAYER=& set /p LAST_ROOM=) < "netplay-files\last-join.txt"
+echo  Last time you joined %LAST_HOST% as player %LAST_PLAYER% of %LAST_PLAYERS%.
+set SAME=
+set /p "SAME=Join the same game again? Press Enter for yes, or type N and Enter to answer again: "
+if /i "%SAME%"=="n" goto ask_host
+set HOSTADDR=%LAST_HOST%
+set PLAYERS=%LAST_PLAYERS%
+set PLAYER=%LAST_PLAYER%
+set ROOM=%LAST_ROOM%
 :ask_host
 if not defined HOSTADDR set /p "HOSTADDR=The host's address (for example 192.168.1.20): "
 if not defined HOSTADDR goto ask_host
+set "HOSTADDR=%HOSTADDR: =%"
+rem (four numbers with dots, or a name, and maybe :port; e.g. an address typed twice is caught here)
+powershell -NoProfile -Command "if ($env:HOSTADDR -match '^((25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}|[A-Za-z][A-Za-z0-9.-]*)(:\d{1,5})?$') { exit 0 } else { exit 1 }" || (echo  "%HOSTADDR%" isn't an address. Type it again, like 192.168.1.20 or 203.0.113.5.& set HOSTADDR=& goto ask_host)
 :ask_players
 if not defined PLAYERS set /p "PLAYERS=How many players in total (the same number the host typed)? "
 if not "%PLAYERS%"=="2" if not "%PLAYERS%"=="3" if not "%PLAYERS%"=="4" (set PLAYERS=& echo  Please type 2, 3 or 4.& goto ask_players)
@@ -99,6 +114,8 @@ if not defined OK (set PLAYER=& echo  Please type a number from 2 to %PLAYERS%.&
 :ask_room
 if not defined ROOM set /p "ROOM=The room password: "
 if not defined ROOM goto ask_room
+rem (remembered for next time; the room password too, which is only this game's)
+(echo %HOSTADDR%& echo %PLAYERS%& echo %PLAYER%& echo %ROOM%) > "netplay-files\last-join.txt"
 call :logs
 echo %HOSTADDR% | "%SystemRoot%\System32\find.exe" ":" >nul || set HOSTADDR=%HOSTADDR%:@PORT@
 set MP3NET_JOIN=%HOSTADDR%
@@ -239,7 +256,7 @@ def main():
                 for f in files:
                     full = os.path.join(root, f)
                     rel = os.path.relpath(full, out)
-                    if rel.startswith('netplay-logs' + os.sep) or f.lower().endswith(('.z64', '.n64', '.v64')):
+                    if rel.startswith('netplay-logs' + os.sep) or f == 'last-join.txt' or f.lower().endswith(('.z64', '.n64', '.v64')):
                         continue
                     z.write(full, os.path.join(os.path.basename(out), rel))
         print('zip:', zpath, '(%.0f MB)' % (os.path.getsize(zpath) / 1e6))
