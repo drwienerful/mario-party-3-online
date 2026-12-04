@@ -306,7 +306,9 @@ static int fix_install(const GameSet* host, const GameSet* mine) {
     cmd_line(L"rem Your old mod files and mod list go to %ls", bdir);
     cmd_line(L"chcp 65001 >nul");
     cmd_line(L":wait");
-    cmd_line(L"tasklist /FI \"PID eq %lu\" /NH 2>nul | find \" %lu \" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)",
+    // (Windows' own find.exe and tasklist by full path: a PATH with Git's or another find first would skip the wait)
+    cmd_line(L"\"%%SystemRoot%%\\System32\\tasklist.exe\" /FI \"PID eq %lu\" /NH 2>nul | \"%%SystemRoot%%\\System32\\find.exe\" "
+             L"\" %lu \" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)",
              GetCurrentProcessId(), GetCurrentProcessId());
     cmd_line(L"rem (a moment more: a closing game, or a virus scanner, can hold a file a little longer)");
     cmd_line(L"ping -n 3 127.0.0.1 >nul");

@@ -57,10 +57,12 @@ never the ROM or the game program. The host compares the codes before the match 
    **DONE 2026-12-03:** a copy missing a mod and with a changed mod option asked for the host's list, got 2 mods
    (67 KB, 3 files) with every file's code checked, and after closing the game they were put in place (old files
    in mods_backup). Started again: "the host's game set matches", PASS. Saying No: both PCs say so, nothing is
-   downloaded. One thing found: Windows keeps the old mod file locked for about 36 s after the game closes, so the
-   installer keeps trying for up to a minute; "Join a game.bat" also finishes it if it was cut short.
-4. **Your real test.** Same as step 5 of Phase 2, but your friend starts from a copy with a missing mod and a
-   different save, and the game sorts it out.
+   downloaded. The installer keeps trying for up to a minute if a file is still in use, and "Join a game.bat" also
+   finishes it if it was cut short.
+4. **Your real test.** Same as step 5 of Phase 2, but the host turns on one extra mod (Unlock All, with the
+   "Step 4 - host only - add a test mod.bat" file in the package) that the friend doesn't have, and the friend's
+   save is different; the game sorts it out. **Set up 2026-12-03**, rehearsed on one PC through the real .bat files:
+   the guest got the mod, closed and restarted its game, rejoined the same waiting host, 900 frames, 0 different.
 
 Not in Phase 3: room codes and the easy launcher (Phase 4). Phase 4's launcher will keep the online game as its
 own separate copy (like the test package), so syncing never touches anyone's normal game.

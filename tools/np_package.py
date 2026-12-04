@@ -100,7 +100,7 @@ if not defined OK (set PLAYER=& echo  Please type a number from 2 to %PLAYERS%.&
 if not defined ROOM set /p "ROOM=The room password: "
 if not defined ROOM goto ask_room
 call :logs
-echo %HOSTADDR% | find ":" >nul || set HOSTADDR=%HOSTADDR%:@PORT@
+echo %HOSTADDR% | "%SystemRoot%\System32\find.exe" ":" >nul || set HOSTADDR=%HOSTADDR%:@PORT@
 set MP3NET_JOIN=%HOSTADDR%
 set /a MP3NET_SEAT=%PLAYER%-1
 set MP3NET_SEATS=%PLAYERS%
@@ -120,6 +120,30 @@ set MP3NET_NOISE=%~dp0netplay-files\noise.txt
 set MP3NET_RECORD=%MP3NET_LOG%\inputs.rec
 set MP3NET_SNAPS=16
 exit /b
+'''
+
+EXTRA_BAT = r'''@echo off
+rem Mario Party 3 online test, Phase 3 step 4: the HOST turns on one extra mod (Unlock All) that the other players
+rem don't have, to test that the game offers it to them. Made by mp3-mods tools/np_package.py.
+cd /d "%~dp0"
+copy /y "netplay-files\step4\mp3_unlock_all.nrm" "mods\" >nul || (echo  Couldn't copy the mod. & pause & exit /b 1)
+(
+echo {
+echo     "enabled_mods": [
+echo         "mp3_unlock_all",
+echo         "mp3_netplay"
+echo     ],
+echo     "mod_order": [
+echo         "mp3_unlock_all",
+echo         "mp3_netplay"
+echo     ],
+echo     "latest_game_mode": ""
+echo }
+) > mods.json
+echo.
+echo  Done: this copy now has the Unlock All mod turned on. Now start "Host a game.bat".
+echo.
+pause
 '''
 
 GUIDE = '''Mario Party 3 online test
@@ -171,7 +195,8 @@ def copy_any(src, dst):
 
 
 def write_scripts(out):
-    for name, text in (('Host a game.bat', HOST_BAT), ('Join a game.bat', JOIN_BAT)):
+    for name, text in (('Host a game.bat', HOST_BAT), ('Join a game.bat', JOIN_BAT),
+                       ('Step 4 - host only - add a test mod.bat', EXTRA_BAT)):
         open(os.path.join(out, name), 'w', newline='\r\n').write(text.replace('@PORT@', str(PORT)))
     open(os.path.join(out, 'How to test.txt'), 'w', newline='\r\n').write(GUIDE)
 
@@ -200,6 +225,9 @@ def main():
     os.makedirs(os.path.join(out, 'netplay-files'), exist_ok=True)
     os.makedirs(os.path.join(out, 'netplay-logs'), exist_ok=True)
     shutil.copy2(os.path.join(REPO, 'mods', 'netplay', 'noise.txt'), os.path.join(out, 'netplay-files', 'noise.txt'))
+    os.makedirs(os.path.join(out, 'netplay-files', 'step4'), exist_ok=True)  # the host-only test mod (our own mod)
+    shutil.copy2(os.path.join(REPO, 'mods', 'unlock_all', 'build', 'mp3_unlock_all.nrm'),
+                 os.path.join(out, 'netplay-files', 'step4', 'mp3_unlock_all.nrm'))
     write_scripts(out)
     print('package ready:', out)
     if '--zip' in args:
