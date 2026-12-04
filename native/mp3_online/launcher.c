@@ -1,0 +1,801 @@
+// Mario Party 3 Online: the launcher (netplay Phase 4 step 2). One .exe that replaces the test package's .bat files.
+//
+// Put it in any folder. It keeps everything next to itself, in "MP3 Online\":
+//   - the online copy of the game: a portable copy (portable.txt), so its settings, save and mods stay in that
+//     folder and the normal game is never touched;
+//   - launcher.ini: the last answers and where the normal game is.
+// First run: finds the normal game (this folder, the one above it, or asks for MarioParty3Recompiled.exe) and copies
+// the game program, the stored ROM copy, settings, save, mods and mod list into the online copy, all on this PC.
+// Nothing is downloaded and nothing is sent anywhere by the launcher itself.
+// Every start: writes the netplay mod packed inside this .exe into the copy (a newer launcher = a newer mod), puts
+// mods got from a host in place (mods_incoming\install.cmd, made by the netplay mod), sets the MP3NET_* answers the
+// netplay mod reads (the same ones the .bat files set) and starts the game with --boot (no game menu). The invite /
+// reply codes then appear in the netplay mod's own "codes" window over the game.
+//
+// For tests (tools/np_launcher_test.py): --game <MarioParty3Recompiled.exe> --host N | --join CODE --player P,
+// --start (press Start at once), --yes (answer Yes to questions). MP3_EXTRA replaces --boot on the game's command
+// line; other MP3NET_* test settings in the environment (MP3NET_CODE_DIR, MP3NET_FAKE_PAD ...) pass through.
+#define WIN32_LEAN_AND_MEAN
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#include <windows.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#define PORT 27016          // the same as the test package (tools/np_package.py)
+#define RES_NRM 101         // packed files (launcher.rc)
+#define RES_DLL 102
+#define RES_NOISE 103
+#define WM_APP_GAME_END (WM_APP + 1)
+#define WM_APP_COPY_DONE (WM_APP + 2)
+#define WM_APP_STATUS (WM_APP + 3)
+
+enum { ID_HOST = 10, ID_JOIN, ID_PLAYERS, ID_CODE, ID_PLAYER, ID_START, ID_SETTINGS, ID_RECOPY, ID_LOGS, ID_PASTE };
+
+static wchar_t g_self_dir[MAX_PATH], g_online[MAX_PATH], g_ini[MAX_PATH], g_game_dir[MAX_PATH];
+static HWND g_win, g_host, g_join, g_players, g_code, g_player, g_start, g_settings, g_recopy, g_status;
+static HWND g_lbl_players, g_lbl_code, g_lbl_player, g_where, g_paste;
+static HFONT g_font, g_font_big;
+static int g_dpi = 96;
+static HANDLE g_game;              // the running game (ours), or NULL
+static int g_game_online;          // 1 = started for online play, 0 = "Game settings"
+static int g_busy;                 // copying
+static int g_auto_start, g_auto_yes;
+static wchar_t g_status_text[1024];
+
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+static void status(const wchar_t* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vswprintf(g_status_text, sizeof g_status_text / sizeof(wchar_t), fmt, ap);
+    va_end(ap);
+    if (g_status) SetWindowTextW(g_status, g_status_text);
+}
+
+// (from a worker thread: the window thread sets the text)
+static void status_bg(const wchar_t* text) {
+    wchar_t* copy = _wcsdup(text);
+    if (!PostMessageW(g_win, WM_APP_STATUS, 0, (LPARAM)copy)) free(copy);
+}
+
+static int ask_yes(const wchar_t* text) {
+    if (g_auto_yes) return 1;
+    return MessageBoxW(g_win, text, L"Mario Party 3 online", MB_YESNO | MB_ICONQUESTION) == IDYES;
+}
+
+static void info_box(const wchar_t* text) {
+    if (g_auto_yes) return;
+    MessageBoxW(g_win, text, L"Mario Party 3 online", MB_OK | MB_ICONINFORMATION);
+}
+
+static int exists(const wchar_t* p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
+
+static void path(wchar_t* out, const wchar_t* dir, const wchar_t* name) {
+    swprintf(out, MAX_PATH, L"%ls\\%ls", dir, name);
+}
+
+// ---- files ----
+
+static int copy_tree(const wchar_t* src, const wchar_t* dst) {  // a file or a whole folder; 1 = all copied
+    WIN32_FIND_DATAW fd;
+    wchar_t pat[MAX_PATH], s[MAX_PATH], d[MAX_PATH];
+    HANDLE h;
+    int ok = 1;
+    DWORD a = GetFileAttributesW(src);
+    if (a == INVALID_FILE_ATTRIBUTES) return 1;  // nothing there: nothing to copy
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) return CopyFileW(src, dst, FALSE) != 0;
+    CreateDirectoryW(dst, NULL);
+    path(pat, src, L"*");
+    h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        path(s, src, fd.cFileName);
+        path(d, dst, fd.cFileName);
+        ok &= copy_tree(s, d);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
+static void delete_tree(const wchar_t* p) {
+    WIN32_FIND_DATAW fd;
+    wchar_t pat[MAX_PATH], s[MAX_PATH];
+    HANDLE h;
+    DWORD a = GetFileAttributesW(p);
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(p);
+        return;
+    }
+    path(pat, p, L"*");
+    h = FindFirstFileW(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            path(s, p, fd.cFileName);
+            delete_tree(s);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(p);
+}
+
+static char* read_all(const wchar_t* p, DWORD* size) {
+    HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD n = 0, got = 0;
+    char* buf;
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    n = GetFileSize(f, NULL);
+    buf = malloc(n + 1);
+    if (buf && !ReadFile(f, buf, n, &got, NULL)) got = 0;
+    CloseHandle(f);
+    if (!buf) return NULL;
+    buf[got] = 0;
+    if (size) *size = got;
+    return buf;
+}
+
+static int write_all(const wchar_t* p, const void* data, DWORD n) {
+    HANDLE f = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD put = 0;
+    int ok;
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    ok = WriteFile(f, data, n, &put, NULL) && put == n;
+    CloseHandle(f);
+    return ok;
+}
+
+// A file packed inside this .exe, written to p unless it is already the same. 1 = in place.
+static int unpack(int id, const wchar_t* p) {
+    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(id), (LPCWSTR)RT_RCDATA);
+    HGLOBAL g;
+    const void* data;
+    DWORD n, have_n = 0;
+    char* have;
+    int same;
+    if (!r || !(g = LoadResource(NULL, r)) || !(data = LockResource(g))) return 0;
+    n = SizeofResource(NULL, r);
+    have = read_all(p, &have_n);
+    same = have && have_n == n && memcmp(have, data, n) == 0;
+    free(have);
+    return same || write_all(p, data, n);
+}
+
+// mods.json with the netplay mod turned on (added to "enabled_mods" and "mod_order" where missing).
+static void json_add(char** js, const char* key) {
+    char k[64], *p, *end, *out;
+    size_t at;
+    snprintf(k, sizeof k, "\"%s\"", key);
+    p = strstr(*js, k);
+    if (!p || !(p = strchr(p, '['))) return;
+    end = strchr(p, ']');
+    if (!end) return;
+    *end = 0;
+    if (strstr(p, "\"mp3_netplay\"")) {
+        *end = ']';
+        return;
+    }
+    *end = ']';
+    p++;
+    while (*p == ' ' || *p == '\r' || *p == '\n' || *p == '\t') p++;
+    at = (size_t)(p - *js);
+    out = malloc(strlen(*js) + 32);
+    memcpy(out, *js, at);
+    sprintf(out + at, *p == ']' ? "\"mp3_netplay\"" : "\"mp3_netplay\",\n        ");
+    strcat(out, *js + at);
+    free(*js);
+    *js = out;
+}
+
+static int mods_json_netplay_on(void) {
+    wchar_t p[MAX_PATH];
+    char* js;
+    int ok;
+    path(p, g_online, L"mods.json");
+    js = read_all(p, NULL);
+    if (!js || !strstr(js, "\"enabled_mods\"")) {
+        static const char fresh[] = "{\n    \"enabled_mods\": [\n        \"mp3_netplay\"\n    ],\n    \"mod_order\": [\n"
+                                    "        \"mp3_netplay\"\n    ],\n    \"latest_game_mode\": \"\"\n}\n";
+        free(js);
+        return write_all(p, fresh, sizeof fresh - 1);
+    }
+    json_add(&js, "enabled_mods");
+    json_add(&js, "mod_order");
+    ok = write_all(p, js, (DWORD)strlen(js));
+    free(js);
+    return ok;
+}
+
+// ---- the normal game ----
+
+static int is_game_dir(const wchar_t* dir) {
+    wchar_t p[MAX_PATH];
+    if (!dir[0] || _wcsicmp(dir, g_online) == 0) return 0;
+    path(p, dir, L"MarioParty3Recompiled.exe");
+    return exists(p);
+}
+
+static void data_dir_of(const wchar_t* game_dir, wchar_t* out) {  // where the normal game keeps settings, ROM, mods
+    wchar_t p[MAX_PATH];
+    path(p, game_dir, L"portable.txt");
+    if (exists(p)) {
+        wcscpy(out, game_dir);
+        return;
+    }
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", p, MAX_PATH)) p[0] = 0;
+    path(out, p, L"MarioParty3Recompiled");
+}
+
+static int find_game(void) {
+    wchar_t c[MAX_PATH], *slash;
+    OPENFILENAMEW of;
+    wchar_t file[MAX_PATH] = L"MarioParty3Recompiled.exe";
+    if (is_game_dir(g_game_dir)) return 1;
+    wcscpy(c, g_self_dir);
+    if (is_game_dir(c)) goto found;
+    if ((slash = wcsrchr(c, L'\\')) != NULL) {
+        *slash = 0;
+        if (is_game_dir(c)) goto found;
+    }
+    info_box(L"First time: the online copy of the game is made from your normal Mario Party 3: Recompiled.\n\n"
+         L"In the next window, pick MarioParty3Recompiled.exe in your normal game folder.");
+    memset(&of, 0, sizeof of);
+    of.lStructSize = sizeof of;
+    of.hwndOwner = g_win;
+    of.lpstrFilter = L"Mario Party 3: Recompiled\0MarioParty3Recompiled.exe\0";
+    of.lpstrFile = file;
+    of.nMaxFile = MAX_PATH;
+    of.lpstrTitle = L"Pick MarioParty3Recompiled.exe in your normal game folder";
+    of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&of)) return 0;
+    wcscpy(c, file);
+    if ((slash = wcsrchr(c, L'\\')) != NULL) *slash = 0;
+    if (!is_game_dir(c)) {
+        info_box(L"That isn't a Mario Party 3: Recompiled folder (MarioParty3Recompiled.exe not found there).");
+        return 0;
+    }
+found:
+    wcscpy(g_game_dir, c);
+    WritePrivateProfileStringW(L"launcher", L"game_dir", g_game_dir, g_ini);
+    return 1;
+}
+
+// ---- making the online copy (worker thread) ----
+
+static const wchar_t* PROGRAM[] = {L"MarioParty3Recompiled.exe", L"SDL2.dll", L"dxcompiler.dll", L"dxil.dll",
+                                   L"recompcontrollerdb.txt", L"assets", L"LICENSE"};
+static const wchar_t* DATA[] = {L"controls.json", L"general.json", L"graphics.json", L"sound.json", L"saves",
+                                L"mod_config", L"mods", L"mods.json", L"marioparty3.n64.us.1.0.z64"};
+static wchar_t g_copy_err[512];
+
+static DWORD WINAPI copy_thread(void* arg) {
+    int fresh = (int)(INT_PTR)arg;  // 1 = first copy, 0 = "copy my normal game again"
+    wchar_t data[MAX_PATH], s[MAX_PATH], d[MAX_PATH];
+    int ok = 1;
+    g_copy_err[0] = 0;
+    data_dir_of(g_game_dir, data);
+    CreateDirectoryW(g_online, NULL);
+    status_bg(L"Copying the game program ...");
+    for (size_t i = 0; i < sizeof PROGRAM / sizeof *PROGRAM; i++) {
+        path(s, g_game_dir, PROGRAM[i]);
+        path(d, g_online, PROGRAM[i]);
+        if (!copy_tree(s, d)) {
+            ok = 0;
+            swprintf(g_copy_err, 512, L"couldn't copy %ls (is the online game still open?)", PROGRAM[i]);
+        }
+    }
+    path(d, g_online, L"portable.txt");
+    write_all(d, "", 0);
+    status_bg(L"Copying your ROM copy, settings, save and mods ...");
+    if (!fresh) {  // the mods as they are in the normal game: the old online ones (and any from a host) go
+        path(d, g_online, L"mods");
+        delete_tree(d);
+        path(d, g_online, L"mods_incoming");
+        delete_tree(d);
+    }
+    for (size_t i = 0; i < sizeof DATA / sizeof *DATA; i++) {
+        path(s, data, DATA[i]);
+        path(d, g_online, DATA[i]);
+        if (!copy_tree(s, d) && !g_copy_err[0]) {
+            ok = 0;
+            swprintf(g_copy_err, 512, L"couldn't copy %ls", DATA[i]);
+        }
+    }
+    path(d, g_online, L"mods");
+    CreateDirectoryW(d, NULL);
+    path(d, g_online, L"netplay-files");
+    CreateDirectoryW(d, NULL);
+    path(d, g_online, L"netplay-logs");
+    CreateDirectoryW(d, NULL);
+    PostMessageW(g_win, WM_APP_COPY_DONE, ok, fresh);
+    return 0;
+}
+
+static int copy_made(void) {
+    wchar_t p[MAX_PATH];
+    path(p, g_online, L"MarioParty3Recompiled.exe");
+    return exists(p);
+}
+
+static void set_buttons(void);
+
+static void start_copy(int fresh) {
+    g_busy = 1;
+    set_buttons();
+    CloseHandle(CreateThread(NULL, 0, copy_thread, (void*)(INT_PTR)fresh, 0, NULL));
+}
+
+// ---- starting the game ----
+
+static int install_pending(void) {
+    wchar_t p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\mods_incoming\\install.cmd", g_online);
+    return exists(p);
+}
+
+// Mods got from a host: install.cmd puts them in place (it starts itself when the game closes; this also runs it,
+// it lets only one copy work). Waits up to 2 minutes. 1 = nothing left to do.
+static int run_install(void) {
+    wchar_t p[MAX_PATH], cmd[MAX_PATH + 32], inc[MAX_PATH];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    if (!install_pending()) return 1;
+    swprintf(inc, MAX_PATH, L"%ls\\mods_incoming", g_online);
+    path(p, inc, L"install.cmd");
+    swprintf(cmd, sizeof cmd / sizeof(wchar_t), L"cmd.exe /c \"\"%ls\"\"", p);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, inc, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 120000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    for (int i = 0; i < 40 && install_pending(); i++) Sleep(250);  // (another copy of it may still be finishing)
+    return !install_pending();
+}
+
+static DWORD WINAPI wait_thread(void* h) {
+    WaitForSingleObject((HANDLE)h, INFINITE);
+    PostMessageW(g_win, WM_APP_GAME_END, 0, 0);
+    return 0;
+}
+
+static const wchar_t* NET_VARS[] = {L"MP3NET_HOST", L"MP3NET_SEATS", L"MP3NET_CODES", L"MP3NET_JOIN", L"MP3NET_SEAT",
+                                    L"MP3NET_LOCAL_PORT", L"MP3NET_KEY", L"MP3NET_LOG", L"MP3NET_NOISE",
+                                    L"MP3NET_RECORD", L"MP3NET_SNAPS"};
+
+static void setenv_int(const wchar_t* k, int v) {
+    wchar_t b[16];
+    swprintf(b, 16, L"%d", v);
+    SetEnvironmentVariableW(k, b);
+}
+
+static int launch(int online, int host, int players, const wchar_t* code, int player) {
+    wchar_t exe[MAX_PATH], cmd[2048], extra[512], logdir[MAX_PATH], p[MAX_PATH], stamp[64];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    SYSTEMTIME t;
+    for (size_t i = 0; i < sizeof NET_VARS / sizeof *NET_VARS; i++) SetEnvironmentVariableW(NET_VARS[i], NULL);
+    if (!run_install()) {
+        status(L"The host's mods couldn't be put in place yet (a file is still in use). Wait a moment and click "
+               L"Start again.");
+        return 0;
+    }
+    // the netplay mod packed in this launcher
+    path(p, g_online, L"mods");
+    CreateDirectoryW(p, NULL);
+    swprintf(p, MAX_PATH, L"%ls\\mods\\mp3_netplay.nrm", g_online);
+    if (!unpack(RES_NRM, p)) goto locked;
+    swprintf(p, MAX_PATH, L"%ls\\mods\\mp3_netplay.dll", g_online);
+    if (!unpack(RES_DLL, p)) goto locked;
+    path(p, g_online, L"netplay-files");
+    CreateDirectoryW(p, NULL);
+    swprintf(p, MAX_PATH, L"%ls\\netplay-files\\noise.txt", g_online);
+    unpack(RES_NOISE, p);
+    if (!mods_json_netplay_on()) goto locked;
+    if (online) {
+        GetLocalTime(&t);
+        swprintf(stamp, 64, L"%04u-%02u-%02u_%02u-%02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+                 t.wSecond);
+        path(p, g_online, L"netplay-logs");
+        CreateDirectoryW(p, NULL);
+        if (host) swprintf(logdir, MAX_PATH, L"%ls\\netplay-logs\\%ls-host", g_online, stamp);
+        else swprintf(logdir, MAX_PATH, L"%ls\\netplay-logs\\%ls-player%d", g_online, stamp, player);
+        CreateDirectoryW(logdir, NULL);
+        SetEnvironmentVariableW(L"MP3NET_LOG", logdir);
+        swprintf(p, MAX_PATH, L"%ls\\netplay-files\\noise.txt", g_online);
+        SetEnvironmentVariableW(L"MP3NET_NOISE", p);
+        path(p, logdir, L"inputs.rec");
+        SetEnvironmentVariableW(L"MP3NET_RECORD", p);
+        SetEnvironmentVariableW(L"MP3NET_SNAPS", L"16");
+        if (host) {
+            setenv_int(L"MP3NET_HOST", PORT);
+            setenv_int(L"MP3NET_SEATS", players);
+            SetEnvironmentVariableW(L"MP3NET_CODES", L"1");
+        } else {
+            SetEnvironmentVariableW(L"MP3NET_JOIN", code);
+            setenv_int(L"MP3NET_SEAT", player - 1);
+            // the same network port each time, so a restart (after getting the host's mods) keeps the reply code
+            setenv_int(L"MP3NET_LOCAL_PORT", PORT + 10 + player);
+        }
+    }
+    path(exe, g_online, L"MarioParty3Recompiled.exe");
+    if (!GetEnvironmentVariableW(L"MP3_EXTRA", extra, 512)) wcscpy(extra, online ? L"--boot" : L"");
+    swprintf(cmd, 2048, L"\"%ls\" %ls", exe, extra);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, g_online, &si, &pi)) {
+        status(L"Couldn't start the game (error %lu).", GetLastError());
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    g_game = pi.hProcess;
+    g_game_online = online;
+    CloseHandle(CreateThread(NULL, 0, wait_thread, g_game, 0, NULL));
+    return 1;
+locked:
+    status(L"Couldn't update the online copy's files: is its game still open? Close it and click Start again.");
+    return 0;
+}
+
+// ---- the window ----
+
+static int is_host(void) { return SendMessageW(g_host, BM_GETCHECK, 0, 0) == BST_CHECKED; }
+
+static void set_buttons(void) {
+    int idle = !g_game && !g_busy, host = is_host();
+    EnableWindow(g_start, idle);
+    EnableWindow(g_settings, idle);
+    EnableWindow(g_recopy, idle && copy_made());
+    EnableWindow(g_host, idle);
+    EnableWindow(g_join, idle);
+    EnableWindow(g_players, idle && host);
+    EnableWindow(g_lbl_players, host);
+    EnableWindow(g_code, idle && !host);
+    EnableWindow(g_paste, idle && !host);
+    EnableWindow(g_player, idle && !host);
+    EnableWindow(g_lbl_code, !host);
+    EnableWindow(g_lbl_player, !host);
+}
+
+static void show_where(void) {
+    wchar_t t[MAX_PATH + 64];
+    swprintf(t, sizeof t / sizeof(wchar_t), L"Online copy: %ls", g_online);
+    SetWindowTextW(g_where, t);
+}
+
+// The invite code as typed: spaces and line breaks dropped. 1 = looks like an invite code.
+static int clean_code(wchar_t* code) {
+    wchar_t* o = code;
+    int dashes = 0, n = 0;
+    for (wchar_t* c = code; *c; c++) {
+        if (*c == L' ' || *c == L'\t' || *c == L'\r' || *c == L'\n') continue;
+        if (*c == L'-') dashes++;
+        else if (!iswalnum(*c) || *c > 127) return 0;
+        *o++ = *c;
+        n++;
+    }
+    *o = 0;
+    return dashes >= 4 && n >= 25;
+}
+
+static int g_pending_start = 0;  // 1 = Start was clicked before the first copy was made: start once it is done
+
+static void do_start(void) {
+    wchar_t code[256];
+    int host = is_host();
+    int players = (int)SendMessageW(g_players, CB_GETCURSEL, 0, 0) + 2;
+    int player = (int)SendMessageW(g_player, CB_GETCURSEL, 0, 0) + 2;
+    GetWindowTextW(g_code, code, 256);
+    if (!host && !clean_code(code)) {
+        status(L"Paste the host's invite code first: the whole line, like M5HJM-9TKD6-....");
+        SetFocus(g_code);
+        return;
+    }
+    if (!host) SetWindowTextW(g_code, code);
+    WritePrivateProfileStringW(L"launcher", L"mode", host ? L"host" : L"join", g_ini);
+    {
+        wchar_t b[8];
+        swprintf(b, 8, L"%d", players);
+        WritePrivateProfileStringW(L"launcher", L"players", b, g_ini);
+        swprintf(b, 8, L"%d", player);
+        WritePrivateProfileStringW(L"launcher", L"player", b, g_ini);
+    }
+    WritePrivateProfileStringW(L"launcher", L"invite", host ? L"" : code, g_ini);
+    if (!copy_made()) {
+        if (!find_game()) {
+            status(L"No online copy yet: click Start again and pick MarioParty3Recompiled.exe in your normal game "
+                   L"folder.");
+            return;
+        }
+        g_pending_start = 1;
+        start_copy(1);
+        return;
+    }
+    if (launch(1, host, players, code, player)) {
+        if (host)
+            status(L"The game is starting (%d players). A \"codes\" window opens over it:\n"
+                   L"1. Click Copy and paste your INVITE code to the other players (any chat).\n"
+                   L"2. Paste each REPLY code they send back into the box and click Add.\n"
+                   L"The match starts once everyone is in.", players);
+        else
+            status(L"The game is starting as player %d. A \"codes\" window opens over it:\n"
+                   L"click Copy and send your REPLY code back to the host (same chat).\n"
+                   L"The match starts once the host has added everyone's reply code.", player);
+    }
+    set_buttons();
+}
+
+static void game_ended(void) {
+    int online = g_game_online;
+    CloseHandle(g_game);
+    g_game = NULL;
+    if (install_pending()) {
+        status(L"Putting the host's mods in place ...");
+        UpdateWindow(g_status);
+        if (run_install())
+            status(L"The host's mods are in place. Click Start to join the same game again (the host keeps their "
+                   L"game open).");
+        else
+            status(L"The host's mods couldn't be put in place yet (a file is still in use). Click Start in a "
+                   L"moment: it tries again first.");
+    } else if (online) {
+        status(L"The game closed. To send logs after a test: Open logs folder, and send the newest folder.");
+    } else {
+        status(L"Game settings closed. Click Start to play online.");
+    }
+    set_buttons();
+}
+
+static HWND mk(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), g_win,
+                             (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+    SendMessageW(c, WM_SETFONT, (WPARAM)g_font, 0);
+    return c;
+}
+
+static HWND mk_combo(int x, int y, int id, int first, int last, int pick) {
+    HWND c = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, x, y, 60, 120, id);
+    for (int i = first; i <= last; i++) {
+        wchar_t b[4];
+        swprintf(b, 4, L"%d", i);
+        SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)b);
+    }
+    SendMessageW(c, CB_SETCURSEL, (pick >= first && pick <= last ? pick : first) - first, 0);
+    return c;
+}
+
+static void build_ui(void) {
+    wchar_t code[256];
+    int host, players, player;
+    HWND title;
+    LOGFONTW lf;
+    memset(&lf, 0, sizeof lf);
+    lf.lfHeight = -MulDiv(10, g_dpi, 72);
+    wcscpy(lf.lfFaceName, L"Segoe UI");
+    g_font = CreateFontIndirectW(&lf);
+    lf.lfHeight = -MulDiv(15, g_dpi, 72);
+    lf.lfWeight = FW_SEMIBOLD;
+    g_font_big = CreateFontIndirectW(&lf);
+
+    {
+        wchar_t m[16];
+        GetPrivateProfileStringW(L"launcher", L"mode", L"host", m, 16, g_ini);
+        host = wcscmp(m, L"join") != 0;
+    }
+    players = GetPrivateProfileIntW(L"launcher", L"players", 2, g_ini);
+    player = GetPrivateProfileIntW(L"launcher", L"player", 2, g_ini);
+    GetPrivateProfileStringW(L"launcher", L"invite", L"", code, 256, g_ini);
+
+    title = mk(L"STATIC", L"Mario Party 3 online", 0, 16, 12, 400, 30, 0);
+    SendMessageW(title, WM_SETFONT, (WPARAM)g_font_big, 0);
+
+    g_host = mk(L"BUTTON", L"Host a game (you are player 1)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 16, 52,
+                300, 22, ID_HOST);
+    g_lbl_players = mk(L"STATIC", L"Players, you included:", 0, 40, 80, 160, 22, 0);
+    g_players = mk_combo(200, 77, ID_PLAYERS, 2, 4, players);
+
+    g_join = mk(L"BUTTON", L"Join a game", BS_AUTORADIOBUTTON | WS_TABSTOP, 16, 114, 300, 22, ID_JOIN);
+    g_lbl_code = mk(L"STATIC", L"The host's invite code (paste it):", 0, 40, 142, 300, 20, 0);
+    g_code = mk(L"EDIT", code, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 40, 164, 440, 26, ID_CODE);
+    g_paste = mk(L"BUTTON", L"Paste", WS_TABSTOP, 488, 164, 72, 26, ID_PASTE);
+    g_lbl_player = mk(L"STATIC", L"Your player number (each player a different one):", 0, 40, 200, 300, 22, 0);
+    g_player = mk_combo(340, 197, ID_PLAYER, 2, 4, player);
+
+    SendMessageW(host ? g_host : g_join, BM_SETCHECK, BST_CHECKED, 0);
+
+    g_start = mk(L"BUTTON", L"Start", BS_DEFPUSHBUTTON | WS_TABSTOP, 16, 240, 140, 36, ID_START);
+    SendMessageW(g_start, WM_SETFONT, (WPARAM)g_font_big, 0);
+    g_settings = mk(L"BUTTON", L"Game settings", WS_TABSTOP, 170, 246, 120, 28, ID_SETTINGS);
+    mk(L"BUTTON", L"Open logs folder", WS_TABSTOP, 300, 246, 130, 28, ID_LOGS);
+    g_recopy = mk(L"BUTTON", L"Copy my normal game again", WS_TABSTOP, 16, 430, 200, 26, ID_RECOPY);
+
+    g_status = mk(L"STATIC", L"", SS_LEFT, 16, 290, 548, 130, 0);
+    g_where = mk(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS, 226, 434, 338, 22, 0);
+    show_where();
+    if (copy_made())
+        status(L"Pick Host or Join and click Start.\n\nFirst time on this PC? Click Game settings once to check your "
+               L"controller in the game's menu.");
+    else
+        status(L"Pick Host or Join and click Start. The first Start makes the online copy of your game (a separate "
+               L"copy in the folder below; your normal game and save are never changed).");
+    set_buttons();
+}
+
+static void open_logs(void) {
+    wchar_t p[MAX_PATH];
+    path(p, g_online, L"netplay-logs");
+    if (!exists(p)) {
+        status(L"No logs yet: they appear after the first online game.");
+        return;
+    }
+    ShellExecuteW(g_win, L"explore", p, NULL, NULL, SW_SHOWNORMAL);
+}
+
+static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_COMMAND:
+        switch (LOWORD(w)) {
+        case ID_HOST:
+        case ID_JOIN:
+            set_buttons();
+            if (LOWORD(w) == ID_JOIN) SetFocus(g_code);
+            return 0;
+        case ID_START:
+            if (HIWORD(w) == BN_CLICKED && !g_game && !g_busy) do_start();
+            return 0;
+        case ID_SETTINGS:
+            if (g_game || g_busy) return 0;
+            if (!copy_made()) {
+                if (!find_game()) return 0;
+                g_pending_start = 2;
+                start_copy(1);
+                return 0;
+            }
+            if (launch(0, 0, 0, L"", 0))
+                status(L"The game is open with its own menu, offline: set up your controller and settings there "
+                       L"(they are kept in the online copy), then close it.");
+            set_buttons();
+            return 0;
+        case ID_RECOPY:
+            if (g_game || g_busy) return 0;
+            if (!find_game()) return 0;
+            if (!ask_yes(L"Copy your normal game into the online copy again?\n\nThe game program, your ROM copy, "
+                         L"settings, save and mods are copied again from your normal game. Mods you got from a "
+                         L"host are replaced by your normal ones (the host's come back when you join them).")) return 0;
+            start_copy(0);
+            return 0;
+        case ID_PASTE:  // the clipboard replaces what is in the box
+            SetWindowTextW(g_code, L"");
+            SendMessageW(g_code, WM_PASTE, 0, 0);
+            {
+                wchar_t c[256];
+                GetWindowTextW(g_code, c, 256);
+                if (clean_code(c)) SetWindowTextW(g_code, c);
+            }
+            return 0;
+        case ID_LOGS:
+            open_logs();
+            return 0;
+        }
+        break;
+    case WM_APP_STATUS:
+        status(L"%ls", (wchar_t*)l);
+        free((void*)l);
+        return 0;
+    case WM_APP_COPY_DONE:
+        g_busy = 0;
+        if (!w) {
+            status(L"The online copy isn't complete: %ls. Close the online game if it is open and try again.",
+                   g_copy_err);
+            g_pending_start = 0;
+        } else {
+            wchar_t rom[MAX_PATH];
+            path(rom, g_online, L"marioparty3.n64.us.1.0.z64");
+            status(exists(rom) ? L"Online copy made." : L"Online copy made. The game will ask for your Mario Party 3 "
+                                                        L"ROM file once.");
+            if (g_pending_start == 1) do_start();
+            else if (g_pending_start == 2) PostMessageW(h, WM_COMMAND, ID_SETTINGS, 0);
+            g_pending_start = 0;
+        }
+        set_buttons();
+        return 0;
+    case WM_APP_GAME_END:
+        game_ended();
+        return 0;
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)w, TRANSPARENT);
+        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_CLOSE:
+        if (g_game && !ask_yes(L"The game is still open. Close the launcher anyway? (The game keeps running.)"))
+            return 0;
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
+    WNDCLASSW wc;
+    MSG msg;
+    RECT r;
+    HDC dc;
+    int argc;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    wchar_t* slash;
+    (void)prev;
+    (void)cmdline;
+    SetProcessDPIAware();
+    dc = GetDC(NULL);
+    g_dpi = GetDeviceCaps(dc, LOGPIXELSY);
+    ReleaseDC(NULL, dc);
+
+    GetModuleFileNameW(NULL, g_self_dir, MAX_PATH);
+    if ((slash = wcsrchr(g_self_dir, L'\\')) != NULL) *slash = 0;
+    path(g_online, g_self_dir, L"MP3 Online");
+    CreateDirectoryW(g_online, NULL);
+    path(g_ini, g_online, L"launcher.ini");
+    GetPrivateProfileStringW(L"launcher", L"game_dir", L"", g_game_dir, MAX_PATH, g_ini);
+
+    // test switches (written to launcher.ini, so the window shows them)
+    for (int i = 1; i < argc; i++) {
+        if (!wcscmp(argv[i], L"--start")) g_auto_start = 1;
+        else if (!wcscmp(argv[i], L"--yes")) g_auto_yes = 1;
+        else if (i + 1 < argc && !wcscmp(argv[i], L"--game")) {
+            wcscpy(g_game_dir, argv[++i]);
+            if ((slash = wcsrchr(g_game_dir, L'\\')) != NULL && !_wcsicmp(slash + 1, L"MarioParty3Recompiled.exe"))
+                *slash = 0;
+            WritePrivateProfileStringW(L"launcher", L"game_dir", g_game_dir, g_ini);
+        } else if (i + 1 < argc && !wcscmp(argv[i], L"--host")) {
+            WritePrivateProfileStringW(L"launcher", L"mode", L"host", g_ini);
+            WritePrivateProfileStringW(L"launcher", L"players", argv[++i], g_ini);
+        } else if (i + 1 < argc && !wcscmp(argv[i], L"--join")) {
+            WritePrivateProfileStringW(L"launcher", L"mode", L"join", g_ini);
+            WritePrivateProfileStringW(L"launcher", L"invite", argv[++i], g_ini);
+        } else if (i + 1 < argc && !wcscmp(argv[i], L"--player")) {
+            WritePrivateProfileStringW(L"launcher", L"player", argv[++i], g_ini);
+        }
+    }
+    LocalFree(argv);
+
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.lpszClassName = L"mp3online_launcher";
+    RegisterClassW(&wc);
+    r.left = 0;
+    r.top = 0;
+    r.right = S(580);
+    r.bottom = S(470);
+    AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
+    g_win = CreateWindowExW(0, wc.lpszClassName, L"Mario Party 3 online",
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
+                            r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    build_ui();
+    ShowWindow(g_win, g_auto_start ? SW_SHOWNOACTIVATE : show);
+    UpdateWindow(g_win);
+    if (g_auto_start) PostMessageW(g_win, WM_COMMAND, MAKEWPARAM(ID_START, BN_CLICKED), 0);
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (IsDialogMessageW(g_win, &msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}

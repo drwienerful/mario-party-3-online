@@ -1,0 +1,7 @@
+// Files packed into "Mario Party 3 Online.exe": the netplay mod and the desync checker's list. build.ps1 copies our
+// own newest built files into build\pack\ first.
+#include <windows.h>
+101 RCDATA "build/pack/mp3_netplay.nrm"
+102 RCDATA "build/pack/mp3_netplay.dll"
+103 RCDATA "build/pack/noise.txt"
+1 RT_MANIFEST "launcher.manifest"

@@ -984,8 +984,8 @@ static void net_handshake(void) {
                     snprintf(text, sizeof text, "Getting the host's mods: %u of %u KB ...", g_fix_bytes_got / 1024,
                              (g_fix_bytes + 1023) / 1024);
                 } else if (g_fix_state == FIX_DONE) {
-                    snprintf(text, sizeof text, "Got the host's mods. Close the game and start it again (Join a "
-                                                "game.bat) to play.");
+                    snprintf(text, sizeof text, "Got the host's mods. Close the game, then start it again (Start in "
+                                                "the launcher) to play.");
                 } else if (g_fix_state == FIX_NO) {
                     snprintf(text, sizeof text, "You said No to the host's mods, so you can't play together. Close the "
                                                 "game.");

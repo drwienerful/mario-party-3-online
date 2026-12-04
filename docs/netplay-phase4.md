@@ -55,7 +55,33 @@ without the .bat) and, if needed, a run with the new memory-save-on-close.
 - Step 1 built 2026-12-03. On this PC: two copies joined by code, through the real .bat files, with the mod download
   and rejoin, and stayed identical.
 - Step 1 friend test PASSED 2026-12-03: joined over the internet with codes, no port forward (port 27016), ping 47 ms,
-  4 minutes of play, the two games never differed. Next: step 2, the launcher.
+  4 minutes of play, the two games never differed.
+- Step 2 launcher built 2026-12-03 (design below; a Paste button next to the invite box was added). On this PC: two
+  launcher copies made their online copies from the normal game, joined by code, and a guest missing a mod got it,
+  closed, had it put in place by the launcher and rejoined with Start; 0 differences; the normal game's mods and mod
+  list unchanged. For players: tools/np_launcher_pack.py makes "Mario Party 3 Online.zip" (the .exe + Read me.txt,
+  0.1 MB). Waiting on the real test with the friend.
+
+## Step 2 design (2026-12-03)
+
+`Mario Party 3 Online.exe` (native/mp3_online/launcher.c): one file; the netplay mod (.nrm + .dll) and the desync
+checker's list are packed inside it. Put it in any folder you like; it keeps everything next to itself:
+
+- `MP3 Online\` : the online copy of the game (portable, so its settings, save and mods stay in that folder) and
+  `launcher.ini` (your last answers and where your normal game is).
+- First run: finds your normal game (the launcher's own folder or the one above it; otherwise asks you to pick the
+  folder with MarioParty3Recompiled.exe), then copies the game program, your stored ROM copy, settings, save, mods
+  and mod list into `MP3 Online\` on your own PC, and turns the online mod on. Your normal game is never changed.
+- Every start: the packed netplay mod is written into the copy (so a new launcher updates it); mods got from a host
+  are put in place (install.cmd) before the game starts and after it closes.
+- The window: **Host** (number of players) or **Join** (paste the invite code, your player number), **Start**,
+  **Game settings** (starts the online copy offline, with its menu, to set up controllers), **Copy my normal game
+  again** (program, ROM, settings, save, mods; asks first), **Open logs folder**. A status line says what is
+  happening in plain words; after a game closes it says what to do next (e.g. "Click Start to join again").
+- Start skips the game's own menu (--boot): the in-game "codes" window then opens straight away. The codes stay in
+  that window (not in the launcher): they only exist once the game is running, because the address lookup and the
+  punch must use the game's own network connection. Tested in step 1.
+- The .bat package stays for now as a fallback.
 
 ## Your choices (answered 2026-12-03: both recommended)
 
