@@ -59,6 +59,14 @@ the Phase 4 way (long invite code with addresses, reply codes). Direct connect w
   lost on purpose), 3 players with one getting the host's mods and restarting (same number back), the real ntfy.sh,
   mailbox off (Phase 4 codes) and the "Manual codes" fallback. The launcher still has the old Join screen until
   step 3.
+- 2026-12-04: **Step 2 done**: the host asks its router for the forward (UPnP). The user's router has UPnP off (no
+  answer to a search; Windows' own UPnP check agrees), so nothing was changed on it; the code was tested against a
+  pretend router on this PC (tools/fake_igd.py): forward used, port already taken (the next port is used), only
+  permanent forwards allowed, a router behind another router (forward removed, not used), a VPN (removed, not used),
+  a forward left by a crash (removed at the next start), and no router at all (the game goes on as before). A real
+  router gets its first try in the friend test, if the friend's has UPnP on.
+  Removing the forward: it ends by itself an hour after the game closes (renewed every 20 minutes while it runs);
+  the next host start removes a leftover; step 3's launcher removes it as soon as the game closes.
 
 ## Steps (check in after each)
 

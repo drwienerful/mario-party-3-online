@@ -36,6 +36,11 @@ swapped through files in OUT/codes, MP3NET_CODE_DIR), the host listening on all 
 the short code and the rest goes through the mailbox (--mailbox local = tools/fake_ntfy.py on this PC, the default;
 ntfy = the real ntfy.sh; off = the Phase 4 long codes; or a server address. --mailbox-drop N: the local mailbox
 loses every Nth note).
+--upnp-fake [MODE]: with --codes, the host asks tools/fake_igd.py (a pretend router on this PC) for its port forward
+(Phase 5 step 2): MODE ok (default: reports this PC's real internet address), taken (the port is someone else's),
+permanent (only permanent forwards), private (behind another router), vpn (a different internet address). The
+report says what's left on the pretend router after the run. --upnp: the real router (changes it!). Without either,
+UPnP is off (MP3NET_UPNP=0).
 --manual-codes: with --codes, the host uses the short code + mailbox but the players join with its long manual code
 (the "Manual codes" fallback) and reply codes.
 --auto-seats: with --codes, the players don't pick their numbers: the host gives them in join order (--seat-want
@@ -159,6 +164,18 @@ def main():
     # limits), ntfy = the real https://ntfy.sh, off = none (long codes), or a server's address.
     mailbox = args[args.index('--mailbox') + 1] if '--mailbox' in args else 'local'
     mailbox_proc = None
+    igd_proc, igd_state = None, os.path.join(out, 'router.json')
+    if '--upnp-fake' in args and '--codes' in args:
+        mode = args[args.index('--upnp-fake') + 1] if args.index('--upnp-fake') + 1 < len(args) else 'ok'
+        mode = mode if mode in ('ok', 'taken', 'permanent', 'private', 'vpn') else 'ok'
+        igd_port = 19000 + os.getpid() % 500 * 2
+        extra = {'ok': ['--ext', 'stun'], 'taken': ['--ext', 'stun', '--taken', str(net_port)],
+                 'permanent': ['--ext', 'stun', '--permanent-only'], 'private': ['--private'], 'vpn': []}[mode]
+        igd_proc = subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'fake_igd.py'), str(igd_port), '--log',
+                                     os.path.join(out, 'router.log'), '--state', igd_state] + extra,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        say('pretend router (%s) for the host' % mode)
+        time.sleep(3)
     if mailbox == 'local' and '--codes' in args:
         mport = 8790 + os.getpid() % 100
         mailbox_proc = subprocess.Popen([sys.executable, '-I', os.path.join(HERE, 'fake_ntfy.py'), str(mport), '--log',
@@ -256,6 +273,10 @@ def main():
                             if ss == s:
                                 env['MP3NET_SEAT'] = v
                 env['MP3NET_MAILBOX'] = mailbox
+                if igd_proc and s == 0:
+                    env['MP3NET_UPNP_SSDP'] = '127.0.0.1:%d' % igd_port
+                elif '--upnp' not in args:
+                    env['MP3NET_UPNP'] = '0'
             elif s == 0:
                 env.update(MP3NET_HOST=str(net_port), MP3NET_BIND='127.0.0.1')
             else:
@@ -330,6 +351,10 @@ def main():
     for _, s, _, _ in rejoins:  # the second game's folder becomes the copy's (the first: seatNfirst)
         os.rename(os.path.join(out, 'seat%d' % s), os.path.join(out, 'seat%dfirst' % s))
         os.rename(os.path.join(out, 'seat%dr' % s), os.path.join(out, 'seat%d' % s))
+    if igd_proc:
+        time.sleep(1)
+        say('pretend router after the run holds: %s' % open(igd_state).read().replace('\n', ' ').replace('  ', ''))
+        igd_proc.kill()
     if mailbox_proc:
         mailbox_proc.kill()
     if '--auto-seats' in args:  # which player each copy became; the out folders renamed to match (seatN = player N+1)

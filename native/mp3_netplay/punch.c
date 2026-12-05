@@ -12,7 +12,9 @@
 //   Guest (MP3NET_JOIN=<invite code>, MP3NET_SEAT): takes the host's addresses, the player count and the key from
 //         the code, shows its own REPLY code (its internet and home addresses, its seat, a key check) in a window,
 //         and sends to every host address until one answers; that one is used from then on.
-// A host whose port is forwarded still works without the reply: the guest's packets get in anyway.
+// A host whose port is forwarded still works without the reply: the guest's packets get in anyway. Phase 5 step 2:
+// the host asks its router for that forward itself (upnp.c, UPnP) and, if it works, puts the forwarded address in
+// its codes and notes.
 // Tests: MP3NET_CODE_DIR=dir: the host writes dir\invite.txt and reads dir\reply-<seat>.txt; MP3NET_JOIN=@file
 // makes a guest wait for the invite in that file and write its reply to dir\reply-<seat>.txt.
 //
@@ -213,6 +215,9 @@ static struct sockaddr_in ep_addr(uint32_t ip, uint16_t port) {
 }
 
 #include "mailbox.c"  // the encrypted mailbox (Phase 5)
+#include "upnp.c"     // the host's router forward (Phase 5 step 2)
+static DWORD g_upnp_t0;
+static int g_upnp_used;  // 1 = the forward is in our code (players reach us straight)
 
 static void make_short(char* out, size_t cap) {
     uint8_t b[16];
@@ -607,6 +612,17 @@ static void punch_start(void) {
     if (!g_codes) return;
     find_lan();
     stun_begin();
+    if (g_net == 1) {  // the router forward (own thread); its details kept in saves\mp3_netplay for a later cleanup
+        wchar_t w[MAX_PATH];
+        char path[MAX_PATH];
+        swprintf(w, MAX_PATH, L"%ls\\saves", g_data_dir);
+        CreateDirectoryW(w, NULL);
+        swprintf(w, MAX_PATH, L"%ls\\saves\\mp3_netplay", g_data_dir);
+        CreateDirectoryW(w, NULL);
+        snprintf(path, sizeof path, "%ls\\saves\\mp3_netplay\\upnp.txt", g_data_dir);
+        g_upnp_t0 = GetTickCount();
+        upnp_open(ntohs(g_me.lan_port), path);
+    }
     if (g_short && g_net == 2) {  // our id in the mailbox: the same each time this game copy joins this match
         uint8_t buf[SECRET_N + 2 * MAX_PATH + 64], h[32];
         char pc[64] = "";
@@ -680,7 +696,34 @@ static void punch_tick(DWORD now, const uint32_t* got) {
         g_stun_done = 2;
         say("network: no STUN server answered: codes will hold home addresses only\n");
     }
-    if (g_stun_done && !g_my_code[0]) {
+    if (g_stun_done && !g_my_code[0] && g_net == 1 && g_upnp_state == 1 && now - g_upnp_t0 < 4000) {
+        // (the router is still answering: the code waits for it, so it can hold the forwarded address)
+    } else if (g_stun_done && !g_my_code[0]) {
+        if (g_net == 1 && g_upnp_thread) {
+            char t[32];
+            Ep e = {g_upnp_ext_ip, g_upnp_ext_port};
+            ep_text(&e, t, sizeof t);
+            if (g_upnp_state == 1) {
+                say("network: the router hasn't answered about a forward yet (UPnP); going on without it\n");
+            } else if (g_upnp_state != 2) {
+                say("network: no router forward (UPnP): %s; players get in by punching through\n", g_upnp_why);
+            } else if (upnp_is_private(g_upnp_ext_ip)) {
+                say("network: the router forwarded the port, but its internet side is %s, another home or internet "
+                    "company network: no use, removed; players get in by punching through\n", t);
+                upnp_close(0);
+            } else if (g_stun_done == 1 && g_upnp_ext_ip != g_me.pub.ip) {
+                char st[32];
+                ep_text(&g_me.pub, st, sizeof st);
+                say("network: the router forwarded the port at %s, but the internet sees this PC at %s (a VPN?): "
+                    "removed; players get in by punching through\n", t, st);
+                upnp_close(0);
+            } else {
+                g_me.pub = e;
+                g_upnp_used = 1;
+                say("network: the router (%s) forwards %s to this PC (UPnP): players get straight in\n",
+                    g_upnp_router, t);
+            }
+        }
         if (g_net == 1) {
             make_invite(g_short ? g_long_code : g_my_code, sizeof g_my_code);
             if (g_short) {
@@ -837,6 +880,7 @@ static void punch_tick(DWORD now, const uint32_t* got) {
             g_punch_last = now;
         }
         if (g_paste_err[0] && now - g_paste_err_at < 15000) snprintf(status, sizeof status, "%s", g_paste_err);
+        if (g_upnp_used) strncat(status, "Your router opened the game's port (UPnP).\n", sizeof status - strlen(status) - 1);
         for (int s = 1; s < g_seats; s++) {
             char line[96];
             snprintf(line, sizeof line, "Player %d: %s\n", s + 1,
