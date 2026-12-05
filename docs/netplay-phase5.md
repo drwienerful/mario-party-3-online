@@ -67,6 +67,14 @@ the Phase 4 way (long invite code with addresses, reply codes). Direct connect w
   router gets its first try in the friend test, if the friend's has UPnP on.
   Removing the forward: it ends by itself an hour after the game closes (renewed every 20 minutes while it runs);
   the next host start removes a leftover; step 3's launcher removes it as soon as the game closes.
+- 2026-12-05: **Step 3 done**: launcher 0.2.0 (netplay mod 0.2.0). Join = paste the code + Start; the player-number
+  box only appears for a long manual code. The host's window is titled "invite" and shows "N of M players here"
+  (and when the router opened the port). After a hosted game closes, the launcher removes the router forward.
+  Fixed on the way: a player restarting after getting the host's mods could be sent to the host's internet address
+  (the mailbox note replaced the address the host had already answered from). Rehearsed with two launcher copies
+  (tools/np_launcher_test.py: short code, automatic number, pretend router, mod download + restart, forward
+  removed): all ok. The player Read me and the GitHub README (not published yet) describe the one-code way and
+  say plainly that ntfy.sh is used.
 
 ## Steps (check in after each)
 

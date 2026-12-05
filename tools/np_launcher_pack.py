@@ -23,16 +23,18 @@ You need: Mario Party 3: Recompiled installed and working on this PC, with your 
    game by itself, it asks you to pick MarioParty3Recompiled.exe in your normal game folder. Your normal game and
    save are never changed.
    Check your controller once: click Game settings, look in the game's menu, then close the game.
-3. HOST: pick "Host a game", the number of players, and click Start. A "codes" window opens over the game:
-   click Copy and paste your INVITE code to the others in any chat. Each player sends you a REPLY code: paste it in
-   the box and click Add. The match starts once everyone is in.
-4. JOIN: pick "Join a game", click Paste (with the host's invite code copied), pick your player number (2, 3 or 4,
-   each player a different one) and click Start. The "codes" window shows your REPLY code: click Copy and send it
-   to the host.
+3. HOST: pick "Host a game", the number of players, and click Start. A window with your INVITE code opens over
+   the game: click Copy and send the code to the others in any chat. The match starts once everyone is in.
+4. JOIN: copy the host's invite code, pick "Join a game", click Paste and click Start. That's all: the host's game
+   gives you your player number.
+   If you can't get in: the host clicks "Manual codes" in their invite window and sends you that longer code. Paste
+   it, pick your player number (2, 3 or 4, each player a different one) and Start; a window then shows your REPLY
+   code: send it to the host, who pastes it into their window and clicks Add.
 5. If the host has mods you don't, a window asks whether to get them. Yes = they download; close the game when it
    says so, then click Start again in the launcher (it puts the mods in place first).
 
-No router settings are needed. If Windows asks whether to let the game use networks, allow it (Private networks).
+No router settings are needed (if the host's router allows it, the game opens its port by itself while hosting,
+and closes it again). If Windows asks whether to let the game use networks, allow it (Private networks).
 After a test, click "Open logs folder" and send the newest folder (it has no ROM and no personal files).
 '''
 

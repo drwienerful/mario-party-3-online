@@ -1,6 +1,10 @@
 """Rehearse the launcher (netplay Phase 4 step 2) on this PC: two launcher copies (host + guest) made from this PC's
 normal game, codes swapped by files; then the guest lacks a mod, gets it, closes, the launcher installs it and Start
 (sent to the window) rejoins. Copies hold a ROM copy: the folder is deleted at the end.
+Launcher 0.2.0 (Phase 5): the guest joins with the short invite code only (no player number), through a local
+mailbox (tools/fake_ntfy.py); the host asks a pretend router (tools/fake_igd.py) for its forward, and round 3 checks
+that the host's launcher removes it once the host's game closes. Screenshots of both launcher windows (their own
+windows only) go to D:\\Projects\\mp3-online-test\\launcher-shots.
 python -I np_launcher_test.py TOOLS_DIR LAUNCHER_EXE"""
 import ctypes, glob, os, shutil, subprocess, sys, time
 from ctypes import wintypes as wt
@@ -14,6 +18,9 @@ H, G = os.path.join(ROOT, 'H'), os.path.join(ROOT, 'G')
 GAME = os.environ.get('MP3_GAME_EXE', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'MarioParty3Recompiled.exe'))  # the normal game (this repo sits in its folder)
 CODES = os.path.join(ROOT, 'codes')
 u32 = ctypes.windll.user32
+SHOTS = r'D:\Projects\mp3-online-test\launcher-shots'
+MB_PORT, IGD_PORT = 8890, 19400
+ROUTER = os.path.join(ROOT, 'router.json')
 
 
 def log(*a):
@@ -85,7 +92,8 @@ def all_logs(folder):
 
 def start(folder, args, env):
     e = dict(os.environ, MP3_EXTRA='--boot --window 640x480', MP3NET_GIVE_UP='60', MP3NET_FAKE_PAD='1',
-             MP3NET_CODE_DIR=CODES, **env)
+             MP3NET_CODE_DIR=CODES, MP3NET_MAILBOX='http://127.0.0.1:%d' % MB_PORT,
+             MP3NET_UPNP_SSDP='127.0.0.1:%d' % IGD_PORT, **env)
     for k in [k for k in e if k.startswith('MP3NET_') and k in ('MP3NET_HOST', 'MP3NET_JOIN', 'MP3NET_KEY')]:
         del e[k]
     subprocess.Popen([os.path.join(folder, os.path.basename(EXE)), '--game', GAME, '--yes', '--start'] + args, env=e)
@@ -102,6 +110,35 @@ def start(folder, args, env):
             return p
         time.sleep(0.5)
     raise SystemExit('game did not start in ' + folder + ': ' + launcher_status(folder))
+
+
+def shot(folder, name):  # the launcher's own window (PrintWindow), as a PNG
+    import struct, zlib
+    h = launcher_win(folder)
+    if not h:
+        return
+    g32 = ctypes.windll.gdi32
+    r = wt.RECT()
+    u32.GetWindowRect(h, ctypes.byref(r))
+    w, hh = r.right - r.left, r.bottom - r.top
+    wdc = u32.GetDC(h)
+    mdc = g32.CreateCompatibleDC(wdc)
+    bmp = g32.CreateCompatibleBitmap(wdc, w, hh)
+    g32.SelectObject(mdc, bmp)
+    u32.PrintWindow(h, mdc, 2)
+    bi = (ctypes.c_uint32 * 10)(40, w, (-hh) & 0xffffffff, 1 | (32 << 16), 0, 0, 0, 0, 0, 0)
+    buf = ctypes.create_string_buffer(w * hh * 4)
+    g32.GetDIBits(mdc, bmp, 0, hh, buf, bi, 0)
+    g32.DeleteObject(bmp)
+    g32.DeleteDC(mdc)
+    u32.ReleaseDC(h, wdc)
+    raw = buf.raw
+    rows = b''.join(b'\0' + b''.join(raw[(y * w + x) * 4:(y * w + x) * 4 + 3][::-1] for x in range(w)) for y in range(hh))
+    chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+    os.makedirs(SHOTS, exist_ok=True)
+    open(os.path.join(SHOTS, name + '.png'), 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack(
+        '>IIBBBBB', w, hh, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows, 6)) + chunk(b'IEND', b''))
+    log('screenshot', name)
 
 
 def wait_for(cond, secs, what):
@@ -131,6 +168,11 @@ for d in (H, G):
     os.makedirs(d)
     shutil.copy2(EXE, d)
 os.makedirs(CODES)
+helpers = [subprocess.Popen([sys.executable, '-I', os.path.join(TOOLS, 'fake_ntfy.py'), str(MB_PORT)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT),
+           subprocess.Popen([sys.executable, '-I', os.path.join(TOOLS, 'fake_igd.py'), str(IGD_PORT), '--ext', 'stun',
+                             '--state', ROUTER], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)]
+time.sleep(3)
 ok = True
 invite = os.path.join(CODES, 'invite.txt')
 try:
@@ -139,8 +181,14 @@ try:
     ok &= wait_for(lambda: os.path.exists(invite), 60, 'host made its invite code')
     code = open(invite).read().strip()
     log('host launcher says:', launcher_status(H).replace('\n', ' / '))
-    start(G, ['--join', code, '--player', '2'], {'MP3NET_AUTO_ACCEPT': '1'})
+    ok &= len(code) == 23
+    log('invite code is short:', len(code) == 23, code)
+    shot(H, 'host')
+    start(G, ['--join', code], {'MP3NET_AUTO_ACCEPT': '1'})
+    shot(G, 'guest')
     ok &= wait_for(lambda: "seat 1's game set matches" in all_logs(H), 60, 'match started')
+    ok &= wait_for(lambda: 'made this PC player 2' in all_logs(G), 5, 'guest got player 2 from the host')
+    ok &= wait_for(lambda: 'forwards' in all_logs(H), 5, 'host used the (pretend) router forward')
     time.sleep(35)
     log('guest launcher says:', launcher_status(G).replace('\n', ' / '))
     kill_all()
@@ -152,7 +200,7 @@ try:
     start(H, ['--host', '2'], {})
     ok &= wait_for(lambda: os.path.exists(invite), 60, 'host made its invite code')
     code = open(invite).read().strip()
-    start(G, ['--join', code, '--player', '2'], {'MP3NET_AUTO_ACCEPT': '1'})
+    start(G, ['--join', code], {'MP3NET_AUTO_ACCEPT': '1'})
     ok &= wait_for(lambda: os.path.exists(os.path.join(G, 'MP3 Online', 'mods_incoming', 'install.cmd')), 90,
                    'guest got the mods')
     time.sleep(3)
@@ -168,12 +216,23 @@ try:
     ok &= wait_for(lambda: 'back with a changed game set' in all_logs(H), 90, 'host sees the guest back')
     ok &= wait_for(lambda: all_logs(H).count("game set matches") >= 2, 30, 'game sets match')
     time.sleep(35)
+
+    log('--- round 3: the host game closes: its launcher removes the router forward')
+    upnp_txt = os.path.join(H, 'MP3 Online', 'saves', 'mp3_netplay', 'upnp.txt')
+    log('router holds:', open(ROUTER).read().replace('\n', ' '), '| forward file there:', os.path.exists(upnp_txt))
+    kill(H)
+    ok &= wait_for(lambda: open(ROUTER).read().strip() == '{}' and not os.path.exists(upnp_txt), 20,
+                   'forward removed and its file gone')
+    shot(H, 'host-after')
 finally:
     kill_all()
+    for p in helpers:
+        p.kill()
 for name, d in (('HOST', H), ('GUEST', G)):
     print('=====', name)
     for line in all_logs(d).splitlines():
         if 'network:' in line or 'DIFFERENT' in line or 'frames' in line.lower():
             print('  ', line[:200])
-shutil.rmtree(ROOT, ignore_errors=True)  # (the copies hold a ROM copy)
+if not os.environ.get('MP3_REHEARSE_KEEP'):  # (debugging: kept; delete it by hand after)
+    shutil.rmtree(ROOT, ignore_errors=True)  # (the copies hold a ROM copy)
 print("RESULT", "ok" if ok else "FAILED")

@@ -17,6 +17,6 @@ try {
 $out = "$PSScriptRoot\build\Mario Party 3 Online.exe"
 # -static: no MSYS2 DLLs needed at run time (only Windows' own).
 & "$clangBin\clang.exe" -O2 -Wall -Wextra -municode -mwindows -static -o $out "$PSScriptRoot\launcher.c" `
-    "$PSScriptRoot\build\launcher.res.o" -lcomdlg32 -lshell32 -luser32 -lgdi32 -lwinhttp
+    "$PSScriptRoot\build\launcher.res.o" -lcomdlg32 -lshell32 -luser32 -lgdi32 -lwinhttp -lws2_32
 if ($LASTEXITCODE -ne 0) { throw 'clang failed on the launcher' }
 Write-Host "Built $((Resolve-Path $out).Path)"

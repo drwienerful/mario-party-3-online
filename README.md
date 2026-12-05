@@ -3,8 +3,8 @@
 Online play for [Mario Party 3: Recompiled](https://github.com/n64hub/mario-party-3-recomp) (Windows): up to four
 players on their own PCs, each with their own controller, as if they were sitting at one N64.
 
-- **No server, no accounts, no router settings.** Players connect directly to the host's PC by swapping two short
-  codes in any chat (Discord, a text message...).
+- **One code, no accounts, no router settings.** The host sends one short code in any chat (Discord, a text
+  message...); the others paste it and click Start. Players connect directly to the host's PC.
 - **The games stay identical.** Every PC runs the whole game; only the controller inputs travel over the internet,
   and every frame is checked, so a difference would be caught at once.
 - **Mods are matched for you.** If the host plays with mods you don't have, your game offers to download them from
@@ -31,12 +31,13 @@ Mods to play with: see [mario-party-3-mods](https://github.com/drwienerful/mario
 2. The first time, click **Start** (or **Game settings**): the launcher makes the online copy of your game. If it
    can't find your game by itself, it asks you to pick `MarioParty3Recompiled.exe`. Click **Game settings** once to
    check your controller in the game's own menu, then close the game.
-3. **Host:** pick *Host a game*, the number of players, and click **Start**. A *codes* window opens over the game:
-   click **Copy** and send your **invite code** to the others. Each player sends you back a **reply code**: paste
-   it into the box and click **Add**. The match starts on every PC once everyone is in.
-4. **Join:** copy the host's invite code, pick *Join a game*, click **Paste**, pick your player number (2, 3 or 4,
-   each player a different one) and click **Start**. Your codes window shows your **reply code**: **Copy** it and
-   send it to the host.
+3. **Host:** pick *Host a game*, the number of players, and click **Start**. A window with your **invite code**
+   opens over the game: click **Copy** and send it to the others. The match starts on every PC once everyone is in.
+4. **Join:** copy the host's invite code, pick *Join a game*, click **Paste** and **Start**. The host's game gives
+   you your player number.
+   If someone can't get in, the host clicks **Manual codes** in the invite window and sends that longer code
+   instead; the player pastes it, picks a player number (each player a different one) and sends back the **reply
+   code** their game shows, which the host pastes in and clicks **Add**.
 5. Play. The host (player 1) goes through the menus; on the character screen each player picks with their own
    controller.
 
@@ -46,8 +47,9 @@ If Windows asks whether to let the game use networks, allow it (Private networks
 
 - Tested over the internet with **2 players**. 3 and 4 players are built in but not tested over the internet yet.
 - Mini-Game House: the screen after a minigame can freeze in online play (being looked into).
-- If a player's network can't be reached with codes (rare: some phone hotspots and strict work or school
-  networks), they can't join that host yet.
+- If a player's network can't be reached (rare: some phone hotspots and strict work or school networks), they
+  can't join that host yet.
+- Joining with the short code needs [ntfy.sh](https://ntfy.sh) to be up (see below); if it isn't, use Manual codes.
 
 ## Reporting a problem
 
@@ -64,6 +66,13 @@ public issue, describe what happened and paste only the text of `autopsy-seat*.t
   fingerprint of the game's memory is compared every frame. `punch.c` does the connecting: each PC asks a public
   STUN server (Google or Cloudflare) which internet address it has, the players swap those as codes, and both sides
   send to each other at once so each router lets the other in (UDP hole punching).
+- Finding each other (`mailbox.c`): the short invite code holds only a random secret. The PCs swap their
+  addresses as notes on [ntfy.sh](https://ntfy.sh), a free public message service: the notes are encrypted with
+  the secret (AES-256-GCM) under a name made from it, so the service only stores unreadable data, and it deletes
+  notes within 12 hours. Like any website, it does see the internet addresses of the PCs that connect to it.
+  Players then connect directly to the host as above; ntfy.sh is not used during play.
+- `upnp.c`: the host's game asks its router to open the game's port while hosting (UPnP, if the router allows it)
+  and closes it again afterwards.
 - `docs/netplay-*.md`: the design and the step-by-step plans, as they were written.
 - `tools/`: building, packaging and the test tools (two game copies on one PC, playing against each other).
 

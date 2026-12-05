@@ -446,7 +446,7 @@ static DWORD WINAPI cw_thread(LPVOID arg) {
     RegisterClassA(&wc);
     if (!g_game_win || !IsWindow(g_game_win)) EnumWindows(find_game_window, 0);
     if (g_game_win) ClientToScreen(g_game_win, &p);
-    g_cw = CreateWindowExA(WS_EX_TOPMOST, wc.lpszClassName, "Mario Party 3 online: codes",
+    g_cw = CreateWindowExA(WS_EX_TOPMOST, wc.lpszClassName, g_net == 1 ? "Mario Party 3 online: invite" : "Mario Party 3 online: codes",
                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, p.x, p.y, 720, h, NULL, NULL,
                            wc.hInstance, NULL);
     if (!g_cw) return 0;
@@ -796,7 +796,9 @@ static void punch_tick(DWORD now, const uint32_t* got) {
                 if (eps_get(b + 5, n - 5, &e) < 0 || b[4] < 2 || b[4] > MAX_SEATS) continue;
                 g_host_eps = e;
                 g_seats = b[4];
-                g_peer[0] = e.pub.ip ? ep_addr(e.pub.ip, e.pub.port) : ep_addr(e.lan[0], e.lan_port);
+                // (not when the host already answered from an address: e.g. a restart, where the host's punches
+                // come before the note; that address works, the note's internet one may not from here)
+                if (!g_peer_locked) g_peer[0] = e.pub.ip ? ep_addr(e.pub.ip, e.pub.port) : ep_addr(e.lan[0], e.lan_port);
                 g_peer_known[0] = 1;
                 g_have_host_note = 1;
                 {
@@ -880,7 +882,14 @@ static void punch_tick(DWORD now, const uint32_t* got) {
             g_punch_last = now;
         }
         if (g_paste_err[0] && now - g_paste_err_at < 15000) snprintf(status, sizeof status, "%s", g_paste_err);
-        if (g_upnp_used) strncat(status, "Your router opened the game's port (UPnP).\n", sizeof status - strlen(status) - 1);
+        {
+            char line[96];
+            int here = 1;
+            for (int s = 1; s < g_seats; s++) here += got[s] > 0;
+            snprintf(line, sizeof line, "%d of %d players here%s\n", here, g_seats,
+                     g_upnp_used ? "  (your router opened the game's port)" : "");
+            strncat(status, line, sizeof status - strlen(status) - 1);
+        }
         for (int s = 1; s < g_seats; s++) {
             char line[96];
             snprintf(line, sizeof line, "Player %d: %s\n", s + 1,

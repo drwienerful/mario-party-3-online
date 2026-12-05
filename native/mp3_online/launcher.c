@@ -10,13 +10,19 @@
 // (update.c: asks GitHub for the newest version; downloads it only when the player clicks Update).
 // Every start: writes the netplay mod packed inside this .exe into the copy (a newer launcher = a newer mod), puts
 // mods got from a host in place (mods_incoming\install.cmd, made by the netplay mod), sets the MP3NET_* answers the
-// netplay mod reads (the same ones the .bat files set) and starts the game with --boot (no game menu). The invite /
-// reply codes then appear in the netplay mod's own "codes" window over the game.
+// netplay mod reads (the same ones the .bat files set) and starts the game with --boot (no game menu). The host's
+// invite code then appears in the netplay mod's own "codes" window over the game.
+// Version 0.2.0 (Phase 5): the invite code is short and is all a player needs (the rest goes through the netplay
+// mod's mailbox; the host gives out the player numbers). A long manual code (the host's "Manual codes" button)
+// still works: then the player number box appears. After a hosted game closes, the launcher removes the router
+// forward the game asked for (upnp.c; the game itself can't while it closes).
 //
-// For tests (tools/np_launcher_test.py): --game <MarioParty3Recompiled.exe> --host N | --join CODE --player P,
+// For tests (tools/np_launcher_test.py): --game <MarioParty3Recompiled.exe> --host N | --join CODE [--player P],
 // --start (press Start at once), --yes (answer Yes to questions). MP3_EXTRA replaces --boot on the game's command
 // line; other MP3NET_* test settings in the environment (MP3NET_CODE_DIR, MP3NET_FAKE_PAD ...) pass through.
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>  // (upnp.c)
+#include <ws2tcpip.h>
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -30,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <stdint.h>
 
 #define PORT 27016          // the same as the test package (tools/np_package.py)
 #define RES_NRM 101         // packed files (launcher.rc)
@@ -50,6 +57,8 @@ static HANDLE g_game;              // the running game (ours), or NULL
 static int g_game_online;          // 1 = started for online play, 0 = "Game settings"
 static int g_busy;                 // copying
 static int g_auto_start, g_auto_yes;
+static int is_host(void);
+static void show_player_row(void);
 static wchar_t g_status_text[1024];
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -412,7 +421,8 @@ static int launch(int online, int host, int players, const wchar_t* code, int pl
         path(p, g_online, L"netplay-logs");
         CreateDirectoryW(p, NULL);
         if (host) swprintf(logdir, MAX_PATH, L"%ls\\netplay-logs\\%ls-host", g_online, stamp);
-        else swprintf(logdir, MAX_PATH, L"%ls\\netplay-logs\\%ls-player%d", g_online, stamp, player);
+        else if (player) swprintf(logdir, MAX_PATH, L"%ls\\netplay-logs\\%ls-player%d", g_online, stamp, player);
+        else swprintf(logdir, MAX_PATH, L"%ls\\netplay-logs\\%ls-join", g_online, stamp);
         CreateDirectoryW(logdir, NULL);
         SetEnvironmentVariableW(L"MP3NET_LOG", logdir);
         swprintf(p, MAX_PATH, L"%ls\\netplay-files\\noise.txt", g_online);
@@ -426,7 +436,8 @@ static int launch(int online, int host, int players, const wchar_t* code, int pl
             SetEnvironmentVariableW(L"MP3NET_CODES", L"1");
         } else {
             SetEnvironmentVariableW(L"MP3NET_JOIN", code);
-            setenv_int(L"MP3NET_SEAT", player - 1);
+            // short code (player 0): the host gives the number; long manual code: the one picked here
+            if (player) setenv_int(L"MP3NET_SEAT", player - 1);
             // the same network port each time, so a restart (after getting the host's mods) keeps the reply code
             setenv_int(L"MP3NET_LOCAL_PORT", PORT + 10 + player);
         }
@@ -471,6 +482,7 @@ static void set_buttons(void) {
     EnableWindow(g_player, idle && !host);
     EnableWindow(g_lbl_code, !host);
     EnableWindow(g_lbl_player, !host);
+    show_player_row();
 }
 
 static void show_where(void) {
@@ -479,7 +491,8 @@ static void show_where(void) {
     SetWindowTextW(g_where, t);
 }
 
-// The invite code as typed: spaces and line breaks dropped. 1 = looks like an invite code.
+// The invite code as typed: spaces and line breaks dropped. 1 = a short invite code (Phase 5: 4 groups of 5), 2 = a
+// long manual one (Phase 4, with addresses), 0 = neither.
 static int clean_code(wchar_t* code) {
     wchar_t* o = code;
     int dashes = 0, n = 0;
@@ -491,7 +504,17 @@ static int clean_code(wchar_t* code) {
         n++;
     }
     *o = 0;
-    return dashes >= 4 && n >= 25;
+    return n == 23 && dashes == 3 ? 1 : dashes >= 4 && n >= 25 ? 2 : 0;
+}
+
+// The player-number box: only for a long manual code.
+static void show_player_row(void) {
+    wchar_t c[256];
+    int show;
+    GetWindowTextW(g_code, c, 256);
+    show = !is_host() && clean_code(c) == 2;
+    ShowWindow(g_player, show ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_lbl_player, show ? SW_SHOW : SW_HIDE);
 }
 
 static int g_pending_start = 0;  // 1 = Start was clicked before the first copy was made: start once it is done
@@ -500,10 +523,11 @@ static void do_start(void) {
     wchar_t code[256];
     int host = is_host();
     int players = (int)SendMessageW(g_players, CB_GETCURSEL, 0, 0) + 2;
-    int player = (int)SendMessageW(g_player, CB_GETCURSEL, 0, 0) + 2;
+    int player = (int)SendMessageW(g_player, CB_GETCURSEL, 0, 0) + 2, kind;
     GetWindowTextW(g_code, code, 256);
-    if (!host && !clean_code(code)) {
-        status(L"Paste the host's invite code first: the whole line, like M5HJM-9TKD6-....");
+    kind = clean_code(code);
+    if (!host && !kind) {
+        status(L"Paste the host's invite code first: the whole code, like R5ACH-R87RX-3EC1Z-YRYB0.");
         SetFocus(g_code);
         return;
     }
@@ -516,6 +540,7 @@ static void do_start(void) {
         swprintf(b, 8, L"%d", player);
         WritePrivateProfileStringW(L"launcher", L"player", b, g_ini);
     }
+    if (!host && kind == 1) player = 0;  // (short code: the host gives the number)
     WritePrivateProfileStringW(L"launcher", L"invite", host ? L"" : code, g_ini);
     if (!copy_made()) {
         if (!find_game()) {
@@ -529,20 +554,47 @@ static void do_start(void) {
     }
     if (launch(1, host, players, code, player)) {
         if (host)
-            status(L"The game is starting (%d players). A \"codes\" window opens over it:\n"
-                   L"1. Click Copy and paste your INVITE code to the other players (any chat).\n"
-                   L"2. Paste each REPLY code they send back into the box and click Add.\n"
-                   L"The match starts once everyone is in.", players);
-        else
-            status(L"The game is starting as player %d. A \"codes\" window opens over it:\n"
+            status(L"The game is starting (%d players). A window with your INVITE code opens over it:\n"
+                   L"click Copy and send the code to the other players (any chat). They paste it and click Start;\n"
+                   L"the match starts once everyone is in. (If someone can't get in: Manual codes, in that window.)",
+                   players);
+        else if (player)
+            status(L"The game is starting as player %d with a manual code. A \"codes\" window opens over it:\n"
                    L"click Copy and send your REPLY code back to the host (same chat).\n"
                    L"The match starts once the host has added everyone's reply code.", player);
+        else
+            status(L"The game is starting and joining the host's game (the host's game gives you your player "
+                   L"number).\nThe match starts once everyone is in.");
     }
     set_buttons();
 }
 
+// After a hosted game: remove the router forward it asked for (its details: saves\mp3_netplay\upnp.txt), on a
+// thread with short timeouts. The file goes once the router no longer has it.
+static void say(const char* fmt, ...) { (void)fmt; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"  // (the launcher only removes forwards)
+#include "../mp3_netplay/upnp.c"
+#pragma clang diagnostic pop
+static DWORD WINAPI unforward_thread(void* arg) {
+    char p[MAX_PATH], args[300], out[2048];
+    unsigned port = 0;
+    int err = 0;
+    FILE* f;
+    (void)arg;
+    snprintf(p, sizeof p, "%ls\\saves\\mp3_netplay\\upnp.txt", g_online);
+    if (!(f = fopen(p, "r"))) return 0;
+    if (fscanf(f, "%511s %127s %u", g_upnp_ctrl, g_upnp_svc, &port) != 3) port = 0;
+    fclose(f);
+    snprintf(args, sizeof args,
+             "<NewRemoteHost></NewRemoteHost><NewExternalPort>%u</NewExternalPort><NewProtocol>UDP</NewProtocol>", port);
+    if (port && (upnp_soap("DeletePortMapping", args, out, sizeof out, &err) == 200 || err == 714)) DeleteFileA(p);
+    return 0;
+}
+
 static void game_ended(void) {
     int online = g_game_online;
+    if (online) CloseHandle(CreateThread(NULL, 0, unforward_thread, NULL, 0, NULL));
     CloseHandle(g_game);
     g_game = NULL;
     if (install_pending()) {
@@ -614,7 +666,7 @@ static void build_ui(void) {
     g_lbl_code = mk(L"STATIC", L"The host's invite code (paste it):", 0, 40, 142, 300, 20, 0);
     g_code = mk(L"EDIT", code, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 40, 164, 440, 26, ID_CODE);
     g_paste = mk(L"BUTTON", L"Paste", WS_TABSTOP, 488, 164, 72, 26, ID_PASTE);
-    g_lbl_player = mk(L"STATIC", L"Your player number (each player a different one):", 0, 40, 200, 300, 22, 0);
+    g_lbl_player = mk(L"STATIC", L"Manual code: your player number:", 0, 40, 200, 300, 22, 0);
     g_player = mk_combo(340, 197, ID_PLAYER, 2, 4, player);
 
     SendMessageW(host ? g_host : g_join, BM_SETCHECK, BST_CHECKED, 0);
@@ -683,6 +735,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                          L"settings, save and mods are copied again from your normal game. Mods you got from a "
                          L"host are replaced by your normal ones (the host's come back when you join them).")) return 0;
             start_copy(0);
+            return 0;
+        case ID_CODE:
+            if (HIWORD(w) == EN_CHANGE) show_player_row();
             return 0;
         case ID_PASTE:  // the clipboard replaces what is in the box
             SetWindowTextW(g_code, L"");
