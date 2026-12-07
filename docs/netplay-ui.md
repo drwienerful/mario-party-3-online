@@ -316,3 +316,8 @@ today. The approved plan "room inside the game window" therefore needs a change;
   the chaos relay), `MP3NET_TEST_DEAF=1` (nothing to or from the host), `MP3NET_TEST_NOTE_VER=n` (host).
 - **Tests:** `tools/np_room_test.py ... --round 3` (every failure above, launcher screenshots `fail-*.png`),
   `--round 4` (match through the chaos relay, bad_wifi + a 3 s cut), `--round 5` (the "hell" profile).
+- **Chaos results (2026-12-07):** round 4 bad_wifi + 3 s cut: 896 frames, 0 differences. Round 5 "hell" (27% loss,
+  ping ~600 ms, delay 20 frames) first FAILED at frame ~950 (board opening, overlay 0x53): the only real difference was
+  the rumble state D_800BDA00_main, which the game counts down at every screen refresh (real time), not per game frame;
+  only the rumble code reads it, so it went in the noise list. After that: 1793 frames, 0 differences. (The earlier
+  hell pass on game v0.2.18 never had a long wait during a rumble.)

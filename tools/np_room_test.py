@@ -322,6 +322,8 @@ try:
         log('host DIFFERENT lines:', diffs)
         ok &= diffs == 0
         shot(H, '11-host-playing-after-mods')
+        kill_all()
+        time.sleep(3)
     if 3 in ROUNDS:
         log('--- round 3: joining fails: one plain sentence each')
 
@@ -409,7 +411,7 @@ try:
                             '{"duration_ms": 3000}'], capture_output=True)
             time.sleep(25)
         else:
-            time.sleep(40)
+            time.sleep(90)  # (past the board opening, frame ~950 at this delay)
         r = subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(ci['rpc']), 'stats'],
                            capture_output=True, text=True)
         log('  relay stats:', ' '.join(r.stdout.split())[:400])

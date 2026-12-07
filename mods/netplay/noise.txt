@@ -43,6 +43,11 @@
 0x800abe40 0x800abf00  # D_800ABE40_main: 8 queued reads x 4 pads
 0x800abf80 0x800abf86  # D_800ABF80/82/84_main: queue count / read / write positions (the controller thread moves
                        # them). Word-exact rounding also hides D_800ABF86/87 (ports 1-2 auto-repeat timers)
+# Rumble: RetraceCallbackVibrator (vibrator.c) counts each controller's rumble timers down on the controller thread
+# at every screen refresh (real time, not game frames), so after a long network wait during a rumble the PCs' counts
+# differ. Only vibrator.c reads them (its own static); the game decides nothing from them. Found by the chaos "hell"
+# run 2026-12-07 (overlay 0x53, frame ~950).
+0x800bda00 0x800bda30  # D_800BDA00_main: VibratorState x 4 (stat, mode, timers), 0xC each
 # Sound. The sound manager (func_80008320..func_80008CC0_main) and its thread run on the audio clock, not the game's:
 # its memory says which sound chunk is being mixed right now. Only the sound code touches it. (What the game DOES
 # read from sound - "are the sound players idle?" - is handled by the func_80000DF0_main patch, see mod.c.)
