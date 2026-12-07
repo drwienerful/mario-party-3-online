@@ -568,6 +568,12 @@ static int g_pending;                    // this frame's agreed packet isn't her
 static DWORD g_pend_start, g_pend_sent;  // when this frame's wait began; when we last resent
 static uint32_t g_pend_local, g_pend_pads[PAD_WORDS];  // this frame's own flags / controllers (if the match ends)
 static uint32_t g_ended;                 // seat + 1 that left: the match ended (this PC plays on alone)
+#define ENDED_HOST 11       // g_ended: the host ended the match (it left, or pressed End match / Leave)
+#define END_TIMEOUT 0       // g_end_kind: how this PC's g_ended came about: nothing heard for too long
+#define END_BYE 1           //   the player said goodbye (Leave)
+#define END_CHOSEN 2        //   we pressed End match
+static int g_end_kind;
+static void match_ui_setup(void);  // (matchbox.c; net_setup calls it)
 static uint32_t g_host_waiting;          // guest: the host's latest "waiting for" seats
 static DWORD g_host_heard;               // guest: when the host's last packet came
 static DWORD g_give_up = 60000;          // ms without the missing player's packets before the match ends
@@ -1553,7 +1559,8 @@ static void net_setup(void) {
     g_key = key_hash(buf);
     memset(&me, 0, sizeof me);
     me.sin_family = AF_INET;
-    room_open();  // the launcher's room (room.c), if it made one
+    room_open();
+    match_ui_setup();  // the launcher's room (room.c), if it made one
     if (GetEnvironmentVariableA("MP3NET_HOST", buf, sizeof buf)) {
         g_net = 1;
         g_seat = 0;
@@ -1772,6 +1779,12 @@ static void net_receive(void) {
                     memcpy(&g_dig[s][f % NET_RING], &d[i], sizeof d[i]);
                     g_dig_upto[s] = f + 1;
                 }
+            }
+        } else if (g_net == 1 && h.type == PK_BYE && h.seat >= 1 && h.seat < (uint32_t)g_seats && g_rm_playing) {
+            if (!g_ended) {  // a player left on purpose (F8 / Leave match / End match): the match ends for everyone now
+                g_ended = h.seat + 1;
+                g_end_kind = END_BYE;
+                say("network: player %u said goodbye: the match ends\n", h.seat + 1);
             }
         } else if (g_net == 2 && h.type == PK_FRAME && h.seat == (uint32_t)g_seat &&
                    n >= (int)(sizeof h + h.count * REP_WORDS * 4)) {
@@ -1999,6 +2012,8 @@ static void pop_waiting(void) {
     pop_say(text);
 }
 
+#include "matchbox.c"  // the in-match boxes (UI milestone step 3)
+
 // The match is over (a player left, or the host said so): tell the guests (host), then play on alone.
 static uint32_t net_end(uint32_t* pads_out) {
     if (!g_ended) {
@@ -2014,6 +2029,8 @@ static uint32_t net_end(uint32_t* pads_out) {
     g_net_dead = 1;
     g_pending = 0;
     pop_say("");
+    ask_hide(ASK_WAIT);
+    match_ended_say();
     memcpy(pads_out, g_pend_pads, PAD_WORDS * 4);
     return g_pend_local;
 }
@@ -2027,10 +2044,16 @@ static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
     while (g_agreed_upto <= n) {
         DWORD now = GetTickCount();
         if (g_ended) return net_end(pads_out);
-        // Out of patience: a minute (3 at the very start, while everyone's game loads) without the frame.
-        if (now - g_pend_start > (n < 2 + g_delay ? 3 * g_give_up : g_give_up)) return net_end(pads_out);
+        // Out of patience: a minute (3 at the very start, while everyone's game loads) without the frame (plus a
+        // minute for each Keep waiting).
+        if (now - g_pend_start > (n < 2 + g_delay ? 3 * g_give_up : g_give_up) + g_wait_extra) return net_end(pads_out);
         if (now - entered >= budget) {
-            pop_waiting();
+            if (g_room && g_rm_playing) {
+                match_ui_tick();
+                if (match_waiting((now - g_pend_start) / 1000)) return net_end(pads_out);
+            } else {
+                pop_waiting();
+            }
             return 0;
         }
         fd_set rs;
@@ -2047,6 +2070,7 @@ static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
     }
     g_pending = 0;
     if (g_pop_text[0]) pop_say("");
+    match_wait_over();
     if (n >= NET_WAIT_FROM) {
         DWORD w = GetTickCount() - g_pend_start;
         g_wait_ms += w;
@@ -2165,6 +2189,7 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         pads_in[PAD_ERR(0)] = 0;
     }
     if (g_frame == g_break_at) *(uint32_t*)(rdram + (A_RND_SEED - 0x80000000u)) ^= 0x5A5A5A5Au;
+    match_ui_tick();  // (room mode, in a match: F8, Leave match, the boxes)
     if (g_net || g_shared) {  // the same controller count on every PC (see A_NUM_CONTROLLERS_WORD)
         static int said;
         uint32_t* w = (uint32_t*)(rdram + (A_NUM_CONTROLLERS_WORD - 0x80000000u));

@@ -324,12 +324,12 @@ static void room_tick(void) {
     EnableWindow(g_rm_kick, g_room_sel >= 1 && g_rs.p[g_room_sel].here);
     show_if(g_rm_ready, !host && !asking && !playing && g_rs.phase == RP_ROOM);
     set_text_if(g_rm_ready, g_room->ready ? L"Not ready" : L"I'm ready");
-    show_if(g_rm_leave, !asking && !playing);
-    set_text_if(g_rm_leave, host ? L"Close room" : L"Leave room");
+    show_if(g_rm_leave, !asking);
+    set_text_if(g_rm_leave, playing ? L"Leave match" : host ? L"Close room" : L"Leave room");
     show_if(g_rm_hint, !asking);
     if (playing) {
-        swprintf(t, 600, L"%u players. The match is on: play in the game window. Closing the game ends the match "
-                         L"for everyone.", g_rs.players);
+        swprintf(t, 600, L"%u players. The match is on: play in the game window. To leave the match, press F8 in "
+                         L"the game (or Leave match here): it ends for everyone.", g_rs.players);
         set_text_if(g_rm_hint, t);
     } else if (host) {
         set_text_if(g_rm_hint, L"Players join with the room code (Join a game, paste it, Join room). The match "
@@ -378,6 +378,10 @@ static int room_command(int id) {
         g_room_sel = -1;
         return 1;
     case ID_ROOM_LEAVE:
+        if (g_rs.phase == RP_PLAYING) {
+            if (ask_yes(L"Leave the online match? The others can't go on without you.")) InterlockedExchange(&g_room->cmd_leave, 1);
+            return 1;
+        }
         if (g_rs.host && !ask_yes(L"Close the room? Everyone in it is sent back to the start.")) return 1;
         InterlockedExchange(&g_room->cmd_leave, 1);
         return 1;

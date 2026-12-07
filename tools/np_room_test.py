@@ -8,11 +8,14 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            in place and joins the same room again by itself, Ready, Start match
   round 3 (step 2): every way joining can fail, and the one sentence each shows: a typo, an old code, a room that
            never existed, a closed room, a host the player can't reach, another version, no room service
+  round 6 (step 3): in-match boxes: a player leaves (Leave match) -> the host's box says so -> Close the game; the
+           connection is cut -> both games show the waiting box: the host presses End match, the player Keep
+           waiting; the host leaves -> the player's box says the host ended it -> Keep playing offline
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5]   (default 1 and 2)"""
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6]   (default 1 and 2)"""
 import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
@@ -177,8 +180,33 @@ def start(folder, args, env=None, game=True):
     raise SystemExit('game did not start in ' + folder + ': ' + texts(folder))
 
 
-def shot(folder, name):  # the launcher's own window (PrintWindow), as a PNG
-    h = launcher_win(folder)
+def box_win(folder):  # the netplay DLL's in-match box (the game's own window)
+    for h in windows_of(game_pids(folder)):
+        buf = ctypes.create_unicode_buffer(64)
+        u32.GetClassNameW(h, buf, 64)
+        if buf.value == 'mp3net_matchbox':
+            return h
+    return None
+
+
+def box_text(folder):
+    h = box_win(folder)
+    out = []
+    if not h:
+        return ''
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(c, _):
+        buf = ctypes.create_unicode_buffer(512)
+        u32.GetWindowTextW(c, buf, 512)
+        out.append(buf.value)
+        return True
+    u32.EnumChildWindows(h, cb, 0)
+    return ' | '.join(out)
+
+
+def shot(folder, name, h=None):  # the launcher's own window (or h: another of ours) (PrintWindow), as a PNG
+    h = h or launcher_win(folder)
     if not h:
         log('no window for screenshot', name)
         return
@@ -381,6 +409,72 @@ try:
         shot(H, 'fail-host-no-room-service')
         kill_all()
         time.sleep(2)
+    if 6 in ROUNDS:
+        log('--- round 6: in-match boxes')
+        info = os.path.join(ROOT, 'chaos-6.json')
+        relay = subprocess.Popen([sys.executable, '-I', CHAOS, 'relay', '--target', '127.0.0.1:%d' % HOST_PORT,
+                                  '--profile', 'lan', '--info-file', info], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.STDOUT)
+        helpers.append(relay)
+        wait_for(lambda: os.path.exists(info), 20, 'chaos relay up')
+        ci = json.load(open(info))
+
+        def match(host_env, player_env):
+            global ok
+            before = logs(H).count('pressed Start match')
+            clear_invite()
+            start(H, ['--host', '2', '--name', NAMES[0]], host_env)
+            good, code = fresh_invite()
+            ok &= good
+            start(P2, ['--join', code, '--name', NAMES[1], '--ready'],
+                  dict(player_env, MP3NET_TEST_VIA='127.0.0.1:%d' % ci['listen']))
+            ok &= wait_for(lambda: logs(H).count('pressed Start match') > before, 90, 'match started')
+            time.sleep(15)
+
+        # 6a: the player leaves; the host's box says so; Close the game
+        log('6a: Luigi leaves the match')
+        match({'MP3NET_TEST_ENDED': '1'}, {})
+        shot(P2, 'match-1-player-launcher-playing')
+        press(P2, ID_ROOM_LEAVE)  # (--yes: the launcher's question is answered Yes)
+        ok &= wait_for(lambda: not game_pids(P2) and 'You left the match' in texts(P2), 30, "Luigi's game closed: 'You left the match'")
+        ok &= wait_for(lambda: box_win(H) is not None and 'Luigi left the match' in box_text(H), 20, "host's box: 'Luigi left the match'")
+        log('  host box:', box_text(H))
+        shot(H, 'match-2-host-box-player-left', box_win(H))
+        ok &= wait_for(lambda: not game_pids(H) and 'Luigi left the match' in texts(H), 30, "host closed from the box; launcher says why")
+        shot(H, 'match-3-host-launcher-after')
+        kill_all()
+        time.sleep(3)
+        # 6b: the connection is cut: both wait; the host ends it, the player keeps waiting
+        log('6b: the connection is cut for 40 s')
+        match({'MP3NET_TEST_WAIT': '2', 'MP3NET_TEST_ENDED': '1'}, {'MP3NET_TEST_WAIT': '1'})
+        subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(ci['rpc']), 'disconnect',
+                        '{"duration_ms": 40000}'], capture_output=True)
+        ok &= wait_for(lambda: box_win(H) is not None and 'Waiting for Luigi' in box_text(H), 20, "host's box: 'Waiting for Luigi'")
+        shot(H, 'match-4-host-box-waiting', box_win(H))
+        ok &= wait_for(lambda: box_win(P2) is not None and 'Waiting for Mario' in box_text(P2), 20, "Luigi's box: 'Waiting for Mario'")
+        shot(P2, 'match-5-player-box-waiting', box_win(P2))
+        ok &= wait_for(lambda: 'End match pressed' in logs(H), 20, 'host: End match')
+        ok &= wait_for(lambda: not game_pids(H) and "You ended the match: Luigi wasn't answering" in texts(H), 30,
+                       "host closed; launcher: 'You ended the match'")
+        ok &= wait_for(lambda: 'Keep waiting: the match ends at 120 s' in logs(P2), 20, 'Luigi: Keep waiting (another minute)')
+        log("  Luigi's box:", box_text(P2))
+        kill_all()
+        time.sleep(3)
+        # 6c: the host leaves; the player's box says so; Keep playing offline
+        log('6c: Mario (host) leaves the match')
+        match({}, {'MP3NET_TEST_ENDED': '2'})
+        press(H, ID_ROOM_LEAVE)
+        ok &= wait_for(lambda: not game_pids(H) and 'You left the match' in texts(H), 30, "host's game closed: 'You left the match'")
+        ok &= wait_for(lambda: 'The host ended the match' in logs(P2), 20, "Luigi: 'The host ended the match'")
+        shot(P2, 'match-6-player-box-host-ended', box_win(P2))
+        ok &= wait_for(lambda: box_win(P2) is None, 10, 'Luigi pressed Keep playing offline (box gone)')
+        time.sleep(5)
+        ok &= bool(game_pids(P2)) and 'playing offline' in texts(P2)
+        log("  Luigi's game still running:", bool(game_pids(P2)), "| launcher:", [x for x in texts(P2).split(' | ') if 'offline' in x][:1])
+        shot(P2, 'match-7-player-launcher-offline')
+        kill_all()
+        relay.kill()
+        time.sleep(3)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
         if rnd not in ROUNDS:
             continue

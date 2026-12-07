@@ -321,3 +321,27 @@ today. The approved plan "room inside the game window" therefore needs a change;
   the rumble state D_800BDA00_main, which the game counts down at every screen refresh (real time), not per game frame;
   only the rumble code reads it, so it went in the noise list. After that: 1793 frames, 0 differences. (The earlier
   hell pass on game v0.2.18 never had a long wait during a rumble.)
+
+## 9. Step 3 built: in-match boxes (2026-12-07; launcher and netplay 0.5.0)
+
+The game window can't redraw while the game waits for the network, so the boxes are small Win32 windows of the
+netplay DLL (`native/mp3_netplay/matchbox.c`), on their own thread, centred over the game window, clickable without
+taking the keyboard from the game. Only for the launcher's games (room mode); np_test and the .bat package keep the
+old corner note.
+
+| Box | When | Buttons |
+|---|---|---|
+| "Waiting for Luigi ... 12 s / The match ends by itself at 60 s if nobody answers." | a wait in a match passes 3 s (1-3 s: the small note as before) | **Keep waiting** (another minute each time) / **End match** |
+| "Leave the online match? The others can't go on without you." | F8 while the game window is in front | **Keep playing** / **Leave** |
+| "Luigi left the match." / "The host ended the match." / "You ended the match: Luigi wasn't answering." / "Luigi stopped answering, so the match ended." / "The host stopped answering, so the match ended." | the match ends | **Close the game** / **Keep playing offline** |
+
+- **Leaving tells the others at once:** a player sends PK_BYE to the host; the host ends the match for everyone
+  (frame packets' `ended`; 11 = the host ended it). Before, the others waited a minute.
+- **The launcher's room page** has **Leave match** during the match (asks first), and its hint says F8. When the game
+  closes from a box, the launcher shows the reason; "Keep playing offline" puts "You're playing offline now" there.
+- F8 is not used by the recomp (searched its source and RecompFrontend).
+- **Test:** `np_room_test.py --round 6`: a player leaves (host told at once, closes from its box); the connection is
+  cut 40 s (both waiting boxes with names; host End match, player Keep waiting); the host leaves (player told,
+  keeps playing offline). All pass. Box screenshots: room-shots\match-*.png. Test switches MP3NET_TEST_WAIT /
+  MP3NET_TEST_ENDED (press that button 2 s after the box shows). F8 itself can't be pressed by the test (the game
+  window would need focus): your test.
