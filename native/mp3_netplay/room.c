@@ -47,8 +47,12 @@ static struct sockaddr_in g_rm_kicked_addr[8];
 static DWORD g_rm_kicked_at[8];
 static char g_rm_status[400];             // what pop_say would have shown (the handshake's sentence)
 
-static void rm_w(wchar_t* out, int cap, const char* utf8) {
-    if (!MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out, cap)) out[0] = 0;
+static void rm_w(wchar_t* out, int cap, const char* utf8) {  // (too long: cut, never dropped)
+    static wchar_t tmp[2048];
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, tmp, 2048);
+    if (n <= 0) tmp[0] = 0;
+    tmp[2047] = 0;
+    wcsncpy(out, tmp, (size_t)cap - 1);
     out[cap - 1] = 0;
 }
 

@@ -488,3 +488,44 @@ group 3 on.
   Rounds 1 and 6 (old room, in-match boxes) still pass. Fixed on the way: the test helper for the "waiting" box
   pressed Keep waiting every frame (test only; a person's press counts once).
 - **Not tested:** a real controller (no pad here); chat between two real PCs.
+
+## 10. Group 2 built: game check table, the host's options used automatically, out-of-step reports (2026-12-07; 0.7.0)
+
+User: "Yes, group 2".
+
+- **Game check table** (features 8 and 9). New button below the player list: **Check games** (host) / **Game
+  check** (player). It shows a table in place of the list and the chat:
+  - rows = what must match: game program, ROM, each mod (its version), mod order (only when someone differs),
+    Board Movement, Map Scrolling, Character Models, Input Lag, Aspect Ratio, and the save;
+  - columns = the players (host first). Green = same as the host's, red = different (with the player's value, e.g.
+    "Fast", "Off", "Changed", "Different"), grey = being checked, white = the host's own value.
+  - This was turned round from the sketch (rows were players): mods and options don't fit as columns, players do.
+  - The host builds it (`gameset.c gs_table`) and sends it to every player as reliable messages (`MS_CHECK`), so
+    players see the same table.
+  - **Check again** (host): every PC reads its files again (no restart) and sends its game set again; the chat says
+    "Mario is checking everyone's game again ..." and then "Game check done: ...". At most once every 3 s.
+- **The host's options, automatically.** If a player's game differs **only** in game options, their game says so,
+  closes, the launcher writes the host's values into the player's **online copy** (`general.json` /
+  `graphics.json`; the normal game is never touched), and the game starts again and rejoins by itself. The host's
+  chat says "Luigi is restarting their game to use your game options." If the options still differ after that
+  restart, it doesn't try again (it can't loop); the table shows the difference. If mods differ too, the mods
+  question comes first, and Yes brings the options along.
+- **v0.2.59's settings re-checked:** the newer settings (texture filter, refresh rate, mouse, gyro, background input,
+  ...) change only the picture or this PC's own controller, never the game's memory. The 5 options stay the list.
+- **Out-of-step report** (feature 6, report part). The host already compares every frame. Now each player's first
+  difference also goes to everyone's chat, during the match:
+  "Peach's game went out of step with the host's at frame 600 (0:20 in). Differs in: other game memory, such as a
+  random number. Their game may now show something else: to be safe, leave (F8) and start a new match."
+  The "differs in" hint comes from one byte per named area in each frame's fingerprint (players' coins/stars/items,
+  board and turn, game-wide, story mode; else "other game memory"). Once per player per match, like Dolphin.
+- **Chat during the match** now works from the launcher (messages are sent and received on the game's frame loop).
+  The in-game overlay for it is group 3.
+- **Versions:** 0.7.0, note format 4 (a 0.6.0 player is told "different version").
+- **Tests** (`np_room_test.py --round 7 --round 8`, 4 copies on this PC): Luigi's online copy set to Board Movement
+  Fast -> his game restarted by itself and came back with Original (file checked); Yoshi without a mod -> the table
+  shows `!Off` for him, on the host's and on Peach's launcher; Yoshi says No and leaves; Check again -> Luigi and
+  Peach re-read their files, "everyone's game matches"; 3-player match with Peach put out of step on purpose at
+  frame 600 -> the line reached the host's and Luigi's chat; Luigi's chat line typed during the match reached the host.
+- **Fixed on the way:** text longer than a chat line was dropped instead of cut; test launchers ignore real
+  controllers (only scripted presses).
+- **Not tested:** two real PCs.

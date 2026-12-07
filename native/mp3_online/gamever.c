@@ -135,50 +135,73 @@ static int game_program_get(void) {
     return ok;
 }
 
+// One text setting in a settings file of the online copy (general.json, graphics.json): its value replaced, or the
+// setting added first. 1 = the file has it now.
+static int json_set(const wchar_t* file, const char* key, const char* val) {
+    wchar_t p[MAX_PATH];
+    DWORD n = 0;
+    char *js, *out, *k, qk[80];
+    size_t kl, vl = strlen(val);
+    int ok = 0;
+    snprintf(qk, sizeof qk, "\"%s\"", key);
+    kl = strlen(qk);
+    path(p, g_online, file);
+    js = read_all(p, &n);
+    if (!js) {
+        char fresh[200];
+        int m = snprintf(fresh, sizeof fresh, "{\n    %s: \"%s\"\n}\n", qk, val);
+        return write_all(p, fresh, (DWORD)m);
+    }
+    out = malloc(n + kl + vl + 64);
+    if (!out) {
+        free(js);
+        return 0;
+    }
+    if ((k = strstr(js, qk)) != NULL) {  // replace its value
+        char *q1 = strchr(k + kl, '"'), *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+        if (q1 && q2 && (size_t)(q2 - q1 - 1) == vl && strncmp(q1 + 1, val, vl) == 0) {
+            ok = 1;  // already
+        } else if (q1 && q2) {
+            n = (DWORD)sprintf(out, "%.*s%s%s", (int)(q1 + 1 - js), js, val, q2);
+            ok = write_all(p, out, n);
+        }
+    } else if ((k = strchr(js, '{')) != NULL) {  // add it first
+        const char* rest = k + 1;
+        while (*rest == ' ' || *rest == '\r' || *rest == '\n' || *rest == '\t') rest++;
+        n = (DWORD)sprintf(out, "%.*s\n    %s: \"%s\"%s\n    %s", (int)(k + 1 - js), js, qk, val,
+                           *rest == '}' ? "" : ",", rest);
+        ok = write_all(p, out, n);
+    }
+    free(out);
+    free(js);
+    return ok;
+}
+
 // The picture's shape the same on every PC: Aspect Ratio "Original" (4:3) in the online copy's graphics.json. With
 // "Expand" the game (v0.2.59) lays out its picture and part of its memory by each window's shape, so players with
 // differently shaped windows would differ (2026-12-07 tests). Done before every start; the player's normal game keeps
 // its own setting.
-static void aspect_original(void) {
-    wchar_t p[MAX_PATH];
-    DWORD n = 0;
-    char *js, *out, *k;
-    path(p, g_online, L"graphics.json");
-    js = read_all(p, &n);
-    if (!js) {
-        static const char fresh[] = "{\n    \"ar_option\": \"Original\"\n}\n";
-        write_all(p, fresh, sizeof fresh - 1);
-        return;
+static void aspect_original(void) { json_set(L"graphics.json", "ar_option", "Original"); }
+
+// Before a restart in a room (Lobby v2 group 2): the host's game options that differ, from the game (room block
+// host_opts, one per line: "general.json board_movement Fast"). Only these two files and plain words are taken.
+// Returns how many were put in.
+static int host_opts_apply(const wchar_t* lines) {
+    int n = 0;
+    char all[800], *line, *next;
+    if (!WideCharToMultiByte(CP_UTF8, 0, lines, -1, all, sizeof all, NULL, NULL)) return 0;
+    for (line = all; line && *line; line = next) {
+        char file[32], key[48], val[48];
+        wchar_t wf[32];
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        if (sscanf(line, "%31s %47s %47s", file, key, val) != 3) continue;
+        if (strcmp(file, "general.json") && strcmp(file, "graphics.json")) continue;
+        if (strspn(key, "abcdefghijklmnopqrstuvwxyz_") != strlen(key)) continue;
+        if (strspn(val, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.") != strlen(val)) continue;
+        if (!strcmp(key, "ar_option")) continue;  // (always Original: aspect_original)
+        MultiByteToWideChar(CP_UTF8, 0, file, -1, wf, 32);
+        n += json_set(wf, key, val);
     }
-    out = malloc(n + 64);
-    if (!out) {
-        free(js);
-        return;
-    }
-    if ((k = strstr(js, "\"ar_option\"")) != NULL) {  // replace its value
-        char *q1 = strchr(k + 11, '"'), *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
-        if (!q1 || !q2) {
-            free(out);
-            free(js);
-            return;
-        }
-        if ((size_t)(q2 - q1 - 1) == strlen("Original") && strncmp(q1 + 1, "Original", 8) == 0) {
-            free(out);
-            free(js);
-            return;  // already
-        }
-        n = (DWORD)sprintf(out, "%.*sOriginal%s", (int)(q1 + 1 - js), js, q2);
-    } else if ((k = strchr(js, '{')) != NULL) {  // add it first
-        const char* rest = k + 1;
-        while (*rest == ' ' || *rest == '\r' || *rest == '\n' || *rest == '\t') rest++;
-        n = (DWORD)sprintf(out, "%.*s\n    \"ar_option\": \"Original\"%s\n    %s", (int)(k + 1 - js), js,
-                           *rest == '}' ? "" : ",", rest);
-    } else {
-        free(out);
-        free(js);
-        return;
-    }
-    write_all(p, out, n);
-    free(out);
-    free(js);
+    return n;
 }

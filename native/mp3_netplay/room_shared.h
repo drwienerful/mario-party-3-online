@@ -15,11 +15,13 @@
 #include <stdint.h>
 
 #define ROOM_MAGIC 0x4D52334Du  // "M3RM"
-#define ROOM_VERSION 2  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info)
+#define ROOM_VERSION 3  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
+                        // (the game check table, the host's options for a restart)
 #define ROOM_SEATS 4
 #define ROOM_NAME_MAX 16  // characters a name may have
 #define ROOM_CHAT_LINES 48  // the room's chat: the last this many lines
 #define ROOM_CHAT_MAX 120   // characters in one chat line
+#define ROOM_CHECK_ROWS 24  // the game check table: at most this many rows (program, ROM, mods, options, save)
 
 enum {
     RP_CONNECTING = 0,  // looking for the host / the room is being made
@@ -50,6 +52,22 @@ typedef struct {
     wchar_t name[ROOM_NAME_MAX + 1];
     wchar_t text[ROOM_CHAT_MAX * 2 + 1];  // (system lines can be longer than typed ones)
 } RoomLine;
+
+enum {  // RoomCell.state: one cell of the game check table
+    CK_NONE = 0,  // nobody in that seat
+    CK_OK = 1,    // the same as the host's (green)
+    CK_DIFF = 2,  // different from the host's (red): text says how
+    CK_WAIT = 3,  // not known yet / being checked again (grey)
+    CK_INFO = 4,  // the host's own column: what everyone else is compared with (white)
+};
+typedef struct {
+    uint32_t state;   // CK_*
+    wchar_t text[20]; // "OK", "1.2.0", "Fast", "Off", "Different", "Got it" ...
+} RoomCell;
+typedef struct {
+    wchar_t name[40];  // "Game program", "ROM", "Mod: mp3_netplay", "Board Movement", "Save"
+    RoomCell c[ROOM_SEATS];
+} RoomCheckRow;
 
 typedef struct {
     uint32_t here;   // 1 = in the room
@@ -85,6 +103,14 @@ typedef struct {
     uint32_t port;                    // the game's network port
     uint32_t upnp;                    // the router forward: 0 off, 1 asking, 2 open, 3 the router said no
     wchar_t upnp_why[160];            // upnp 3: why
+    // the game check table (Lobby v2 group 2): rows = what must match, columns = seats; the host makes it, players get
+    // a copy through the room's messages
+    uint32_t check_n;                 // rows
+    uint32_t check_busy;              // host: re-checking now (Check again)
+    RoomCheckRow check[ROOM_CHECK_ROWS];
+    // RP_RESTART: the host's game options to put in the online copy before the game starts again, one per line:
+    // "general.json board_movement Fast" ("" = none; only mods)
+    wchar_t host_opts[400];
     // ---- written by the launcher ----
     volatile long ready;        // player: 1 = Ready (a state)
     volatile long cmd_start;    // host: 1 = Start match
@@ -95,6 +121,7 @@ typedef struct {
     volatile long chat_seq;     // bumped after writing chat_out (one line to send)
     wchar_t chat_out[ROOM_CHAT_MAX + 1];
     wchar_t kick_reason[80];    // host: written before cmd_kick ("" = no reason)
+    volatile long cmd_check;    // host: 1 = check everyone's game again (Check again)
 } RoomShm;
 
 #endif

@@ -6,8 +6,11 @@
 //   - the players: #, name, ports, ping, game (same / different / getting mods ...), version, Ready;
 //   - one sentence on what's happening;
 //   - the room's chat (typed lines, quick messages, and the room's own lines: joined, left, removed, differs);
-//   - the buttons: host Start match / Remove player (with a reason) / Close room; player I'm ready / Leave room; the
-//     mods question Yes / No.
+//   - the buttons: host Start match / Remove player (with a reason) / Check games / Close room; player I'm ready /
+//     Game check / Leave room; the mods question Yes / No;
+//   - Check games (Lobby v2 group 2): a table in place of the list and the chat: rows = what must match (game program,
+//     ROM, each mod, each game option, the save), columns = the players; green = the same as the host's, red =
+//     different (how), grey = being checked. The host's Check again has every PC look at its files again.
 // The game's netplay DLL fills the shared block (../mp3_netplay/room_shared.h) and reads the buttons from it; the
 // launcher reads it 10 times a second. Everything works with the mouse, the keyboard (Tab, Enter) or a controller
 // (pad.c): the control that has the focus gets a yellow frame.
@@ -15,7 +18,8 @@
 
 enum { ID_ROOM_COPY = 40, ID_ROOM_MANUAL, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_LEAVE, ID_ROOM_READY, ID_ROOM_YES,
        ID_ROOM_NO, ID_ROOM_ADV, ID_ROOM_CHATEDIT, ID_ROOM_SEND, ID_ROOM_QUICK, ID_ROOM_QLIST, ID_ROOM_BACK,
-       ID_ROOM_KICK_GO, ID_ROOM_KICK_WHY, ID_ROOM_COPY_LOCAL, ID_ROOM_COPY_EXT, ID_ROOM_PORT, ID_ROOM_UPNP };
+       ID_ROOM_KICK_GO, ID_ROOM_KICK_WHY, ID_ROOM_COPY_LOCAL, ID_ROOM_COPY_EXT, ID_ROOM_PORT, ID_ROOM_UPNP,
+       ID_ROOM_CHECK, ID_ROOM_RECHECK };
 #define ROOM_TIMER 7
 #define GET_Y_LPARAM_(lp) ((int)(short)HIWORD(lp))
 #define DOOR_W 580  // the window's size: Host / Join page
@@ -39,10 +43,12 @@ static HWND g_rm_title, g_rm_code_lbl, g_rm_code, g_rm_copy, g_rm_list, g_rm_sta
 static HWND g_rm_chat, g_rm_edit, g_rm_send, g_rm_quick, g_rm_qlist;  // chat
 static HWND g_rm_back, g_rm_panel_t;                                  // any panel: Back, its title
 static HWND g_rm_kwhy, g_rm_kgo;                                      // Remove player: reason, Remove
+static HWND g_rm_check, g_rm_ctable, g_rm_recheck, g_rm_cback;         // Check games: button, table, Check again, Back
+static DWORD g_recheck_at;                                            // when Check again was pressed
 static HWND g_adv_l1, g_adv_local, g_adv_cl, g_adv_l2, g_adv_ext, g_adv_ce, g_adv_l3, g_adv_port, g_adv_upnp,
     g_adv_router, g_adv_manual, g_adv_note;                           // Advanced
 static HFONT g_font_mono, g_font_list, g_font_list_b;
-enum { PANEL_CHAT, PANEL_ADV, PANEL_KICK, PANEL_QUICK };
+enum { PANEL_CHAT, PANEL_ADV, PANEL_KICK, PANEL_QUICK, PANEL_CHECK };
 static int g_panel;          // what the middle of the page shows
 static int g_kick_seat = -1; // PANEL_KICK: who
 static uint32_t g_chat_seen; // chat lines drawn so far (scroll to the newest when it changes)
@@ -276,6 +282,85 @@ static LRESULT CALLBACK chat_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, m, wp, lp);
 }
 
+// ---- the game check table (drawn here) ----
+static LRESULT CALLBACK check_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        RECT r;
+        HDC dc = BeginPaint(w, &ps);
+        HBRUSH bg = CreateSolidBrush(RGB(22, 26, 44));
+        uint32_t n = g_rs_ok ? g_rs.check_n : 0;
+        int col0 = S(270), colw = (S(748) - col0 - S(10)) / ROOM_SEATS, y, rowh, differ = 0, waiting = 0;
+        const wchar_t* top;
+        GetClientRect(w, &r);
+        FillRect(dc, &r, bg);
+        DeleteObject(bg);
+        SetBkMode(dc, TRANSPARENT);
+        if (n > ROOM_CHECK_ROWS) n = ROOM_CHECK_ROWS;
+        for (uint32_t i = 0; i < n; i++) {
+            for (int s = 1; s < ROOM_SEATS; s++) {
+                differ |= g_rs.check[i].c[s].state == CK_DIFF;
+                waiting |= g_rs.check[i].c[s].state == CK_WAIT;
+            }
+        }
+        top = !n          ? L"The table comes once the host's game is in the room ..."
+              : differ    ? L"Red = different from the host's game. A player with red can't play until it matches."
+              : waiting   ? L"Checking ..."
+              : g_rs.p[1].here || g_rs.p[2].here || g_rs.p[3].here ? L"Everyone's game matches the host's."
+                                                                     : L"Nobody else is here yet: this is the host's game.";
+        {
+            RECT rr = {S(10), S(6), r.right - S(10), S(28)};
+            SelectObject(dc, g_font_list_b);
+            SetTextColor(dc, differ ? RGB(255, 140, 120) : RGB(220, 225, 245));
+            DrawTextW(dc, top, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        // header: the players
+        SelectObject(dc, g_font_list_b);
+        SetTextColor(dc, RGB(150, 160, 200));
+        {
+            RECT rr = {S(10), S(34), col0, S(54)};
+            DrawTextW(dc, L"What must match", -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        for (int s = 0; s < ROOM_SEATS; s++) {
+            wchar_t t[48];
+            RECT rr = {col0 + s * colw, S(34), col0 + (s + 1) * colw - S(4), S(54)};
+            if (!g_rs.p[s].here) continue;
+            swprintf(t, 48, L"%d %ls%ls", s + 1, g_rs.p[s].name[0] ? g_rs.p[s].name : L"?", s == 0 ? L" (host)" : L"");
+            SetTextColor(dc, g_rs.p[s].you ? RGB(255, 214, 90) : RGB(150, 160, 200));
+            DrawTextW(dc, t, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        rowh = n ? (r.bottom - S(60)) / (int)n : S(20);
+        if (rowh > S(22)) rowh = S(22);
+        y = S(58);
+        SelectObject(dc, g_font_list);
+        for (uint32_t i = 0; i < n; i++, y += rowh) {
+            const RoomCheckRow* row = &g_rs.check[i];
+            RECT rr = {S(10), y, col0 - S(6), y + rowh};
+            if (i % 2) {
+                RECT band = {S(4), y, r.right - S(4), y + rowh};
+                HBRUSH b2 = CreateSolidBrush(RGB(30, 35, 58));
+                FillRect(dc, &band, b2);
+                DeleteObject(b2);
+            }
+            SetTextColor(dc, RGB(220, 225, 245));
+            DrawTextW(dc, row->name, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            for (int s = 0; s < ROOM_SEATS; s++) {
+                const RoomCell* c = &row->c[s];
+                RECT cr = {col0 + s * colw, y, col0 + (s + 1) * colw - S(4), y + rowh};
+                if (c->state == CK_NONE) continue;
+                SetTextColor(dc, c->state == CK_OK     ? RGB(110, 220, 120)
+                                 : c->state == CK_DIFF ? RGB(255, 110, 90)
+                                 : c->state == CK_WAIT ? RGB(130, 136, 160)
+                                                       : RGB(235, 235, 245));
+                DrawTextW(dc, c->text, -1, &cr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            }
+        }
+        EndPaint(w, &ps);
+        return 0;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+
 static WNDPROC g_edit_proc0;
 static LRESULT CALLBACK edit_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {  // the chat box: Enter sends
     if (m == WM_GETDLGCODE && lp && ((MSG*)lp)->message == WM_KEYDOWN && ((MSG*)lp)->wParam == VK_RETURN)
@@ -311,6 +396,9 @@ static void room_build(HINSTANCE inst) {
     wc.lpfnWndProc = chat_proc;
     wc.lpszClassName = L"mp3online_chat";
     RegisterClassW(&wc);
+    wc.lpfnWndProc = check_proc;
+    wc.lpszClassName = L"mp3online_check";
+    RegisterClassW(&wc);
 
     g_rm_title = mk(L"STATIC", L"", 0, 16, 12, 600, 30, 0);
     SendMessageW(g_rm_title, WM_SETFONT, (WPARAM)g_font_big, 0);
@@ -322,6 +410,11 @@ static void room_build(HINSTANCE inst) {
     g_rm_list = CreateWindowExW(0, L"mp3online_players", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP, S(16), S(92), S(748),
                                 S(LIST_HEAD + ROOM_SEATS * LIST_ROW + 6), g_win, NULL, inst, NULL);
     g_rm_kick = mk(L"BUTTON", L"Remove player", WS_TABSTOP, 16, 272, 130, 28, ID_ROOM_KICK);
+    g_rm_check = mk(L"BUTTON", L"Check games", WS_TABSTOP, 156, 272, 130, 28, ID_ROOM_CHECK);
+    g_rm_ctable = CreateWindowExW(0, L"mp3online_check", L"", WS_CHILD, S(16), S(92), S(748), S(428), g_win, NULL, inst,
+                                  NULL);
+    g_rm_recheck = mk(L"BUTTON", L"Check again", WS_TABSTOP, 16, 528, 140, 28, ID_ROOM_RECHECK);
+    g_rm_cback = mk(L"BUTTON", L"Back (B)", WS_TABSTOP, 664, 528, 100, 28, ID_ROOM_BACK);
     g_rm_status = mk(L"STATIC", L"", SS_LEFT, 16, 306, 748, 40, 0);
     SendMessageW(g_rm_status, WM_SETFONT, (WPARAM)g_font_list_b, 0);
     // the middle: chat (or one of the panels in its place)
@@ -392,7 +485,7 @@ static HWND* room_all(size_t* n) {
                    g_rm_leave, g_rm_ready, g_rm_q, g_rm_yes, g_rm_no, g_rm_hint, g_rm_adv, g_rm_chat, g_rm_edit,
                    g_rm_send, g_rm_quick, g_rm_qlist, g_rm_back, g_rm_panel_t, g_rm_kwhy, g_rm_kgo, g_adv_l1,
                    g_adv_local, g_adv_cl, g_adv_l2, g_adv_ext, g_adv_ce, g_adv_l3, g_adv_port, g_adv_upnp,
-                   g_adv_router, g_adv_manual, g_adv_note};
+                   g_adv_router, g_adv_manual, g_adv_note, g_rm_check, g_rm_ctable, g_rm_recheck, g_rm_cback};
     *n = sizeof list / sizeof *list;
     memcpy(all, list, sizeof list);
     return all;
@@ -457,7 +550,15 @@ static int room_upnp(void) { return GetPrivateProfileIntW(L"launcher", L"upnp", 
 static void room_panel_show(int asking, int playing) {
     int host = (int)g_rs.host, mid = !asking;
     int chat = mid && g_panel == PANEL_CHAT, quick = mid && g_panel == PANEL_QUICK, adv = mid && g_panel == PANEL_ADV,
-        kick = mid && g_panel == PANEL_KICK;
+        kick = mid && g_panel == PANEL_KICK, check = mid && g_panel == PANEL_CHECK;
+    show_if(g_rm_ctable, check);
+    show_if(g_rm_recheck, check && host);
+    show_if(g_rm_cback, check);
+    EnableWindow(g_rm_recheck, g_rs.phase == RP_ROOM && !g_rs.check_busy && GetTickCount() - g_recheck_at > 3000);
+    show_if(g_rm_list, !asking && !check);
+    show_if(g_rm_status, !check);
+    show_if(g_rm_check, !asking && !playing && !check && g_rs.phase >= RP_ROOM);
+    SetWindowPos(g_rm_check, NULL, S(host ? 156 : 16), S(272), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     show_if(g_rm_chat, chat);
     show_if(g_rm_edit, chat || quick);
     show_if(g_rm_send, chat || quick);
@@ -507,10 +608,15 @@ static void room_tick(void) {
         static DWORD ask_seen;
         if (!asking) ask_seen = 0;
         else if (!ask_seen) ask_seen = GetTickCount();
-        if (g_auto_start && g_auto_yes && asking && !g_room->mods_answer && GetTickCount() - ask_seen > 4000)
+        if (g_auto_start && g_auto_yes && !g_auto_ask && asking && !g_room->mods_answer && GetTickCount() - ask_seen > 4000)
             InterlockedExchange(&g_room->mods_answer, 1);
     }
     if (g_panel == PANEL_KICK && (g_kick_seat < 1 || !g_rs.p[g_kick_seat].here)) room_panel(PANEL_CHAT);  // gone
+    {  // (Check again comes back 3 s after a press)
+        static int re_was;
+        int re = GetTickCount() - g_recheck_at > 3000;
+        if (re != re_was) re_was = re, last_ok = 0;
+    }
     if (last_ok && !memcmp(&last, &g_rs, sizeof last) && last_sel == g_room_sel && last_panel == g_panel) return;
     last = g_rs;
     last_ok = 1;
@@ -524,13 +630,11 @@ static void room_tick(void) {
     }
     set_text_if(g_rm_status, g_rs.status);
     show_if(g_rm_title, 1);
-    show_if(g_rm_status, 1);
     show_if(g_rm_code_lbl, host);
     show_if(g_rm_code, host);
     show_if(g_rm_copy, host);
     set_text_if(g_rm_code, g_rs.code[0] ? g_rs.code : L"(making it ...)");
     EnableWindow(g_rm_copy, g_rs.code[0] != 0);
-    show_if(g_rm_list, !asking);
     show_if(g_rm_q, asking);
     show_if(g_rm_yes, asking);
     show_if(g_rm_no, asking);
@@ -541,7 +645,8 @@ static void room_tick(void) {
     room_panel_show(asking, playing);
     show_if(g_rm_start, host && !playing);
     EnableWindow(g_rm_start, g_rs.can_start);
-    show_if(g_rm_kick, host && !playing && !asking);
+    show_if(g_rm_kick, host && !playing && !asking && g_panel != PANEL_CHECK);
+    set_text_if(g_rm_check, host ? L"Check games" : L"Game check");
     EnableWindow(g_rm_kick, g_room_sel >= 1 && g_rs.p[g_room_sel].here);
     show_if(g_rm_ready, !host && !asking && !playing && g_rs.phase == RP_ROOM);
     set_text_if(g_rm_ready, g_room->ready ? L"Not ready" : L"I'm ready");
@@ -583,8 +688,23 @@ static void room_tick(void) {
         SetWindowTextW(g_rm_chat, all);
         g_chat_seen = g_rs.chat_n;
     }
+    {  // the table as text (tests read it): "row: cell, cell | ..."
+        wchar_t all[2400] = L"";
+        for (uint32_t i = 0; i < g_rs.check_n && i < ROOM_CHECK_ROWS; i++) {
+            size_t k = wcslen(all);
+            swprintf(all + k, 2400 - k, L"%ls%ls:", k ? L" | " : L"", g_rs.check[i].name);
+            for (int s = 0; s < ROOM_SEATS; s++) {
+                const RoomCell* c = &g_rs.check[i].c[s];
+                k = wcslen(all);
+                if (c->state != CK_NONE)
+                    swprintf(all + k, 2400 - k, L" %ls%ls", c->state == CK_DIFF ? L"!" : L"", c->text);
+            }
+        }
+        set_text_if(g_rm_ctable, all);
+    }
     InvalidateRect(g_rm_list, NULL, FALSE);
     InvalidateRect(g_rm_chat, NULL, FALSE);
+    InvalidateRect(g_rm_ctable, NULL, FALSE);
 }
 
 static void copy_text(const wchar_t* s, HWND button) {
@@ -637,7 +757,8 @@ static void room_panel(int p) {
         SendMessageW(g_rm_kwhy, CB_SETCURSEL, 0, 0);
     }
     room_panel_show(g_rs.phase == RP_MODS_ASK, g_rs.phase == RP_PLAYING);
-    SetFocus(p == PANEL_QUICK ? g_rm_qlist : p == PANEL_ADV ? g_adv_cl : p == PANEL_KICK ? g_rm_kwhy : g_rm_edit);
+    SetFocus(p == PANEL_QUICK ? g_rm_qlist : p == PANEL_ADV ? g_adv_cl : p == PANEL_KICK ? g_rm_kwhy
+             : p == PANEL_CHECK ? (g_rs.host ? g_rm_recheck : g_rm_cback) : g_rm_edit);
     InvalidateRect(g_win, NULL, TRUE);
 }
 
@@ -694,6 +815,16 @@ static int room_command(int id, int code) {
         room_panel(PANEL_KICK);
         return 1;
     case ID_ROOM_KICK_WHY:
+        return 1;
+    case ID_ROOM_CHECK:
+        room_panel(g_panel == PANEL_CHECK ? PANEL_CHAT : PANEL_CHECK);
+        return 1;
+    case ID_ROOM_RECHECK:
+        if (g_rs.host && g_rs.phase == RP_ROOM && GetTickCount() - g_recheck_at > 3000) {
+            g_recheck_at = GetTickCount();
+            InterlockedExchange(&g_room->cmd_check, 1);
+            room_panel_show(0, 0);
+        }
         return 1;
     case ID_ROOM_KICK_GO: {
         wchar_t why[80];

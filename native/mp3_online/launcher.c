@@ -60,7 +60,7 @@ static int g_dpi = 96;
 static HANDLE g_game;              // the running game (ours), or NULL
 static int g_game_online;          // 1 = started for online play, 0 = "Game settings"
 static int g_busy;                 // copying
-static int g_auto_start, g_auto_yes;
+static int g_auto_start, g_auto_yes, g_auto_ask;  // (tests: --ask leaves the room's mods question to the test)
 static int is_host(void);
 static void show_player_row(void);
 static wchar_t g_status_text[1024];
@@ -672,10 +672,15 @@ static void game_ended(void) {
         phase = (int)g_rs.phase;
         wcscpy(why, g_rs.status);
     }
-    if (online && phase == RP_RESTART) {  // got the host's mods: put them in place and join the same room again
-        status(L"Putting the host's mods in place ...");
+    if (online && phase == RP_RESTART) {  // the host's mods and/or options: put them in place, join the same room again
+        int opts = host_opts_apply(g_rs.host_opts), ok;
+        status(opts ? L"Using the host's game options ..." : L"Putting the host's mods in place ...");
         UpdateWindow(g_status);
-        if (run_install() && launch(1, 0, g_room_last_code, 0)) {
+        // (MP3NET_OPTS_APPLIED: the game won't restart again for options in this room, so it can never loop)
+        SetEnvironmentVariableW(L"MP3NET_OPTS_APPLIED", opts ? L"1" : NULL);
+        ok = run_install() && launch(1, 0, g_room_last_code, 0);
+        SetEnvironmentVariableW(L"MP3NET_OPTS_APPLIED", NULL);
+        if (ok) {
             room_show(1);
             room_tick();
             set_buttons();
@@ -967,6 +972,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     for (int i = 1; i < argc; i++) {
         if (!wcscmp(argv[i], L"--start")) g_auto_start = 1;
         else if (!wcscmp(argv[i], L"--yes")) g_auto_yes = 1;
+        else if (!wcscmp(argv[i], L"--ask")) g_auto_ask = 1;
         else if (!wcscmp(argv[i], L"--ready")) g_auto_ready = 1;
         else if (i + 1 < argc && !wcscmp(argv[i], L"--game")) {
             wcscpy(g_game_dir, argv[++i]);

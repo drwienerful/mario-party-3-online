@@ -53,6 +53,7 @@ static void pad_load(void) {
 
 static WORD pad_read(void) {  // XB_* bits of every controller together
     WORD b = 0;
+    if (g_auto_start) return 0;  // (test launchers: never a real controller; MP3ONLINE_TEST_PAD presses for them)
     if (g_xget) {
         for (DWORD i = 0; i < 4; i++) {
             XState st;

@@ -15,6 +15,9 @@
 enum {
     MS_CHAT = 1,  // player -> host: a chat line (UTF-8)
     MS_LINE = 2,  // host -> player: a line for the room's chat: u8 kind (RL_*), u8 seat (255 = none), name\0 text\0
+    MS_CHECK = 3,    // host -> player: a row of the game check table: u8 row, u8 rows, u8 busy, name\0, then per seat
+                     // u8 state (CK_*), text\0
+    MS_RECHECK = 4,  // host -> player: check your game again and send it (Check again)
 };
 typedef struct {
     uint16_t len;
@@ -184,8 +187,19 @@ static void rm_clean(char* t) {
 }
 
 // A message arrived (msg_packet's deliver).
+static volatile LONG g_recheck_req;  // player: the host asked us to check our game again
+static void chk_row_in(const uint8_t* d, size_t len);
 static void rm_deliver(int p, int kind, const uint8_t* data, size_t len) {
     char t[MSG_MAX + 1];
+    if (g_net == 2 && kind == MS_CHECK) {
+        chk_row_in(data, len);
+        return;
+    }
+    if (g_net == 2 && kind == MS_RECHECK) {
+        say("network: the host asked us to check our game again\n");
+        InterlockedExchange(&g_recheck_req, 1);
+        return;
+    }
     if (g_net == 1 && kind == MS_CHAT && p >= 1 && p < MAX_SEATS) {
         memcpy(t, data, len);
         t[len] = 0;
@@ -222,4 +236,87 @@ static void room_chat_tick(void) {
     if (!t[0]) return;
     if (g_net == 1) room_line(RL_CHAT, 0, g_rm_name[0], "%s", t);
     else if (g_seat_ready) msg_send(0, MS_CHAT, t, strlen(t));
+}
+
+// ---- the game check table (Lobby v2 group 2) ----
+// The host makes it (gs_table) every room turn; when it changes it goes into this PC's block and, as MS_CHECK rows, to
+// every player (all rows again, at most every 500 ms, and only when the player's message queue has room for them).
+static GcTable g_chk;
+static uint64_t g_chk_hash, g_chk_sent[MAX_SEATS];
+static DWORD g_chk_sent_at[MAX_SEATS];
+static int g_chk_busy;
+
+static void chk_row_block(int i, int n, int busy, const GcRow* r) {  // one row into this PC's block
+    RoomCheckRow* o;
+    if (!g_room || i < 0 || i >= ROOM_CHECK_ROWS) return;
+    rm_begin();
+    o = &g_room->check[i];
+    rm_w(o->name, 40, r->name);
+    for (int s = 0; s < ROOM_SEATS; s++) {
+        o->c[s].state = s < MAX_SEATS ? r->c[s].state : CK_NONE;
+        rm_w(o->c[s].text, 20, s < MAX_SEATS ? r->c[s].text : "");
+    }
+    g_room->check_n = (uint32_t)(n < ROOM_CHECK_ROWS ? n : ROOM_CHECK_ROWS);
+    g_room->check_busy = (uint32_t)busy;
+    rm_end();
+}
+
+static size_t chk_row_body(uint8_t* b, int i, int n, int busy, const GcRow* r) {
+    size_t k = 3, l = strlen(r->name);
+    b[0] = (uint8_t)i, b[1] = (uint8_t)n, b[2] = (uint8_t)busy;
+    memcpy(b + k, r->name, l + 1);
+    k += l + 1;
+    for (int s = 0; s < MAX_SEATS; s++) {
+        l = strlen(r->c[s].text);
+        b[k++] = r->c[s].state;
+        memcpy(b + k, r->c[s].text, l + 1);
+        k += l + 1;
+    }
+    return k;
+}
+
+static int chk_str(const uint8_t* d, size_t len, size_t* k, char* dst, size_t cap) {  // a \0-ended string; 0 = cut off
+    size_t l = 0;
+    while (*k + l < len && d[*k + l]) l++;
+    if (*k + l >= len) return 0;
+    snprintf(dst, cap, "%.*s", (int)l, (const char*)d + *k);
+    *k += l + 1;
+    return 1;
+}
+
+static void chk_row_in(const uint8_t* d, size_t len) {  // player: a row from the host
+    GcRow r;
+    size_t k = 3;
+    if (len < 3 || d[0] >= ROOM_CHECK_ROWS || d[1] > ROOM_CHECK_ROWS) return;
+    memset(&r, 0, sizeof r);
+    if (!chk_str(d, len, &k, r.name, sizeof r.name)) return;
+    for (int s = 0; s < MAX_SEATS; s++) {
+        if (k >= len) return;
+        r.c[s].state = d[k] <= CK_INFO ? d[k] : CK_NONE;
+        k++;
+        if (!chk_str(d, len, &k, r.c[s].text, sizeof r.c[s].text)) return;
+    }
+    chk_row_block(d[0], d[1], d[2], &r);
+}
+
+// Host: the table now (made by the caller into g_chk), to the block and to the players.
+static void chk_publish(DWORD now) {
+    uint64_t hh = key_hash("chk");
+    for (size_t k = 0; k < sizeof g_chk; k++) hh = (hh ^ ((const uint8_t*)&g_chk)[k]) * 0x100000001B3ull;
+    hh ^= (uint64_t)g_chk_busy;
+    if (hh != g_chk_hash) {
+        g_chk_hash = hh;
+        for (uint32_t i = 0; i < g_chk.n; i++) chk_row_block((int)i, (int)g_chk.n, g_chk_busy, &g_chk.r[i]);
+    }
+    for (int s = 1; s < MAX_SEATS; s++) {
+        MsgPeer* m = &g_msg[s];
+        if (!g_peer_known[s] || g_chk_sent[s] == hh || now - g_chk_sent_at[s] < 500) continue;
+        if (MSG_RING - (m->out_next - m->out_acked) < g_chk.n + 8) continue;  // (room for the rows and some chat)
+        for (uint32_t i = 0; i < g_chk.n; i++) {
+            uint8_t b[MSG_MAX];
+            msg_send(s, MS_CHECK, b, chk_row_body(b, (int)i, (int)g_chk.n, g_chk_busy, &g_chk.r[i]));
+        }
+        g_chk_sent[s] = hh;
+        g_chk_sent_at[s] = now;
+    }
 }

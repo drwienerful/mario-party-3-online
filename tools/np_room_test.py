@@ -15,11 +15,17 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            on a (scripted) controller sends a quick message and presses Ready; the host opens Advanced (room info);
            the host removes a player with a reason (the player sees it, the chat says it); one leaves (the chat says
            it); Start match with 2 (no difference)
+  round 8 (Lobby v2 group 2): Luigi's online copy has Board Movement Fast: his game restarts with the host's
+           options by itself and comes back matching; Yoshi lacks a mod (asked; the game check table shows it red, for
+           the host and for Peach); Yoshi says No; Check again (every PC looks at its files again: all match); a
+           3-player match where Peach's game is put out of step on purpose (MP3NET_BREAK_AT): the out-of-step line
+           reaches the host's and Luigi's chat during the match, and chat typed during the match too. Run it after
+           a round that made the online copies (e.g. --round 7 --round 8).
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7]   (default 1 and 2)"""
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8]   (default 1 and 2)"""
 import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
@@ -39,6 +45,7 @@ GAME_ZIPS, GAME_ZIP = r'D:\Projects\mp3-recomp-releases\v0.2.59-dl', 'MarioParty
 ROUTER = os.path.join(ROOT, 'router.json')
 ID_START, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_LEAVE, ID_ROOM_READY = 15, 42, 43, 44, 45
 ID_ROOM_ADV, ID_ROOM_CHATEDIT, ID_ROOM_SEND, ID_ROOM_BACK, ID_ROOM_KICK_GO, ID_ROOM_KICK_WHY = 48, 49, 50, 53, 54, 55
+ID_ROOM_NO, ID_ROOM_CHECK, ID_ROOM_RECHECK = 47, 60, 61
 CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'  # (MIT; used where it is)
 HOST_PORT = 27016  # the launcher's host port (launcher.c PORT)
 RC_ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -161,6 +168,19 @@ def chat_text(folder):  # the newest chat lines (the chat panel keeps them as it
     buf = ctypes.create_unicode_buffer(4096)
     u32.GetWindowTextW(h, buf, 4096)
     return buf.value
+
+
+def check_text(folder):  # the game check table as text: "row: cell cell | ..." ("!" = different)
+    h = child_of_class(launcher_win(folder), 'mp3online_check')
+    buf = ctypes.create_unicode_buffer(4096)
+    u32.GetWindowTextW(h, buf, 4096)
+    return buf.value
+
+
+def set_json(path, key, val):  # one setting in a game settings file (as the game writes them)
+    js = json.load(open(path, encoding='utf-8')) if os.path.exists(path) else {}
+    js[key] = val
+    open(path, 'w', encoding='utf-8').write(json.dumps(js, indent=4))
 
 
 def pick_row(folder, seat):  # host: click a player's row in the list
@@ -557,6 +577,73 @@ try:
         ok &= 'Hello from the host' not in logs(H) + logs(P2)  # (chat text never goes in the logs)
         kill_all()
         time.sleep(3)
+    if 8 in ROUNDS:
+        log('--- round 8: game check table, the host\'s options used by themselves, Check again, out-of-step line')
+        gen = os.path.join(P2, 'MP3 Online', 'general.json')
+        set_json(gen, 'board_movement', 'Fast')
+        log("Luigi's online copy: Board Movement Fast")
+        mod = os.path.join(P4, 'MP3 Online', 'mods', 'mp3_unlock_all.nrm')
+        aside = os.path.join(ROOT, 'unlock_all_yoshi.nrm')
+        if os.path.exists(mod):
+            shutil.move(mod, aside)
+            log("Yoshi's online copy: mp3_unlock_all.nrm taken out")
+        starts_before = logs(H).count('pressed Start match')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'])
+        start(P3, ['--join', code, '--name', NAMES[2], '--ready'], {'MP3NET_BREAK_AT': '600'})
+        start(P4, ['--join', code, '--name', NAMES[3], '--ask'])  # (Yoshi answers the mods question himself)
+        ok &= wait_for(lambda: 'Luigi is restarting their game to use your game options' in chat_text(H), 90,
+                       "host's chat: Luigi restarts to use the host's options")
+        ok &= wait_for(lambda: 'Get the host' in texts(P4), 90, "Yoshi is asked about the host's mods")
+        ok &= wait_for(lambda: 'Board Movement: Original Original Original Original' in check_text(H), 120,
+                       "Luigi is back, with the host's Board Movement")
+        try:
+            bm = json.load(open(gen, encoding='utf-8')).get('board_movement')
+        except Exception as e:
+            bm = 'unreadable: %s' % e
+        log("  Luigi's online general.json board_movement now:", bm)
+        ok &= bm == 'Original'
+        press(H, ID_ROOM_CHECK)
+        time.sleep(1.5)
+        t = check_text(H)
+        log('  host table:', t)
+        ok &= 'Mod: mp3_unlock_all:' in t and '!Off' in t
+        shot(H, 'g2-1-host-check-table')
+        press(P3, ID_ROOM_CHECK)
+        ok &= wait_for(lambda: '!Off' in check_text(P3), 20, "Peach's table (from the host) shows Yoshi's missing mod")
+        shot(P3, 'g2-2-peach-check-table')
+        shot(P4, 'g2-3-yoshi-mods-question')
+        press(P4, ID_ROOM_NO)
+        ok &= wait_for(lambda: 'Yoshi left the room' in chat_text(H), 40, "host's chat: Yoshi left (said No)")
+        press(H, ID_ROOM_RECHECK)
+        ok &= wait_for(lambda: "Game check done: everyone's game matches the host's." in chat_text(H), 40,
+                       'Check again: everyone matches')
+        ok &= wait_for(lambda: 'game set (checked again' in logs(P2) and 'game set (checked again' in logs(P3), 10,
+                       'Luigi and Peach looked at their files again')
+        time.sleep(1)
+        log('  host table:', check_text(H))
+        shot(H, 'g2-4-host-checked-again')
+        press(P3, ID_ROOM_BACK)
+        press(H, ID_ROOM_BACK)
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 30, 'host: everyone ready (3 players)')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        time.sleep(8)
+        chat(P2, 'good luck everyone')
+        ok &= wait_for(lambda: 'Luigi: good luck everyone' in chat_text(H), 20, 'chat typed during the match arrives')
+        ok &= wait_for(lambda: 'went out of step' in chat_text(H) and 'went out of step' in chat_text(P2), 90,
+                       "the out-of-step line in the host's and Luigi's chat")
+        log('  host chat:', chat_text(H))
+        shot(H, 'g2-5-host-out-of-step')
+        shot(P2, 'g2-6-luigi-out-of-step')
+        ok &= 'Peach' in chat_text(H).split('went out of step')[0][-40:]
+        kill_all()
+        time.sleep(3)
+        if os.path.exists(aside):
+            shutil.move(aside, mod)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
         if rnd not in ROUNDS:
             continue

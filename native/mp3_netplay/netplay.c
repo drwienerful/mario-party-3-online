@@ -542,7 +542,9 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* 
 //   CHUNK host->guest: first = file, count = chunk number, body = up to 1 KB of the file
 enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4, PK_SET = 5, PK_SAVE = 6, PK_LIST = 7, PK_GET = 8,
        PK_CHUNK = 9 };
-typedef struct { uint64_t sum; uint32_t frame, omovl, ms, pad; } NetDigest;
+// areas: a byte per named area (players, board and turn, game-wide, story), folded from its hash, so the host can say
+// roughly where a difference is (Lobby v2 group 2).
+typedef struct { uint64_t sum; uint32_t frame, omovl, ms, areas; } NetDigest;
 typedef struct {
     uint32_t magic, key_lo, key_hi, type, seat;
     uint32_t ack_a, ack_b;  // INPUT: agreed frames the guest has. FRAME: the guest's reports / digests the host has
@@ -770,6 +772,13 @@ static void net_handshake(void) {
     int rm_start_now = 0, rm_can_start = 0, rm_k = 0;
     int rm_was_present[MAX_SEATS] = {0}, rm_said_diff[MAX_SEATS] = {0}, rm_kicked_now[MAX_SEATS] = {0};
     char rm_was_name[MAX_SEATS][48];
+    // Lobby v2 group 2. Host: each player's game set as it came (the game check table), players being checked again
+    // (when asked; 0 = not), when Check again was last pressed. Player: restarting only to use the host's options; the
+    // launcher already did that once for this room (MP3NET_OPTS_APPLIED: not again, so it can't loop).
+    static GameSet gset[MAX_SEATS];
+    int gset_ok[MAX_SEATS] = {0}, chk_round = 0;
+    DWORD chk_pending[MAX_SEATS] = {0}, chk_at = 0;
+    int opts_only = 0, opts_tried = GetEnvironmentVariableA("MP3NET_OPTS_APPLIED", NULL, 0) > 0;
     uint32_t final_seats = 0;
     DWORD rm_host_heard = 0, rm_sent = 0, rm_shown = 0, rm_no_connect_at = 0;
     char rm_why[400] = "";
@@ -782,6 +791,7 @@ static void net_handshake(void) {
         fetch_at[s] = 0, sent_bytes[s] = 0, set_problem[s][0] = 0;                                                    \
         g_rm_ready[s] = 0, g_rm_name[s][0] = 0, g_rm_heard[s] = 0, g_ping[s] = 0, g_rm_hello_t[s] = 0;               \
         g_rm_ver[s][0] = 0, rm_said_diff[s] = 0;                                                                      \
+        gset_ok[s] = 0, chk_pending[s] = 0, g_chk_sent[s] = 0;                                                        \
         msg_reset(s);                                                                                                 \
     } while (0)
     memset(set_problem, 0, sizeof set_problem);
@@ -890,6 +900,10 @@ static void net_handshake(void) {
                 int s = (int)h.seat;
                 if (set_read(pkt, n, &theirs)) {
                     uint64_t hh = key_hash("");
+                    gset[s] = theirs;
+                    gset_ok[s] = 1;
+                    if (chk_pending[s]) say("network: seat %d checked its game again\n", s);
+                    chk_pending[s] = 0;
                     for (size_t k = 0; k < 4 + theirs.n * sizeof(GsItem); k++)
                         hh = (hh ^ ((const uint8_t*)&theirs)[k]) * 0x100000001B3ull;
                     if (!set_state[s] || hh != set_hash[s]) {  // new, or changed (back with the host's mods)
@@ -919,11 +933,19 @@ static void net_handshake(void) {
                     set_state[0] = set_check(&theirs, &g_set, 1, g_seat + 1, set_problem[0], sizeof set_problem[0]);
                     say("network: the host's game set %s\n", set_state[0] == 1 ? "matches" : "DIFFERS");
                     host_set = theirs;
-                    if (set_state[0] == 2 && fix_possible(&host_set, &g_set)) {  // mods differ: ask for the host's
-                        g_fix_state = FIX_LIST;
+                    if (set_state[0] == 2 && g_fix_state == FIX_NONE && fix_possible(&host_set, &g_set)) {
+                        g_fix_state = FIX_LIST;  // mods differ: ask for the host's
                         g_fix_total = 0xFFFFFFFFu;
                         g_fix_have = 0;
                         alive = now_ms();
+                    } else if (set_state[0] == 2 && g_fix_state == FIX_NONE && g_room && !opts_tried &&
+                               gs_only_options_differ(&host_set, &g_set)) {
+                        say("network: only game options differ: the launcher puts the host's in and restarts the game\n");
+                        g_fix_state = FIX_DONE;  // (nothing to download or install: the launcher does it)
+                        opts_only = 1;
+                        alive = now_ms();
+                    } else if (set_state[0] == 2 && opts_tried && gs_only_options_differ(&host_set, &g_set)) {
+                        say("network: options still differ after the launcher put the host's in (not trying again)\n");
                     }
                 }
                 continue;
@@ -1079,9 +1101,15 @@ static void net_handshake(void) {
                     g_rm_ready[s] = b.ready != 0;
                 }
                 save_ok[s] = h.waiting & 1;  // HELLO.waiting bit 0: it has our save
-                if ((h.waiting & 6) && !(guest_fix[s] & 6))
-                    say("network: seat %d %s\n", s, h.waiting & 2 ? "got our mods and is restarting its game"
-                                                                    : "said No to our mods");
+                if ((h.waiting & 6) && !(guest_fix[s] & 6)) {
+                    say("network: seat %d %s\n", s, !(h.waiting & 2) ? "said No to our mods"
+                                                    : h.waiting & 8 ? "is restarting its game with our options"
+                                                                    : "got our mods and is restarting its game");
+                    if (h.waiting & 2)
+                        room_line(RL_SYSTEM, -1, "", "%s is restarting their game to use your %s.",
+                                  g_rm_name[s][0] ? g_rm_name[s] : "A player",
+                                  h.waiting & 8 ? "game options" : "mods");
+                }
                 guest_fix[s] = h.waiting;
                 head_init(&r, PK_PONG, (uint32_t)s);
                 r.rtt = h.ack_a;
@@ -1159,6 +1187,31 @@ static void net_handshake(void) {
                 room_quit("the host closed the room");
             }
             if (InterlockedExchange(&g_room->cmd_manual, 0)) g_cw_manual = 1;  // (punch_tick then opens the window)
+            if (InterlockedExchange(&g_room->cmd_check, 0) && !start && (!chk_at || now - chk_at > 3000)) {
+                // Check again: this PC's game set afresh, and every player asked for theirs
+                say("network: the host pressed Check again\n");
+                room_line(RL_SYSTEM, -1, "", "%s is checking everyone's game again ...",
+                          g_rm_name[0][0] ? g_rm_name[0] : "The host");
+                gs_recheck();
+                chk_round = 1;
+                for (int s = 1; s < MAX_SEATS; s++) {
+                    if (!g_peer_known[s]) continue;
+                    set_hash[s] = 0;  // (its next set is compared again even if it didn't change)
+                    if (gset_ok[s]) set_state[s] = set_check(&g_set, &gset[s], 0, s + 1, set_problem[s], sizeof set_problem[s]);
+                    rm_said_diff[s] = 0;
+                    if (!(guest_fix[s] & 6)) {  // (not while restarting or after a No)
+                        chk_pending[s] = now;
+                        msg_send(s, MS_RECHECK, "", 0);
+                    }
+                }
+                chk_at = GetTickCount();
+            }
+            for (int s = 1; s < MAX_SEATS; s++) {
+                if (chk_pending[s] && now - chk_pending[s] > 15000) {
+                    say("network: seat %d didn't answer Check again\n", s);
+                    chk_pending[s] = 0;
+                }
+            }
             // who is here, and can the match start?
             memset(&w, 0, sizeof w);
             w.p[0].here = 1;
@@ -1186,6 +1239,8 @@ static void net_handshake(void) {
             // the room's chat: who came, who went, whose game differs; lines typed here
             for (int s = 1; s < MAX_SEATS; s++) {
                 if (present[s] && !rm_was_present[s]) {
+                    msg_reset(s);  // (a new game there, e.g. back after a restart: its messages count from 0 again)
+                    g_chk_sent[s] = 0;
                     room_history_to(s);
                     room_line(RL_SYSTEM, -1, "", "%s joined the room.", g_rm_name[s][0] ? g_rm_name[s] : "A player");
                 } else if (!present[s] && rm_was_present[s] && !rm_kicked_now[s]) {
@@ -1193,7 +1248,7 @@ static void net_handshake(void) {
                 }
                 if (present[s] && set_state[s] == 2 && !rm_said_diff[s] && !(guest_fix[s] & 2)) {
                     rm_said_diff[s] = 1;
-                    room_line(RL_WARN, -1, "", "%s's game differs from yours: %s.",
+                    room_line(RL_WARN, -1, "", "%s's game differs from the host's: %s.",
                               g_rm_name[s][0] ? g_rm_name[s] : "A player", set_problem[s]);
                 }
                 if (set_state[s] == 1) rm_said_diff[s] = 0;
@@ -1224,7 +1279,8 @@ static void net_handshake(void) {
                 for (int s = 1; s <= rm_k && !rm_why[0]; s++) {
                     const char* nm = g_rm_name[s][0] ? g_rm_name[s] : "A player";
                     if (w.p[s].mods == RM_RESTART)
-                        snprintf(rm_why, sizeof rm_why, "%s got your mods and is restarting their game ...", nm);
+                        snprintf(rm_why, sizeof rm_why, "%s is restarting their game to use your %s ...", nm,
+                                 guest_fix[s] & 8 ? "game options" : "mods");
                     else if (w.p[s].mods == RM_GETTING)
                         snprintf(rm_why, sizeof rm_why, "%s is getting your mods: %u KB sent ...", nm, sent_bytes[s] / 1024);
                     else if (w.p[s].mods == RM_SAID_NO)
@@ -1269,6 +1325,28 @@ static void net_handshake(void) {
                 rm_sent = now;
             }
             if (guests || joining) alive = now;
+            if (chk_round) {  // Check again: done when every player answered (or gave up)
+                int waiting = 0, differ = 0;
+                for (int s = 1; s < MAX_SEATS; s++) waiting |= chk_pending[s] != 0, differ += present[s] && set_state[s] == 2;
+                if (!waiting) {
+                    chk_round = 0;
+                    if (differ) room_line(RL_WARN, -1, "", "Game check done: %d player%s game%s differ%s from the host's "
+                                          "(see Check games).", differ, differ > 1 ? "s'" : "'s", differ > 1 ? "s" : "",
+                                          differ > 1 ? "" : "s");
+                    else room_line(RL_SYSTEM, -1, "", "Game check done: everyone's game matches the host's.");
+                }
+            }
+            if (now - rm_shown >= 100) {  // the game check table (to this PC's block and to the players)
+                const GameSet* sets[MAX_SEATS];
+                int pres[MAX_SEATS], chk[MAX_SEATS];
+                for (int s = 0; s < MAX_SEATS; s++) {
+                    sets[s] = s == 0 ? &g_set : gset_ok[s] ? &gset[s] : NULL;
+                    pres[s] = s == 0 || present[s];
+                    chk[s] = chk_pending[s] != 0;
+                }
+                gs_table(&g_chk, sets, pres, chk, save_ok);
+                chk_publish(now);
+            }
             if (now - rm_shown >= 100) {
                 rm_begin();
                 g_room->phase = start ? RP_PLAYING : g_my_code[0] ? RP_ROOM : RP_CONNECTING;
@@ -1365,6 +1443,11 @@ static void net_handshake(void) {
             }
             room_chat_tick();
             if (g_seat_ready && g_peer_known[0]) msg_flush(0, now);
+            if (InterlockedExchange(&g_recheck_req, 0) && g_fix_state == FIX_NONE && !start) {
+                gs_recheck();  // our set afresh; sent again below until the host answers with its own
+                set_state[0] = 0;
+                set_sent = 0;
+            }
             if (g_rm_asking && g_room->mods_answer) {
                 InterlockedExchange(&g_fix_answer, g_room->mods_answer == 1 ? 1 : 2);
                 InterlockedExchange(&g_room->mods_answer, 0);
@@ -1373,14 +1456,34 @@ static void net_handshake(void) {
             if (g_fix_state == FIX_DONE || g_fix_state == FIX_NO || g_fix_state == FIX_FAIL) {
                 NetHead r;  // tell the host now (its room shows it), then close: the launcher takes over
                 head_init(&r, PK_HELLO, (uint32_t)g_seat);
-                r.waiting = (uint32_t)g_have_host_save | (g_fix_state == FIX_DONE ? 2u : 0) | (g_fix_state == FIX_NO ? 4u : 0);
+                r.waiting = (uint32_t)g_have_host_save | (g_fix_state == FIX_DONE ? 2u : 0) | (g_fix_state == FIX_NO ? 4u : 0) |
+                            (opts_only ? 8u : 0);
                 for (int k = 0; k < 3; k++) net_send(0, &r, NULL, 0);
                 if (g_fix_state == FIX_DONE) {
+                    char lines[300], said[300] = "";
+                    size_t k = 0;
+                    gs_opt_lines(&host_set, &g_set, lines, sizeof lines);
+                    for (int o = 0; o < 5; o++) {  // "Board Movement: Fast, ..." for the sentence
+                        const GsItem *a = gs_find(&host_set, GS_OPTION, GS_OPTS[o][2]),
+                                     *b = gs_find(&g_set, GS_OPTION, GS_OPTS[o][2]);
+                        if (a && (!b || strcmp(a->ver, b->ver)))
+                            k += (size_t)snprintf(said + k, k < sizeof said ? sizeof said - k : 0, "%s%s: %s",
+                                                  k ? ", " : "", GS_OPTS[o][2], a->ver);
+                    }
+                    if (lines[0]) say("network: the host's options for the launcher:\n%s", lines);
                     rm_begin();
                     g_room->phase = RP_RESTART;
-                    rm_w(g_room->status, 400, "Got the host's mods. Restarting the game to use them ...");
+                    rm_w(g_room->host_opts, 400, lines);
+                    if (opts_only) {
+                        char t[400];
+                        snprintf(t, sizeof t, "Your game options differ from the host's (%s). Restarting the game with "
+                                              "the host's ...", said);
+                        rm_w(g_room->status, 400, t);
+                    } else {
+                        rm_w(g_room->status, 400, "Got the host's mods. Restarting the game to use them ...");
+                    }
                     rm_end();
-                    room_quit("got the host's mods");
+                    room_quit(opts_only ? "restarting with the host's options" : "got the host's mods");
                 }
                 if (g_fix_state == FIX_NO) {
                     room_end_say("You said No to the host's mods, so you can't play in this room.");
@@ -1595,7 +1698,7 @@ static void net_handshake(void) {
                 h.rtt = percentile90(samples, ns);
                 // bit 0: we have the host's save; bit 1: got the host's mods, restarting; bit 2: said No to them
                 h.waiting = (uint32_t)g_have_host_save | (g_fix_state == FIX_DONE ? 2u : 0) |
-                            (g_fix_state == FIX_NO ? 4u : 0);
+                            (g_fix_state == FIX_NO ? 4u : 0) | (opts_only ? 8u : 0);
                 {
                     RoomHello b;  // our name and Ready (the host's room shows them)
                     room_hello_body(&b);
@@ -1821,27 +1924,54 @@ static void host_make_agreed(void) {
     }
 }
 
+// Host: a seat's game went out of step: once per seat, a line in the room's chat (every PC's launcher) saying when
+// and roughly where (Lobby v2 group 2; Dolphin says "Possible desync detected: X might have desynced at frame N").
+static int g_desync_said[MAX_SEATS];
+static void desync_line(uint32_t f, int s, const NetDigest* mine, const NetDigest* o) {
+    static const char* AREA[4] = {"the players' coins, stars, items or places", "the board or the turn",
+                                  "game-wide state", "story mode"};
+    char where[200] = "";
+    size_t k = 0;
+    uint32_t secs = f / 30;
+    if (o->omovl != mine->omovl) k += (size_t)snprintf(where + k, sizeof where - k, "a different screen is showing");
+    for (int a = 0; a < 4; a++) {
+        if (((o->areas ^ mine->areas) >> (8 * a)) & 0xFF)
+            k += (size_t)snprintf(where + k, k < sizeof where ? sizeof where - k : 0, "%s%s", k ? "; " : "", AREA[a]);
+    }
+    if (!k) snprintf(where, sizeof where, "other game memory, such as a random number");
+    room_line(RL_WARN, -1, "", "%s's game went out of step with the host's at frame %u (%u:%02u in). Differs in: %s. "
+              "Their game may now show something else: to be safe, leave (F8) and start a new match.",
+              g_rm_name[s][0] ? g_rm_name[s] : "A player", f, secs / 60, secs % 60, where);
+}
+
 // Host: compare every frame all seats have fingerprinted.
 static void host_compare(void) {
     for (;;) {
         uint32_t f = g_cmp_next;
+        int first = -1;
         for (int s = 0; s < g_seats; s++) {
             if (g_dig_upto[s] <= f) return;
         }
         const NetDigest* mine = &g_dig[0][f % NET_RING];
         for (int s = 1; s < g_seats; s++) {
             const NetDigest* o = &g_dig[s][f % NET_RING];
-            if (o->sum != mine->sum) {
-                g_mismatches++;
-                if (g_mismatches <= 20 || (g_mismatches % 300) == 0) {
-                    say("frame %u (overlay %#x, %u ms): DIFFERENT: fingerprint vs seat %d (overlay %#x there)%s\n", f,
-                        mine->omovl, mine->ms, s, o->omovl, g_mismatches == 1 ? " [new area]" : "");
-                }
-                if (!g_dump_req) {  // the first difference: this copy's memory now, the guests' when they hear
-                    g_dump_req = f + 1;
-                    snap_save(f, "first difference");
-                }
-                break;
+            if (o->sum == mine->sum) continue;
+            if (first < 0) first = s;
+            if (!g_desync_said[s]) {
+                g_desync_said[s] = 1;
+                desync_line(f, s, mine, o);
+            }
+        }
+        if (first > 0) {
+            const NetDigest* o = &g_dig[first][f % NET_RING];
+            g_mismatches++;
+            if (g_mismatches <= 20 || (g_mismatches % 300) == 0) {
+                say("frame %u (overlay %#x, %u ms): DIFFERENT: fingerprint vs seat %d (overlay %#x there)%s\n", f,
+                    mine->omovl, mine->ms, first, o->omovl, g_mismatches == 1 ? " [new area]" : "");
+            }
+            if (!g_dump_req) {  // the first difference: this copy's memory now, the guests' when they hear
+                g_dump_req = f + 1;
+                snap_save(f, "first difference");
             }
         }
         g_cmp_next = f + 1;
@@ -1857,6 +1987,13 @@ static void net_receive(void) {
         memcpy(&h, pkt, sizeof h);
         fl = sizeof from;
         if (h.magic != NET_MAGIC || h.key_lo != (uint32_t)g_key || h.key_hi != (uint32_t)(g_key >> 32)) continue;
+        if (h.type == PK_MSG) {  // the room's messages go on during the match (chat, out-of-step lines)
+            if (g_net == 1 && h.seat >= 1 && h.seat < (uint32_t)g_seats && g_peer_known[h.seat])
+                msg_packet((int)h.seat, &h, pkt, n, rm_deliver);
+            else if (g_net == 2 && h.seat == (uint32_t)g_seat)
+                msg_packet(0, &h, pkt, n, rm_deliver);
+            continue;
+        }
         if (h.count > NET_BATCH || h.dcount > NET_BATCH) continue;
         const uint32_t* body = (const uint32_t*)(pkt + sizeof h);
         if (g_net == 1 && h.type == PK_INPUT && h.seat >= 1 && h.seat < (uint32_t)g_seats &&
@@ -1914,10 +2051,16 @@ static void net_receive(void) {
 }
 
 static void net_send_all(void) {
+    DWORD now = GetTickCount();
+    room_chat_tick();  // (a line typed in the launcher during the match)
     if (g_net == 1) {
-        for (int s = 1; s < g_seats; s++) host_send(s);
+        for (int s = 1; s < g_seats; s++) {
+            host_send(s);
+            if (g_peer_known[s]) msg_flush(s, now);
+        }
     } else {
         guest_send();
+        msg_flush(0, now);
     }
 }
 
@@ -1939,6 +2082,14 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
     d->frame = n;
     d->omovl = (uint32_t)g_rec.omovl;
     d->ms = g_rec.ms;
+    d->areas = 0;
+    for (int k = 0; k < 4; k++) {
+        uint64_t x = g_rec.named[k];
+        x ^= x >> 32;
+        x ^= x >> 16;
+        x ^= x >> 8;
+        d->areas |= (uint32_t)(x & 0xFF) << (8 * k);
+    }
     g_dig_upto[g_seat] = n + 1;
     net_receive();
     net_send_all();

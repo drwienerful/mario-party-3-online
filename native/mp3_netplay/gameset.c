@@ -13,6 +13,11 @@
 // folder this DLL was loaded from (mods\). A mod's id, version and .dll names come from the mod.json inside its .nrm
 // (a zip; inflate below), as the game reads them, so renamed .nrm files still match.
 // The save is logged (its code) but not compared: step 2 has every PC play on the host's save.
+// Lobby v2 group 2: gs_recheck makes it again (the host's Check again: no waiting for mods.json, the file list for
+// mod downloads kept); gs_table lays every seat's set out as the game check table; gs_opt_lines lists the host's
+// options that differ, for the launcher to put in the online copy before a restart.
+// v0.2.59's settings were checked again (2026-12-07): its other new settings (texture filter, refresh rate, mouse,
+// gyro, background input, ...) change the picture or this PC's own controller only, never the game's memory.
 #include <bcrypt.h>
 
 #define GS_MAX 20
@@ -30,7 +35,17 @@ typedef struct {
 } GameSet;
 #pragma pack(pop)
 
+// The game options that change play: file, key, name, the game's default (when the file doesn't have it).
+static const char* GS_OPTS[5][4] = {
+    {"general", "board_movement", "Board Movement", "Original"},
+    {"general", "map_scrolling", "Map Scrolling", "Original"},
+    {"general", "character_models", "Character Models", "Original"},
+    {"graphics", "input_lag", "Input Lag", "Reduced"},
+    {"graphics", "ar_option", "Aspect Ratio", "Expand"},
+};
+
 static GameSet g_set;             // this PC's
+static int g_gs_quick;            // gs_build again (gs_recheck): no mods.json wait, no file list
 static int g_set_ready;           // g_set was made
 static wchar_t g_data_dir[MAX_PATH];
 static ULONGLONG g_attach_ft;     // when the game loaded this DLL (file time; DllMain): the game had just started
@@ -479,6 +494,7 @@ static void gs_build(void) {
     if (g_set_ready) return;
     g_set_ready = 1;
     memset(&g_set, 0, sizeof g_set);
+    free(g_lm);
     mf = g_lm = (LocalMod*)calloc(64, sizeof *mf);
     // folders
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -546,7 +562,7 @@ static void gs_build(void) {
     // menu just before Start is running but not in the file yet (2026-12-03 internet test: the host's Unlock All ran
     // while its game set said off, so the minigame unlocks differed). So: wait for a write after this DLL was loaded
     // (that is, after the game started), up to 4 s; if it already happened before, the file is up to date anyway.
-    {
+    if (!g_gs_quick) {
         DWORD t0 = GetTickCount();
         WIN32_FILE_ATTRIBUTE_DATA fa;
         int fresh = 0;
@@ -594,6 +610,8 @@ static void gs_build(void) {
                 }
                 if (g_set.n >= GS_MAX - 5) {  // room for the 5 options
                     too_many = 1;
+                } else if (g_gs_quick) {
+                    gs_add(id, mf[i].ver, GS_MOD, code);
                 } else {
                     wchar_t p2[MAX_PATH];
                     char nm[160];
@@ -616,13 +634,7 @@ static void gs_build(void) {
     free(js);
     // the game options that change play: (file, key, name, default)
     {
-        static const char* opts[5][4] = {
-            {"general", "board_movement", "Board Movement", "Original"},
-            {"general", "map_scrolling", "Map Scrolling", "Original"},
-            {"general", "character_models", "Character Models", "Original"},
-            {"graphics", "input_lag", "Input Lag", "Reduced"},
-            {"graphics", "ar_option", "Aspect Ratio", "Expand"},
-        };
+        const char* (*opts)[4] = GS_OPTS;
         char* files[2] = {NULL, NULL};
         static const char* fnames[2] = {"general", "graphics"};
         for (int f = 0; f < 2; f++) {
@@ -646,7 +658,8 @@ static void gs_build(void) {
 
     }
     // log it
-    say("game set (%u items%s):\n", g_set.n, too_many ? "; TOO MANY MODS, some left out" : "");
+    say("game set%s (%u items%s):\n", g_gs_quick ? " (checked again)" : "", g_set.n,
+        too_many ? "; TOO MANY MODS, some left out" : "");
     for (uint32_t i = 0; i < g_set.n; i++) {
         char hx[17];
         hex8(g_set.it[i].code, hx);
@@ -747,4 +760,172 @@ static int gs_diff(const GameSet* host, const GameSet* guest, int you, int playe
     }
 #undef GS_LINE
     return n;
+}
+
+// Check again (Lobby v2 group 2): this PC's set made afresh from the files as they are now.
+static void gs_recheck(void) {
+    g_set_ready = 0;
+    g_gs_quick = 1;
+    gs_build();
+    g_gs_quick = 0;
+}
+
+static int gs_same_code(const GameSet* a, const GameSet* b, int kind) {
+    const GsItem *x = gs_find(a, kind, ""), *y = gs_find(b, kind, "");
+    return x && y && memcmp(x->code, y->code, 16) == 0;
+}
+
+// Both have the same mods on (each with the same code)? 1 = same, in the same order; 2 = same, another order; 0 = no.
+static int gs_mods_same(const GameSet* a, const GameSet* b) {
+    uint32_t i = 0, j = 0;
+    for (uint32_t k = 0; k < a->n; k++) {
+        const GsItem* y = a->it[k].kind == GS_MOD ? gs_find(b, GS_MOD, a->it[k].id) : NULL;
+        if (a->it[k].kind == GS_MOD && (!y || memcmp(y->code, a->it[k].code, 16) != 0)) return 0;
+    }
+    for (uint32_t k = 0; k < b->n; k++) {
+        if (b->it[k].kind == GS_MOD && !gs_find(a, GS_MOD, b->it[k].id)) return 0;
+    }
+    for (;;) {
+        while (i < a->n && a->it[i].kind != GS_MOD) i++;
+        while (j < b->n && b->it[j].kind != GS_MOD) j++;
+        if (i >= a->n || j >= b->n) return 1;
+        if (strcmp(a->it[i].id, b->it[j].id) != 0) return 2;
+        i++;
+        j++;
+    }
+}
+
+// The host's options that differ from mine, as lines for the launcher: "general.json board_movement Fast". Count.
+static int gs_opt_lines(const GameSet* host, const GameSet* mine, char* out, size_t cap) {
+    int n = 0;
+    size_t k = 0;
+    out[0] = 0;
+    for (int o = 0; o < 5; o++) {
+        const GsItem *a = gs_find(host, GS_OPTION, GS_OPTS[o][2]), *b = gs_find(mine, GS_OPTION, GS_OPTS[o][2]);
+        if (!a || (b && strcmp(a->ver, b->ver) == 0)) continue;
+        if (strchr(a->ver, ' ') || strchr(a->ver, '"') || strchr(a->ver, '\\')) continue;  // (never: the game's words)
+        k += (size_t)snprintf(out + k, k < cap ? cap - k : 0, "%s.json %s %s\n", GS_OPTS[o][0], GS_OPTS[o][1], a->ver);
+        n++;
+    }
+    if (k >= cap) out[cap - 1] = 0;
+    return n;
+}
+
+// Same game program and ROM, same mods in the same order, different options: the launcher can fix it by itself.
+static int gs_only_options_differ(const GameSet* host, const GameSet* mine) {
+    char tmp[300];
+    if (!gs_same_code(host, mine, GS_PROGRAM) || !gs_same_code(host, mine, GS_ROM)) return 0;
+    if (gs_mods_same(host, mine) != 1) return 0;
+    return gs_opt_lines(host, mine, tmp, sizeof tmp) > 0;
+}
+
+// ---- the game check table (Lobby v2 group 2) ----
+typedef struct {
+    uint8_t state;  // RC_*
+    char text[20];  // UTF-8
+} GcCell;
+typedef struct {
+    char name[40];
+    GcCell c[MAX_SEATS];
+} GcRow;
+typedef struct {
+    uint32_t n;
+    GcRow r[ROOM_CHECK_ROWS];
+} GcTable;
+
+static GcRow* gc_row(GcTable* t, const char* fmt, const char* a) {
+    GcRow* r;
+    if (t->n >= ROOM_CHECK_ROWS) return NULL;
+    r = &t->r[t->n++];
+    memset(r, 0, sizeof *r);
+    snprintf(r->name, sizeof r->name, fmt, a);
+    return r;
+}
+static void gc_cell(GcRow* r, int s, int state, const char* text) {
+    if (!r) return;
+    r->c[s].state = (uint8_t)state;
+    snprintf(r->c[s].text, sizeof r->c[s].text, "%s", text);
+}
+
+// sets[0] = the host's; sets[s] = seat s's (NULL: not here yet). present[s]: in the room. checking[s]: being checked
+// again. save_ok[s]: has the host's save.
+static void gs_table(GcTable* t, const GameSet* const sets[MAX_SEATS], const int present[MAX_SEATS],
+                     const int checking[MAX_SEATS], const int save_ok[MAX_SEATS]) {
+    const GameSet* h = sets[0];
+    GcRow* r;
+    memset(t, 0, sizeof *t);
+    if (!h) return;
+#define GC_EACH(body)                                                                                                 \
+    for (int s = 1; s < MAX_SEATS; s++) {                                                                             \
+        const GameSet* g = sets[s];                                                                                   \
+        if (!present[s]) continue;                                                                                    \
+        if (!g || checking[s]) {                                                                                      \
+            gc_cell(r, s, CK_WAIT, "Checking");                                                                       \
+            continue;                                                                                                 \
+        }                                                                                                             \
+        body                                                                                                          \
+    }
+    r = gc_row(t, "%s", "Game program");
+    gc_cell(r, 0, CK_INFO, "Host's");
+    GC_EACH(gc_cell(r, s, gs_same_code(h, g, GS_PROGRAM) ? CK_OK : CK_DIFF,
+                    gs_same_code(h, g, GS_PROGRAM) ? "Same" : "Different");)
+    r = gc_row(t, "%s", "ROM");
+    gc_cell(r, 0, CK_INFO, "Host's");
+    GC_EACH(gc_cell(r, s, gs_same_code(h, g, GS_ROM) ? CK_OK : CK_DIFF, gs_same_code(h, g, GS_ROM) ? "Same" : "Different");)
+    for (uint32_t i = 0; i < h->n; i++) {  // the host's mods
+        const GsItem* a = &h->it[i];
+        if (a->kind != GS_MOD) continue;
+        r = gc_row(t, "Mod: %s", a->id);
+        gc_cell(r, 0, CK_INFO, a->ver[0] ? a->ver : "On");
+        GC_EACH({
+            const GsItem* b = gs_find(g, GS_MOD, a->id);
+            if (!b) gc_cell(r, s, CK_DIFF, "Off");
+            else if (strcmp(a->ver, b->ver) != 0) gc_cell(r, s, CK_DIFF, b->ver[0] ? b->ver : "Other version");
+            else if (memcmp(a->code, b->code, 16) != 0) gc_cell(r, s, CK_DIFF, "Changed");
+            else gc_cell(r, s, CK_OK, b->ver[0] ? b->ver : "Same");
+        })
+    }
+    for (int s0 = 1; s0 < MAX_SEATS; s0++) {  // mods only a player has on
+        const GameSet* g0 = sets[s0];
+        if (!present[s0] || !g0) continue;
+        for (uint32_t i = 0; i < g0->n; i++) {
+            const GsItem* b0 = &g0->it[i];
+            int seen = 0;
+            if (b0->kind != GS_MOD || gs_find(h, GS_MOD, b0->id)) continue;
+            for (uint32_t k = 0; k < t->n; k++) {
+                char nm[40];
+                snprintf(nm, sizeof nm, "Mod: %s", b0->id);
+                seen |= strcmp(t->r[k].name, nm) == 0;
+            }
+            if (seen) continue;
+            r = gc_row(t, "Mod: %s", b0->id);
+            gc_cell(r, 0, CK_INFO, "Off");
+            GC_EACH(gc_cell(r, s, gs_find(g, GS_MOD, b0->id) ? CK_DIFF : CK_OK, gs_find(g, GS_MOD, b0->id) ? "On" : "Off");)
+        }
+    }
+    {  // the same mods in another order: a row only then
+        int any = 0;
+        for (int s = 1; s < MAX_SEATS; s++) any |= present[s] && sets[s] && !checking[s] && gs_mods_same(h, sets[s]) == 2;
+        if (any) {
+            r = gc_row(t, "%s", "Mod order");
+            gc_cell(r, 0, CK_INFO, "Host's");
+            GC_EACH(gc_cell(r, s, gs_mods_same(h, g) == 2 ? CK_DIFF : CK_OK, gs_mods_same(h, g) == 2 ? "Different" : "Same");)
+        }
+    }
+    for (int o = 0; o < 5; o++) {  // the options
+        const GsItem* a = gs_find(h, GS_OPTION, GS_OPTS[o][2]);
+        if (!a) continue;
+        r = gc_row(t, "%s", GS_OPTS[o][2]);
+        gc_cell(r, 0, CK_INFO, a->ver);
+        GC_EACH({
+            const GsItem* b = gs_find(g, GS_OPTION, GS_OPTS[o][2]);
+            gc_cell(r, s, b && strcmp(a->ver, b->ver) == 0 ? CK_OK : CK_DIFF, b ? b->ver : "(none)");
+        })
+    }
+    r = gc_row(t, "%s", "Save (the host's, for everyone)");
+    gc_cell(r, 0, CK_INFO, "Sent");
+    for (int s = 1; s < MAX_SEATS; s++) {
+        if (present[s]) gc_cell(r, s, save_ok[s] ? CK_OK : CK_WAIT, save_ok[s] ? "Got it" : "Not yet");
+    }
+#undef GC_EACH
 }
