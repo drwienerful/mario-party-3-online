@@ -1,0 +1,241 @@
+# Netplay UI: a real interface (step 0, research and design, 2026-12-07)
+
+The brief asks for an interface someone who barely uses computers can follow: no console, no IP address, no router
+settings. It was written before Phases 4 and 5, so part of it already exists. This doc says what is left, what the
+game lets a mod draw, how players connect, and sketches every screen. **Nothing is built yet: the choices at the
+end are yours.**
+
+## 1. Where we are (launcher 0.3.0, netplay mod 0.3.0, game v0.2.59)
+
+| Brief item | Today |
+|---|---|
+| No console, no .bat | **Done.** `Mario Party 3 Online.exe` (our launcher, a plain Windows window): Host / Join, Start. The .bat files and `MP3NET_*` settings still work underneath for the tests. |
+| No IP address, no router settings | **Done.** One short code (`R5ACH-R87RX-3EC1Z-YRYB0`); the PCs find each other through an encrypted mailbox (ntfy.sh) and connect directly (hole punching); the host's router opens the port by itself when it allows (UPnP). |
+| Player numbers automatic | **Done** (join order). The host still picks "2/3/4 players" in the launcher. |
+| Mods check, download, backup | **Done**, but in a Windows message box, and afterwards the player closes the game and clicks Start again. |
+| Corner note (delay/ping), "Waiting for Player N" | Corner note **done** (drawn inside the game window). Waiting is a line in that note, no buttons. |
+| "Your name", lobby list with ping / mods / ready, kick, Start button | **Not built.** |
+| Controller check in the lobby | **Not built.** |
+| Every error as one plain sentence + what to do | **Partly.** Several messages are plain already; some still show technical words. |
+| Leave online match, auto-restart after a mod download | **Not built.** |
+
+So the work left is the **lobby** (names, slots, ready, kick, controller check, mods in the lobby), the **in-match
+boxes**, **plain errors everywhere**, the **automatic restart**, and **packaging**. Connecting already works the way
+the brief wanted.
+
+## 2. How a mod can draw menus in this game
+
+### What the game offers mods: recompui (RecompFrontend `b2c5c18`, the commit v0.2.59 pins)
+
+The game exports 120 `recompui_*` functions to mods (`recompui/src/api/ui_api.cpp`). The netplay mod already uses
+them for its corner note. They draw with the same engine as the game's own settings menus (RmlUi), on top of the
+game picture, and keep drawing even while the game itself is frozen (waiting for a player).
+
+- **Can draw:** boxes, text in any size/weight/colour, rounded corners, borders, rows and columns (flex layout),
+  pictures (from a texture we make), buttons, sliders, radio choices, **text boxes** (`recompui_create_textinput`,
+  `recompui_get_input_text`, `recompui_set_input_text`), password boxes. Contexts can take over keyboard, mouse and
+  controller input while shown (`recompui_set_context_captures_input/_mouse`), and elements can be chained for
+  controller navigation (`recompui_set_nav`).
+- **Clipboard:** the text box uses RmlUi's SDL system interface, which normally pastes with Ctrl+V from Windows'
+  clipboard (to confirm in step 1). For a Paste/Copy *button*, the netplay DLL can read and write the Windows
+  clipboard itself (`GetClipboardData` / `SetClipboardData`) and hand the text to the mod.
+
+### The catch: buttons can be drawn, but a mod never hears that they were clicked
+
+A click on a recompui button is queued, and the game is supposed to deliver the queue to mods once a frame by
+calling `recomp_run_ui_callbacks`. **Mario Party 3: Recompiled never calls it** (v0.2.59: declared in
+`patches/ui_funcs.h`, called nowhere; other recomps such as Zelda's call it from their game loop), and it is not in the list of
+functions a mod may call. So in this game:
+
+- mouse clicks on mod buttons do nothing;
+- what a mod *can* do is **read things itself every frame**: the text in a text box, the value of a radio choice
+  or slider, and the controller and keyboard (the netplay mod already sees every controller read). So menus can be
+  driven by **controller and keyboard**: D-pad/arrows move a highlight we draw, A/Enter chooses, B/Esc goes back.
+  That is how the game's own menus work anyway.
+- The fix is one line in the recomp (call `recomp_run_ui_callbacks` once a frame, as other recomps do). We can
+  ask its authors in an issue on their GitHub (needs your OK: it's a public post). Until they do, mouse clicks
+  won't work in in-game menus. Shipping our own changed game .exe is what you asked to avoid, so I left that out.
+
+### The game's own launcher: no entry for mods
+
+The menu before the game starts (Load ROM, Start Game, Settings, Mods) is the recomp's own C++ code; nothing in the
+mod functions adds an entry to it. Mods can only have **settings in the Mods tab** (`recomp_get_config_*`: on/off,
+numbers, lists, text), which could hold a player name but is clumsy to reach. So the "Play Online" door stays **our
+launcher**, `Mario Party 3 Online.exe`: a separate program, not a changed game .exe. It can put a shortcut on the
+desktop called "Mario Party 3 Online" on first run.
+
+### The game's own message windows (Mario Party 3 style)
+
+A mod can call the game's own functions to open its speech-bubble windows with Yes/No choices, which would look
+fully native. But they only move while the game runs its frames: while the match waits for a player the game is
+frozen, so a "Keep waiting / End match" box drawn that way could not respond. They also can't take typed text.
+recompui (above) works in both cases, so it's the tool for every netplay screen; it looks like the game's settings
+menus, not like the board's speech bubbles.
+
+### A native window from mp3_netplay.dll
+
+What the invite window is today: a normal Windows window floating over the game. Mouse, keyboard, clipboard and
+text boxes all work, and it can be drawn friendlier (big font, the game's colours, no Windows-looking controls). It
+does look separate from the game, and players with the game in full screen won't see it.
+
+### The plan I recommend: launcher for the door, the game window for the room
+
+- **Launcher** (Windows window, mouse works): first time "Your name"; **Host a game** / **Join a game**; Join =
+  code box + Paste + Join. It also shows the host's room code with a Copy button while the game is open.
+- **Inside the game window** (recompui, controller + keyboard): the room itself (player list, ping, mods, Ready,
+  controller check, Start, kick), the mod download question, the in-match "waiting" and "leave" boxes, and the
+  errors. Mouse clicks there start working if the recomp adds the one-line fix.
+- The host no longer picks 2/3/4: the match is everyone in the room when the host presses Start.
+
+## 3. Connecting without port forwarding (no server budget)
+
+What the brief compared, and where we stand:
+
+| | (a) Code holds the host's address; UPnP/NAT-PMP + STUN; no server | (b) Free rendezvous + hole punching | (c) Relay |
+|---|---|---|---|
+| Built? | Yes (Phase 4 long codes; Phase 5 UPnP) | **Yes, this is what the short code does** (Phase 5: ntfy.sh mailbox, encrypted) | No |
+| Works when | the host's router allows UPnP (often on by default, **off on yours**), host not behind carrier-grade NAT | both routers keep the same outside port per game ("most home routers") | always (everything goes through a server) |
+| Fails when | UPnP off; carrier-grade NAT (phone internet, some fibre, many UK/EU ISPs' newer plans); two routers in a row | both sides behind "strict"/symmetric NAT: phone hotspots, some carrier-grade NAT, work/school networks | the server is down or over its limits |
+| Rough failure rate (from public numbers for games and WebRTC, not measured by us) | UPnP route alone: ~30-50% of hosts can't use it; we then fall back to (b) | ~5-10% of player pairs can't punch | ~0% |
+| What the player sees today | nothing (falls back to (b) by itself) | "Can't reach the host" after ~20 s (to reword: section 5) | - |
+| Server / cost | none | ntfy.sh, free, run by its author; or our own Cloudflare Worker (free tier: 100,000 requests a day, needs your Cloudflare account) | someone runs it. Bandwidth is tiny (inputs only: ~10 KB/s per 4-player match) but needs an always-on machine: e.g. an "always free" cloud VM (Oracle) or Cloudflare's TURN service (free allowance, account needed). A Cloudflare Worker can't relay UDP directly (only over WebSocket, adding delay). |
+
+How the references do it: **recomp-net** uses its own lobby server (community-run `netplay.retcomm.net`) for
+rooms, ICE hole punching, and its own UDP relay as the fallback. **gopher64** uses WebRTC through its author's
+server (`wss://netplay.gopher64.com`), which also hands out the STUN/TURN servers. Both rely on a server someone
+pays for; ours relies on a free public mailbox plus direct connections, and has no relay.
+
+**Recommendation:** keep (a)+(b) as built, reword the failure messages, and add a relay only if real friends hit
+the 5-10% case. When they do, the cheapest relay is a tiny UDP forwarder on a free cloud VM that only carries
+packets for rooms that know their secret, with a per-room bandwidth cap.
+
+**IP address concerns (for the later security prompt):**
+- With direct connections, every player's PC sees the host's internet address, and the host sees each player's.
+  Only people who have the room code get that far; anyone the host gives the code to (or who sees it on a stream)
+  can join and learn the host's address. Kick (step 1) limits the damage; a relay would hide addresses.
+- ntfy.sh sees every player's address, like any website; the notes themselves are encrypted.
+- The logs players send us hold internet addresses (pings, punching). Fine to send to us, not to post publicly.
+- The codes are 80 random bits: not guessable. A shorter, read-aloud code (e.g. 8 letters) would be guessable by
+  someone trying many, so the mailbox would need more protection first.
+- The UPnP forward is open only while hosting and is removed afterwards.
+
+## 4. The screens (sketches)
+
+Text sketches; in step 1 I'll send real screenshots of the built ones. Colours follow the game's settings menus
+(dark panels, white text, a yellow highlight on the selected item).
+
+**S1. Launcher, first time** (Windows window)
+```
+ +------------------------------------------------------+
+ |  MARIO PARTY 3 ONLINE                                |
+ |                                                      |
+ |  Your name:  [ Griff____________ ]                   |
+ |              (the others see this in the room)       |
+ |                                                      |
+ |      [   Host a game   ]     [   Join a game   ]     |
+ |                                                      |
+ |  Game settings   Open logs folder         v0.4.0     |
+ +------------------------------------------------------+
+```
+
+**S2. Launcher, Join**
+```
+ +------------------------------------------------------+
+ |  Join a game                                         |
+ |                                                      |
+ |  Room code from your host:                           |
+ |  [ R5ACH-R87RX-3EC1Z-YRYB0 ]  [ Paste ]              |
+ |                                                      |
+ |                 [  Join  ]     [ Back ]              |
+ +------------------------------------------------------+
+```
+
+**S3. In the game window, the host's room** (recompui, controller or keyboard)
+```
+ +----------------------------------------------------------------+
+ |  YOUR ROOM                                                     |
+ |  Room code:   R5ACH - R87RX - 3EC1Z - YRYB0                    |
+ |  (copy it in the launcher window, or press C here)             |
+ |                                                                |
+ |   #  Name        Ping    Mods        Controller   Ready        |
+ |   1  Griff        -      host        OK (A)       READY        |
+ |   2  Sam         38 ms   match       OK (A)       READY        |
+ |   3  Alex        61 ms   getting...  press A      -            |
+ |   4  (free)                                                    |
+ |                                                                |
+ |   > START (3 players)        Kick player        Close room     |
+ |     Start turns on when everyone is ready.                     |
+ +----------------------------------------------------------------+
+```
+Up/Down picks a row or button, A chooses, on a player row the host can choose Kick (asked "Kick Alex? Yes/No").
+
+**S4. A player's room** (the same list, read-only)
+```
+ |   #  Name        Ping    Mods        Controller   Ready        |
+ |   1  Griff (host)38 ms   -           -            READY        |
+ |   2  Sam (you)    -      match       OK (A)       READY        |
+ |                                                                |
+ |   > I'M READY (press A)                     Leave room          |
+ |     Waiting for Griff to start.                                 |
+```
+
+**S5. Mods differ** (inside the room, instead of the Windows message box)
+```
+ +---------------------------------------------------------+
+ |  Griff plays with mods you don't have:                  |
+ |     Costume Swap 0.22.0     (has a program part: .dll)  |
+ |     Unlock Everything 1.1.0                             |
+ |  Get them from Griff? Your own mods are kept as a       |
+ |  backup and come back after.                            |
+ |                                                         |
+ |   > Yes, get them          No, leave the room           |
+ +---------------------------------------------------------+
+   then: "Got them. The game restarts by itself and comes back to Griff's room..."
+```
+
+**S6. During a match: a player stops answering** (replaces the line in the corner note after ~3 s)
+```
+ +----------------------------------------------+
+ |  Waiting for Alex...  (12 s)                 |
+ |                                              |
+ |   > Keep waiting          End match          |
+ +----------------------------------------------+
+```
+
+**S7. Leave online match**: a key, **F8** (not used by the game or the recomp's menus; checked in step 3), opens:
+```
+ +----------------------------------------------+
+ |  Leave the online match?                     |
+ |  The others can't go on without you.         |
+ |   > Keep playing          Leave              |
+ +----------------------------------------------+
+```
+(The game's own pause menu can't take a new entry without changing game code, and pausing is part of the shared
+game, so a key is the cleaner choice.)
+
+**S8. Errors: one sentence + what to do** (details only in the log)
+- "Couldn't find that room. Check the code with your host."
+- "That room is full."
+- "That room has closed. Ask your host for a new code."
+- "Can't reach the host. Ask the host to check their internet, then try again."
+- "Your friend's game is a different version. Both of you need to update Mario Party 3 Online."
+- "Your settings differ from the host's: Board Movement (yours: Fast, host: Original). Change it in Game settings."
+- "Alex left the match." / "The host ended the match." / "You were removed from the room."
+
+**S9. Controller check**: the Controller column says "press A" until that player's controller sends A, then "OK".
+
+## 5. Your choices
+
+1. **Where the room lives.** Recommended: **launcher for the door (name, Host/Join, code), the room inside the
+   game window** (section 2's plan). Alternatives: everything inside the game window (players type the code in the
+   game); or everything in a Windows window over the game (mouse works everywhere, but looks separate and hides
+   behind a full-screen game).
+2. **Mouse in the in-game room.** Recommended: **controller and keyboard now, and I draft an issue asking the
+   recomp's authors to call `recomp_run_ui_callbacks` each frame** (you post it, or OK me posting it).
+   Alternative: controller and keyboard only, no request.
+3. **Connecting.** Recommended: **keep what's built (UPnP + mailbox + direct), clearer failure messages, relay
+   later only if needed.** Alternatives: add a relay now (needs a free cloud VM or Cloudflare account from you);
+   or move the mailbox to our own Cloudflare Worker (more control, needs your account).
+4. **Leave the match.** Recommended: **F8.** Alternative: a button combo on the controller (e.g. L+R+Start held
+   2 s), which can clash with minigames.
+5. **The look.** Approve or change the sketches above (wording, columns, what the host can do).
