@@ -125,6 +125,7 @@ static DWORD WINAPI ask_thread(LPVOID arg) {
     return 0;
 }
 
+static int g_ask_test_done;  // tests: this box's button was pressed already
 // Show (or change) the box. A box of higher kind isn't replaced by a lower one (ended > leave > waiting).
 static void ask_show(int kind, const char* text, const char* b1, const char* b2) {
     int changed;
@@ -141,6 +142,7 @@ static void ask_show(int kind, const char* text, const char* b1, const char* b2)
     if (g_ask_kind != kind) {
         InterlockedExchange(&g_ask_answer, 0);
         g_ask_shown_at = GetTickCount();
+        g_ask_test_done = 0;
     }
     g_ask_kind = kind;
     snprintf(g_ask_text, sizeof g_ask_text, "%s", text);
@@ -168,7 +170,10 @@ static int ask_take(int kind, int test_button) {
     EnterCriticalSection(&g_ask_lock);
     if (g_ask_kind == kind) {
         a = (int)InterlockedExchange(&g_ask_answer, 0);
-        if (!a && test_button && GetTickCount() - g_ask_shown_at > 2000) a = test_button;
+        if (!a && test_button && !g_ask_test_done && GetTickCount() - g_ask_shown_at > 2000) {
+            a = test_button;  // (once per box, as a person presses once)
+            g_ask_test_done = 1;
+        }
     }
     LeaveCriticalSection(&g_ask_lock);
     if (a) say("frame %u: box %d: button %d (%s)\n", g_rec.frame, kind, a, test_button && a == test_button ? "test" : "player");

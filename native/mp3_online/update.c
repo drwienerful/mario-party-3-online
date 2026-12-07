@@ -13,7 +13,7 @@
 #include <winhttp.h>
 
 #ifndef LAUNCHER_VERSION  // (tests build other versions with -DLAUNCHER_VERSION=...)
-#define LAUNCHER_VERSION "0.5.0"
+#define LAUNCHER_VERSION "0.6.0"
 #endif
 #define UPDATE_URL L"https://api.github.com/repos/drwienerful/mario-party-3-online/releases/latest"
 #define WM_APP_UPDATE (WM_APP + 10)

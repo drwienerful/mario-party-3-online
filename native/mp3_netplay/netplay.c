@@ -655,6 +655,7 @@ static volatile LONG g_rm_asking;    // player: the mods question is waiting for
 #include "modfix.c"   // a guest getting the host's mods (Phase 3 step 3)
 #include "punch.c"    // connecting with invite / reply codes, no port forwarding (Phase 4 step 1)
 #include "room.c"     // the room, shown in the launcher (UI milestone step 1)
+#include "msg.c"      // reliable messages + the room's chat (Lobby v2 group 1)
 
 // A guest's game set, sent while connecting: same as the host's -> 1, different -> 2 (lines say what).
 static int set_check(const GameSet* host, const GameSet* guest, int you, int player, char* problem, size_t cap) {
@@ -767,6 +768,8 @@ static void net_handshake(void) {
     // the room (room.c): host = start pressed this turn; player = the host's player count at the start, when the host
     // was last heard, when the room was last sent / shown
     int rm_start_now = 0, rm_can_start = 0, rm_k = 0;
+    int rm_was_present[MAX_SEATS] = {0}, rm_said_diff[MAX_SEATS] = {0}, rm_kicked_now[MAX_SEATS] = {0};
+    char rm_was_name[MAX_SEATS][48];
     uint32_t final_seats = 0;
     DWORD rm_host_heard = 0, rm_sent = 0, rm_shown = 0, rm_no_connect_at = 0;
     char rm_why[400] = "";
@@ -777,9 +780,13 @@ static void net_handshake(void) {
         memset(g_seat_gid[s], 0, 8);                                                                                  \
         got[s] = 0, acked[s] = 0, set_state[s] = 0, set_hash[s] = 0, save_ok[s] = 0, guest_fix[s] = 0;               \
         fetch_at[s] = 0, sent_bytes[s] = 0, set_problem[s][0] = 0;                                                    \
-        g_rm_ready[s] = 0, g_rm_name[s][0] = 0, g_rm_heard[s] = 0, g_ping[s] = 0, g_rm_hello_t[s] = 0;                                      \
+        g_rm_ready[s] = 0, g_rm_name[s][0] = 0, g_rm_heard[s] = 0, g_ping[s] = 0, g_rm_hello_t[s] = 0;               \
+        g_rm_ver[s][0] = 0, rm_said_diff[s] = 0;                                                                      \
+        msg_reset(s);                                                                                                 \
     } while (0)
     memset(set_problem, 0, sizeof set_problem);
+    memset(rm_was_name, 0, sizeof rm_was_name);
+    for (int s = 0; s < MAX_SEATS; s++) msg_reset(s);
     gs_build();
     if (g_net == 1) {
         char hx[17];
@@ -843,12 +850,31 @@ static void net_handshake(void) {
                 RM_FREE(s);
                 continue;
             }
+            if (h.type == PK_MSG) {  // reliable messages (msg.c): the room's chat
+                if (g_net == 1 && h.seat >= 1 && h.seat < (uint32_t)g_seats && g_peer_known[h.seat])
+                    msg_packet((int)h.seat, &h, pkt, n, rm_deliver);
+                else if (g_net == 2 && h.seat == (uint32_t)g_seat)
+                    msg_packet(0, &h, pkt, n, rm_deliver);
+                continue;
+            }
             if (g_net == 2 && h.type == PK_ROOM && h.seat == (uint32_t)g_seat) {
                 if (h.first == 0 && n >= (int)(sizeof h + sizeof(RoomWire))) {
                     memcpy(&g_rm_wire, pkt + sizeof h, sizeof g_rm_wire);
                     for (int i = 0; i < ROOM_SEATS; i++) g_rm_wire.p[i].name[sizeof g_rm_wire.p[i].name - 1] = 0;
                     g_rm_have_wire = 1;
                 } else if (h.first >= 1 && h.first <= 3 && g_room) {
+                    if (h.first == 1 && n > (int)sizeof h + 1) {  // with the host's reason
+                        char why[100], t[200];
+                        int k = n - (int)sizeof h < (int)sizeof why - 1 ? n - (int)sizeof h : (int)sizeof why - 1;
+                        memcpy(why, pkt + sizeof h, (size_t)k);
+                        why[k] = 0;
+                        rm_clean(why);
+                        if (why[0]) {
+                            snprintf(t, sizeof t, "The host removed you from the room: %s", why);
+                            room_end_say(t);
+                            room_quit("removed from the room (with a reason)");
+                        }
+                    }
                     room_end_say(h.first == 1   ? "The host removed you from the room."
                                  : h.first == 2 ? "The host closed the room."
                                                 : "You lost your place in the room (no connection for a while). "
@@ -1046,6 +1072,9 @@ static void net_handshake(void) {
                         snprintf(g_rm_name[s], sizeof g_rm_name[s], "%s", b.name);
                         say("network: player %d's name is \"%s\"\n", s + 1, b.name);
                     }
+                    b.ver[sizeof b.ver - 1] = 0;
+                    rm_clean(b.ver);
+                    snprintf(g_rm_ver[s], sizeof g_rm_ver[s], "%s", b.ver[0] ? b.ver : "?");
                     if (g_rm_ready[s] != (b.ready != 0)) say("network: player %d %s\n", s + 1, b.ready ? "is ready" : "is not ready");
                     g_rm_ready[s] = b.ready != 0;
                 }
@@ -1086,7 +1115,17 @@ static void net_handshake(void) {
                 int s = kick - 1;
                 if (g_seat_taken[s] || g_peer_known[s]) {
                     int i = g_rm_nkicked % 8;
-                    say("network: the host removed player %d (%s) from the room\n", s + 1, g_rm_name[s]);
+                    char why[100];
+                    {
+                        wchar_t wr[80];
+                        memcpy(wr, (const void*)g_room->kick_reason, sizeof wr);
+                        wr[79] = 0;
+                        if (!WideCharToMultiByte(CP_UTF8, 0, wr, -1, why, sizeof why, NULL, NULL)) why[0] = 0;
+                        why[sizeof why - 1] = 0;
+                        rm_clean(why);
+                    }
+                    say("network: the host removed player %d (%s) from the room%s\n", s + 1, g_rm_name[s],
+                        why[0] ? " (with a reason)" : "");
                     memcpy(g_rm_kicked[i], g_seat_gid[s], 8);
                     g_rm_kicked_addr[i] = g_peer[s];
                     g_rm_kicked_at[i] = now;
@@ -1095,9 +1134,16 @@ static void net_handshake(void) {
                         NetHead r;
                         head_init(&r, PK_ROOM, (uint32_t)s);
                         r.first = 1;
-                        for (int k = 0; k < 3; k++) net_send(s, &r, NULL, 0);
+                        for (int k = 0; k < 3; k++) net_send(s, &r, why, strlen(why));
                     }
-                    RM_FREE(s);
+                    {
+                        char nm[48];
+                        snprintf(nm, sizeof nm, "%s", g_rm_name[s][0] ? g_rm_name[s] : "A player");
+                        RM_FREE(s);
+                        rm_kicked_now[s] = 1;
+                        if (why[0]) room_line(RL_WARN, -1, "", "The host removed %s: %s", nm, why);
+                        else room_line(RL_WARN, -1, "", "The host removed %s.", nm);
+                    }
                 }
             }
             if (InterlockedExchange(&g_room->cmd_leave, 0)) {
@@ -1119,6 +1165,7 @@ static void net_handshake(void) {
             w.p[0].mods = RM_HOST;
             w.p[0].ready = 1;
             snprintf(w.p[0].name, sizeof w.p[0].name, "%s", g_rm_name[0]);
+            snprintf(w.p[0].ver, sizeof w.p[0].ver, "%s", NETPLAY_VERSION);
             rm_k = 0;
             for (int s = 1; s < MAX_SEATS; s++) {
                 present[s] = g_peer_known[s] && got[s] > 0;
@@ -1134,6 +1181,29 @@ static void net_handshake(void) {
                 w.p[s].ready = (uint8_t)g_rm_ready[s];
                 w.p[s].ping = (uint16_t)(g_ping[s] > 9999 ? 9999 : g_ping[s]);
                 snprintf(w.p[s].name, sizeof w.p[s].name, "%s", g_rm_name[s][0] ? g_rm_name[s] : "");
+                snprintf(w.p[s].ver, sizeof w.p[s].ver, "%s", g_rm_ver[s]);
+            }
+            // the room's chat: who came, who went, whose game differs; lines typed here
+            for (int s = 1; s < MAX_SEATS; s++) {
+                if (present[s] && !rm_was_present[s]) {
+                    room_history_to(s);
+                    room_line(RL_SYSTEM, -1, "", "%s joined the room.", g_rm_name[s][0] ? g_rm_name[s] : "A player");
+                } else if (!present[s] && rm_was_present[s] && !rm_kicked_now[s]) {
+                    room_line(RL_SYSTEM, -1, "", "%s left the room.", rm_was_name[s][0] ? rm_was_name[s] : "A player");
+                }
+                if (present[s] && set_state[s] == 2 && !rm_said_diff[s] && !(guest_fix[s] & 2)) {
+                    rm_said_diff[s] = 1;
+                    room_line(RL_WARN, -1, "", "%s's game differs from yours: %s.",
+                              g_rm_name[s][0] ? g_rm_name[s] : "A player", set_problem[s]);
+                }
+                if (set_state[s] == 1) rm_said_diff[s] = 0;
+                rm_was_present[s] = present[s];
+                rm_kicked_now[s] = 0;
+                if (present[s]) snprintf(rm_was_name[s], sizeof rm_was_name[s], "%s", g_rm_name[s]);
+            }
+            room_chat_tick();
+            for (int s = 1; s < MAX_SEATS; s++) {
+                if (g_peer_known[s]) msg_flush(s, now);
             }
             for (int s = 1; s < rm_k; s++) gap |= !present[s];
             rm_can_start = 0;
@@ -1216,6 +1286,33 @@ static void net_handshake(void) {
                     q->you = s == 0;
                     rm_w(q->name, ROOM_NAME_MAX + 1, w.p[s].name);
                     rm_w(q->problem, 160, s ? set_problem[s] : "");
+                    rm_w(q->ver, 16, w.p[s].ver);
+                    swprintf(q->ports, 16, w.p[s].here ? L"%d" : L"", s + 1);
+                }
+                {  // room info (Advanced): this PC's addresses, its port, the router forward
+                    char a[64];
+                    struct in_addr ia;
+                    a[0] = 0;
+                    if (g_me.nlan) {
+                        ia.s_addr = g_me.lan[0];
+                        inet_ntop(AF_INET, &ia, a, sizeof a);
+                        snprintf(a + strlen(a), sizeof a - strlen(a), ":%u", ntohs(g_me.lan_port));
+                    }
+                    rm_w(g_room->local_addr, 64, a);
+                    a[0] = 0;
+                    if (g_upnp_state == 2 && g_upnp_ext_ip) {
+                        ia.s_addr = g_upnp_ext_ip;
+                        inet_ntop(AF_INET, &ia, a, sizeof a);
+                        snprintf(a + strlen(a), sizeof a - strlen(a), ":%u", ntohs(g_upnp_ext_port));
+                    } else if (g_me.pub.ip) {
+                        ia.s_addr = g_me.pub.ip;
+                        inet_ntop(AF_INET, &ia, a, sizeof a);
+                        snprintf(a + strlen(a), sizeof a - strlen(a), ":%u", ntohs(g_me.pub.port));
+                    }
+                    rm_w(g_room->ext_addr, 64, a);
+                    g_room->port = ntohs(g_me.lan_port);
+                    g_room->upnp = (uint32_t)g_upnp_state;
+                    rm_w(g_room->upnp_why, 160, g_upnp_state == 3 ? g_upnp_why : "");
                 }
                 rm_end();
                 rm_shown = now;
@@ -1266,6 +1363,8 @@ static void net_handshake(void) {
                 room_end_say("You left the room.");
                 room_quit("left the room");
             }
+            room_chat_tick();
+            if (g_seat_ready && g_peer_known[0]) msg_flush(0, now);
             if (g_rm_asking && g_room->mods_answer) {
                 InterlockedExchange(&g_fix_answer, g_room->mods_answer == 1 ? 1 : 2);
                 InterlockedExchange(&g_room->mods_answer, 0);
@@ -1337,6 +1436,8 @@ static void net_handshake(void) {
                     q->you = (uint32_t)me;
                     rm_w(q->name, ROOM_NAME_MAX + 1, me ? g_rm_name[0] : o->name);
                     rm_w(q->problem, 160, me ? set_problem[0] : "");
+                    rm_w(q->ver, 16, me ? NETPLAY_VERSION : o->ver);
+                    swprintf(q->ports, 16, q->here ? L"%d" : L"", s + 1);
                 }
                 rm_end();
                 rm_shown = now;

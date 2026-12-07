@@ -400,6 +400,8 @@ static const wchar_t* NET_VARS[] = {L"MP3NET_HOST", L"MP3NET_SEATS", L"MP3NET_CO
                                     L"MP3NET_LOCAL_PORT", L"MP3NET_KEY", L"MP3NET_LOG", L"MP3NET_NOISE",
                                     L"MP3NET_RECORD", L"MP3NET_SNAPS", L"MP3NET_ROOM", L"MP3NET_NAME"};
 static void room_reset(const wchar_t* player_name);  // (room_ui.c)
+static int room_port(void);                         // (room_ui.c: Advanced's network port and router setting)
+static int room_upnp(void);
 static wchar_t g_player_name[ROOM_NAME_MAX + 1];
 
 static void setenv_int(const wchar_t* k, int v) {
@@ -459,7 +461,17 @@ static int launch(int online, int host, const wchar_t* code, int player) {
         room_reset(g_player_name);  // the room is shown here, in the launcher (room_ui.c)
         if (host) {
             // no player count: whoever is in the room when the host presses Start match plays
-            setenv_int(L"MP3NET_HOST", PORT);
+            setenv_int(L"MP3NET_HOST", room_port());
+            {  // the router forward (Advanced): off = MP3NET_UPNP=0
+                static int upnp_off_set;
+                if (!room_upnp()) {
+                    SetEnvironmentVariableW(L"MP3NET_UPNP", L"0");
+                    upnp_off_set = 1;
+                } else if (upnp_off_set) {
+                    SetEnvironmentVariableW(L"MP3NET_UPNP", NULL);
+                    upnp_off_set = 0;
+                }
+            }
             SetEnvironmentVariableW(L"MP3NET_CODES", L"1");
         } else {
             SetEnvironmentVariableW(L"MP3NET_JOIN", code);
@@ -811,9 +823,17 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_TIMER:
         if (w == ROOM_TIMER && g_room_shown) room_tick();
+        if (w == PAD_TIMER) pad_tick();
         return 0;
+    case WM_PAINT: {  // (the controls draw themselves; the page draws the focus frame around one of them)
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        room_paint_focus(dc);
+        EndPaint(h, &ps);
+        return 0;
+    }
     case WM_COMMAND:
-        if (room_command(LOWORD(w))) return 0;
+        if (room_command(LOWORD(w), HIWORD(w))) return 0;
         switch (LOWORD(w)) {
         case ID_HOST:
         case ID_JOIN:
@@ -981,11 +1001,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     r.bottom = S(470);
     AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
     g_win = CreateWindowExW(0, wc.lpszClassName, L"Mario Party 3 online  (version " LAUNCHER_VERSION ")",
-                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
+                            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT,
+                            CW_USEDEFAULT,
                             r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
     room_make_block();
     build_ui();
     update_start_check();
+    SetTimer(g_win, PAD_TIMER, 30, NULL);  // controllers (pad.c) and the focus frame
     ShowWindow(g_win, g_auto_start ? SW_SHOWNOACTIVATE : show);
     UpdateWindow(g_win);
     if (g_auto_start) PostMessageW(g_win, WM_COMMAND, MAKEWPARAM(ID_START, BN_CLICKED), 0);

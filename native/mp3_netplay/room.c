@@ -20,11 +20,13 @@
 typedef struct {
     char name[48];  // UTF-8
     uint32_t ready;
+    char ver[16];   // our netplay version (Lobby v2)
 } RoomHello;  // the body of a player's HELLO
 typedef struct {
     uint8_t here, mods, ready, pad;
     uint16_t ping, pad2;
     char name[48];
+    char ver[16];
 } RoomWireP;
 typedef struct {
     RoomWireP p[ROOM_SEATS];
@@ -34,6 +36,7 @@ static HANDLE g_room_map;
 static int g_rm_playing;                  // the match started: pop_say shows the box over the game again
 static char g_rm_name[MAX_SEATS][48];     // host: every player's name (UTF-8); [our seat] = ours
 static uint32_t g_rm_ready[MAX_SEATS];    // host: each player's Ready
+static char g_rm_ver[MAX_SEATS][16];      // host: each player's netplay version (from its HELLO)
 static DWORD g_rm_heard[MAX_SEATS];       // host: when each seat was last heard from (or given out)
 static DWORD g_rm_hello_t[MAX_SEATS];     // host: the send time (HELLO.ack_a) of the newest HELLO read from each seat
 static RoomWire g_rm_wire;                // player: the room as the host last sent it
@@ -119,6 +122,7 @@ static void room_hello_body(RoomHello* b) {
     memset(b, 0, sizeof *b);
     snprintf(b->name, sizeof b->name, "%s", g_rm_name[0]);
     b->ready = g_room ? (g_room->ready != 0) : 1;
+    snprintf(b->ver, sizeof b->ver, "%s", NETPLAY_VERSION);
 }
 
 // The room is over for this PC (the game closes next): why, for the launcher.

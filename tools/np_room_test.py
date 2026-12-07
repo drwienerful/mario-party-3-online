@@ -11,11 +11,15 @@ The buttons are pressed by sending the launcher windows the same messages a clic
   round 6 (step 3): in-match boxes: a player leaves (Leave match) -> the host's box says so -> Close the game; the
            connection is cut -> both games show the waiting box: the host presses End match, the player Keep
            waiting; the host leaves -> the player's box says the host ended it -> Keep playing offline
+  round 7 (Lobby v2 group 1): 4 in the room: joined lines in everyone's chat; the host and a player chat; a player
+           on a (scripted) controller sends a quick message and presses Ready; the host opens Advanced (room info);
+           the host removes a player with a reason (the player sees it, the chat says it); one leaves (the chat says
+           it); Start match with 2 (no difference)
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6]   (default 1 and 2)"""
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7]   (default 1 and 2)"""
 import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
@@ -34,6 +38,7 @@ MB_PORT, IGD_PORT, ZIP_PORT = 8890, 19400, 8891
 GAME_ZIPS, GAME_ZIP = r'D:\Projects\mp3-recomp-releases\v0.2.59-dl', 'MarioParty3Recompiled-v0.2.59-windows-x64.zip'
 ROUTER = os.path.join(ROOT, 'router.json')
 ID_START, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_LEAVE, ID_ROOM_READY = 15, 42, 43, 44, 45
+ID_ROOM_ADV, ID_ROOM_CHATEDIT, ID_ROOM_SEND, ID_ROOM_BACK, ID_ROOM_KICK_GO, ID_ROOM_KICK_WHY = 48, 49, 50, 53, 54, 55
 CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'  # (MIT; used where it is)
 HOST_PORT = 27016  # the launcher's host port (launcher.c PORT)
 RC_ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -140,6 +145,22 @@ def logs(folder):
 
 def press(folder, cid):
     u32.PostMessageW(launcher_win(folder), 0x0111, cid, 0)  # WM_COMMAND, as a click sends
+
+
+def ctl(folder, cid):  # a control of the launcher window by its id
+    return u32.GetDlgItem(launcher_win(folder), cid)
+
+
+def chat(folder, text):  # type a line in the chat box and press Send
+    u32.SendMessageW(ctl(folder, ID_ROOM_CHATEDIT), 0x000C, 0, ctypes.c_wchar_p(text))  # WM_SETTEXT
+    press(folder, ID_ROOM_SEND)
+
+
+def chat_text(folder):  # the newest chat lines (the chat panel keeps them as its window text)
+    h = child_of_class(launcher_win(folder), 'mp3online_chat')
+    buf = ctypes.create_unicode_buffer(4096)
+    u32.GetWindowTextW(h, buf, 4096)
+    return buf.value
 
 
 def pick_row(folder, seat):  # host: click a player's row in the list
@@ -302,6 +323,8 @@ try:
         pick_row(H, 3)
         time.sleep(0.5)
         press(H, ID_ROOM_KICK)
+        time.sleep(0.5)
+        press(H, ID_ROOM_KICK_GO)  # (no reason: the panel's first choice)
         ok &= wait_for(lambda: not game_pids(P4) and 'removed you' in texts(P4), 30, 'Yoshi removed; their game closed')
         log('Yoshi\'s launcher says:', texts(P4)[:200])
         shot(P4, '6-removed-player')
@@ -474,6 +497,65 @@ try:
         shot(P2, 'match-7-player-launcher-offline')
         kill_all()
         relay.kill()
+        time.sleep(3)
+    if 7 in ROUNDS:
+        log('--- round 7: chat, quick message by controller, Advanced, remove with a reason')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1]])
+        start(P3, ['--join', code, '--name', NAMES[2]], {'MP3ONLINE_TEST_PAD': 'y,wait,down,a,wait,wait,start'})
+        start(P4, ['--join', code, '--name', NAMES[3]])
+        ok &= wait_for(lambda: all('%s joined the room' % n in chat_text(H) for n in NAMES[1:]), 90,
+                       "host's chat: Luigi, Peach and Yoshi joined")
+        ok &= wait_for(lambda: 'Yoshi joined the room' in chat_text(P2), 20, "Luigi's chat: Yoshi joined")
+        chat(H, 'Hello from the host!')
+        time.sleep(1)
+        chat(P2, 'Hi Mario, Luigi here')
+        ok &= wait_for(lambda: all('Mario: Hello from the host!' in chat_text(d) and 'Luigi: Hi Mario, Luigi here' in
+                                   chat_text(d) for d in (H, P2, P3, P4)), 20, 'both lines in all four chats')
+        ok &= wait_for(lambda: 'Peach: Ready!' in chat_text(H), 30,
+                       "Peach's controller (Y, down, A): the 2nd quick message, 'Ready!'")
+        ok &= wait_for(lambda: 'player 3 is ready' in logs(H), 20, "Peach's controller: Start = Ready")
+        log('  chat (host):', chat_text(H))
+        shot(H, 'g1-1-host-chat')
+        shot(P3, 'g1-2-peach-after-controller')
+        press(H, ID_ROOM_ADV)
+        time.sleep(1.5)
+        t = texts(H)
+        ok &= 'Router:' in t and 'This PC on the internet' in t
+        log('  Advanced shows:', [x for x in t.split(' | ') if ':' in x and ('.' in x or 'Router' in x)][:6])
+        shot(H, 'g1-3-host-advanced')
+        press(H, ID_ROOM_BACK)
+        time.sleep(0.5)
+        pick_row(H, 3)
+        time.sleep(0.5)
+        press(H, ID_ROOM_KICK)
+        time.sleep(0.8)
+        u32.SendMessageW(ctl(H, ID_ROOM_KICK_WHY), 0x014E, 3, 0)  # CB_SETCURSEL: "Your connection is too slow."
+        shot(H, 'g1-4-host-remove-panel')
+        press(H, ID_ROOM_KICK_GO)
+        ok &= wait_for(lambda: not game_pids(P4) and 'removed you from the room: Your connection is too slow' in
+                       texts(P4), 30, "Yoshi sees the reason")
+        ok &= wait_for(lambda: 'The host removed Yoshi: Your connection is too slow.' in chat_text(P2), 20,
+                       "Luigi's chat: Yoshi removed, with the reason")
+        shot(P4, 'g1-5-yoshi-removed')
+        press(P3, ID_ROOM_LEAVE)
+        ok &= wait_for(lambda: 'Peach left the room' in chat_text(H), 30, "host's chat: Peach left")
+        press(P2, ID_ROOM_READY)
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 30, 'host: everyone ready (2 players)')
+        shot(P2, 'g1-6-luigi-room')
+        shot(H, 'g1-7-host-can-start')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: 'pressed Start match: 2 players' in logs(H), 20, 'match started with 2 players')
+        time.sleep(30)
+        diffs = logs(H).count('DIFFERENT')
+        frames = [l for l in logs(H).splitlines() if 'fingerprints compared' in l]
+        log('  host:', frames[-1].strip() if frames else 'no compare line yet', '| DIFFERENT lines:', diffs)
+        ok &= diffs == 0 and bool(frames)
+        ok &= 'Hello from the host' not in logs(H) + logs(P2)  # (chat text never goes in the logs)
+        kill_all()
         time.sleep(3)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
         if rnd not in ROUNDS:

@@ -453,3 +453,38 @@ what to try with friends.
 The feature set and several behaviours (buffer growing/shrinking by repeating or skipping inputs, Host Input
 Authority's "latest input", the golf handover) come from Dolphin's netplay (dolphin-emu/dolphin,
 GPL-2.0-or-later). Code borrowed from it later will carry a comment naming the Dolphin file.
+
+## 9. Group 1 built: room window v2, messages, chat, kick reason, room info (2026-12-07; launcher + netplay 0.6.0)
+
+User: "Yes, recommended order". Decisions 2-4 (resync, human/CPU, in-match typing) are still open; they matter from
+group 3 on.
+
+- **Reliable messages** (`native/mp3_netplay/msg.c`, PK_MSG 13): numbered messages host <-> each player, resent
+  every 120 ms until confirmed, delivered once and in order (up to 64 waiting per player). Used by the chat now;
+  settings changes during a match will use it later.
+- **Chat:** the host keeps the one order. A player's line goes to the host, and the host sends every line to
+  everyone. Someone who joins gets the last 12 lines. Room lines: "X joined the room.", "X left the room.", "The
+  host removed X: reason", "X's game differs from yours: ...". Chat text never goes in the logs (only "a chat line
+  from player N (bytes)").
+- **Room window v2** (`native/mp3_online/room_ui.c`): the window grows to 780x668 for the room. The player list
+  shows # / Name / Ports / Ping / Game / Version / Ready. Below it: the status sentence, then the chat with a text
+  box, Send and Quick (8 quick messages).
+  - **Remove player** opens a panel with a reason box: pick one of 4, type your own, or none. The removed player's
+    launcher shows "The host removed you from the room: <reason>".
+  - **Advanced** (host): this PC's home-network and internet addresses with Copy, the network port (saved,
+    default 27016), "Open the port on my router (UPnP)" (saved, default on), the router's answer, and Manual codes.
+    Port and UPnP take effect at the next room.
+- **Controller** (`native/mp3_online/pad.c`): XInput, falling back to the old joystick interface. D-pad/stick moves
+  (Tab order; up/down inside the player list, quick list and reason box), A presses, B goes back, Y opens quick
+  messages, Start = Ready / Start match, LB/RB jump between list, chat box and main button. Read only while the
+  launcher is the window in front. A yellow frame shows which control is selected. Test hook:
+  `MP3ONLINE_TEST_PAD="y,down,a,start"`.
+- **Versions:** launcher and netplay 0.6.0. The note format went to 3 because the room packets changed, so a 0.5.0
+  player meeting a 0.6.0 host is told "different version".
+- **Tests** (`np_room_test.py --round 7`, 4 copies on this PC): joined lines in all chats; host and player chat
+  shows in all 4 chats; Peach's scripted controller (Y, down, A) sent "Ready!" and Start pressed Ready; Advanced
+  showed both addresses and "the port is open (UPnP)"; Yoshi removed with "Your connection is too slow." (his
+  launcher and Luigi's chat both say so); Peach left (chat says so); match with 2: frames 0-899, 0 differences.
+  Rounds 1 and 6 (old room, in-match boxes) still pass. Fixed on the way: the test helper for the "waiting" box
+  pressed Keep waiting every frame (test only; a person's press counts once).
+- **Not tested:** a real controller (no pad here); chat between two real PCs.

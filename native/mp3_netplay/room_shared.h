@@ -15,9 +15,11 @@
 #include <stdint.h>
 
 #define ROOM_MAGIC 0x4D52334Du  // "M3RM"
-#define ROOM_VERSION 1
+#define ROOM_VERSION 2  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info)
 #define ROOM_SEATS 4
 #define ROOM_NAME_MAX 16  // characters a name may have
+#define ROOM_CHAT_LINES 48  // the room's chat: the last this many lines
+#define ROOM_CHAT_MAX 120   // characters in one chat line
 
 enum {
     RP_CONNECTING = 0,  // looking for the host / the room is being made
@@ -37,6 +39,17 @@ enum {  // RoomPlayer.mods
     RM_SAID_NO = 5,  // said No to the host's mods
     RM_HOST = 6,     // (the host's own row)
 };
+enum {  // RoomLine.kind
+    RL_CHAT = 0,    // someone typed it (seat, name)
+    RL_SYSTEM = 1,  // the room says: joined, left, settings
+    RL_WARN = 2,    // the room warns: removed, a game differs
+};
+typedef struct {
+    uint32_t kind;  // RL_*
+    int32_t seat;   // who typed it (RL_CHAT), else -1
+    wchar_t name[ROOM_NAME_MAX + 1];
+    wchar_t text[ROOM_CHAT_MAX * 2 + 1];  // (system lines can be longer than typed ones)
+} RoomLine;
 
 typedef struct {
     uint32_t here;   // 1 = in the room
@@ -46,6 +59,8 @@ typedef struct {
     uint32_t you;    // 1 = this PC's own row
     wchar_t name[ROOM_NAME_MAX + 1];
     wchar_t problem[160];  // RM_DIFFER: what differs (the first line)
+    wchar_t ver[16];       // their Mario Party 3 Online version
+    wchar_t ports[16];     // which controller ports they play ("1"; "" = none yet)
 } RoomPlayer;
 
 typedef struct {
@@ -61,6 +76,15 @@ typedef struct {
     wchar_t status[400];      // one or two sentences for the player
     wchar_t question[1200];   // RP_MODS_ASK
     RoomPlayer p[ROOM_SEATS];
+    uint32_t chat_n;                  // lines so far; line i is chat[i % ROOM_CHAT_LINES]
+    RoomLine chat[ROOM_CHAT_LINES];
+    volatile long chat_taken;         // the chat_seq the DLL has taken (the launcher may write the next line)
+    // host: room info (Advanced)
+    wchar_t local_addr[64];           // "192.168.1.20:27016" (this PC on the home network; "" = not known)
+    wchar_t ext_addr[64];             // "81.2.3.4:27016" (this PC as the internet sees it; "" = not known yet)
+    uint32_t port;                    // the game's network port
+    uint32_t upnp;                    // the router forward: 0 off, 1 asking, 2 open, 3 the router said no
+    wchar_t upnp_why[160];            // upnp 3: why
     // ---- written by the launcher ----
     volatile long ready;        // player: 1 = Ready (a state)
     volatile long cmd_start;    // host: 1 = Start match
@@ -68,6 +92,9 @@ typedef struct {
     volatile long cmd_leave;    // 1 = leave the room / close it (the game closes)
     volatile long mods_answer;  // player: 1 = Yes, 2 = No
     volatile long cmd_manual;   // host: 1 = show the manual codes window
+    volatile long chat_seq;     // bumped after writing chat_out (one line to send)
+    wchar_t chat_out[ROOM_CHAT_MAX + 1];
+    wchar_t kick_reason[80];    // host: written before cmd_kick ("" = no reason)
 } RoomShm;
 
 #endif
