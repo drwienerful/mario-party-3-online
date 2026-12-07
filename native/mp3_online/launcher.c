@@ -19,8 +19,9 @@
 // still works: then the player number box appears. After a hosted game closes, the launcher removes the router
 // forward the game asked for (upnp.c; the game itself can't while it closes).
 //
-// For tests (tools/np_launcher_test.py): --game <MarioParty3Recompiled.exe> --host N | --join CODE [--player P],
-// --start (press Start at once), --yes (answer Yes to questions). MP3_EXTRA replaces --boot on the game's command
+// For tests (tools/np_launcher_test.py, np_room_test.py): --game <MarioParty3Recompiled.exe> --host N | --join CODE
+// [--player P], --name NAME, --start (press the big button at once; with --host N > 0 also Start match once N are in
+// the room), --ready (a player presses Ready at once), --yes (answer Yes to questions, the mods question too). MP3_EXTRA replaces --boot on the game's command
 // line; other MP3NET_* test settings in the environment (MP3NET_CODE_DIR, MP3NET_FAKE_PAD ...) pass through.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>  // (upnp.c)
@@ -48,11 +49,12 @@
 #define WM_APP_COPY_DONE (WM_APP + 2)
 #define WM_APP_STATUS (WM_APP + 3)
 
-enum { ID_HOST = 10, ID_JOIN, ID_PLAYERS, ID_CODE, ID_PLAYER, ID_START, ID_SETTINGS, ID_RECOPY, ID_LOGS, ID_PASTE, ID_UPDATE };
+enum { ID_HOST = 10, ID_JOIN, ID_PLAYERS, ID_CODE, ID_PLAYER, ID_START, ID_SETTINGS, ID_RECOPY, ID_LOGS, ID_PASTE, ID_UPDATE,
+       ID_NAME };
 
 static wchar_t g_self_dir[MAX_PATH], g_online[MAX_PATH], g_ini[MAX_PATH], g_game_dir[MAX_PATH];
-static HWND g_win, g_host, g_join, g_players, g_code, g_player, g_start, g_settings, g_recopy, g_status;
-static HWND g_lbl_players, g_lbl_code, g_lbl_player, g_where, g_paste;
+static HWND g_win, g_host, g_join, g_code, g_player, g_start, g_settings, g_recopy, g_status;
+static HWND g_lbl_code, g_lbl_player, g_where, g_paste, g_name, g_title;
 static HFONT g_font, g_font_big;
 static int g_dpi = 96;
 static HANDLE g_game;              // the running game (ours), or NULL
@@ -62,6 +64,15 @@ static int g_auto_start, g_auto_yes;
 static int is_host(void);
 static void show_player_row(void);
 static wchar_t g_status_text[1024];
+#include "../mp3_netplay/room_shared.h"
+// the room page (room_ui.c, included further down)
+static RoomShm* g_room;
+static RoomShm g_rs;
+static int g_room_shown;
+static wchar_t g_room_last_code[64];
+static void room_show(int on);
+static void room_tick(void);
+static int room_read(void);
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -386,7 +397,9 @@ static DWORD WINAPI wait_thread(void* h) {
 
 static const wchar_t* NET_VARS[] = {L"MP3NET_HOST", L"MP3NET_SEATS", L"MP3NET_CODES", L"MP3NET_JOIN", L"MP3NET_SEAT",
                                     L"MP3NET_LOCAL_PORT", L"MP3NET_KEY", L"MP3NET_LOG", L"MP3NET_NOISE",
-                                    L"MP3NET_RECORD", L"MP3NET_SNAPS"};
+                                    L"MP3NET_RECORD", L"MP3NET_SNAPS", L"MP3NET_ROOM", L"MP3NET_NAME"};
+static void room_reset(const wchar_t* player_name);  // (room_ui.c)
+static wchar_t g_player_name[ROOM_NAME_MAX + 1];
 
 static void setenv_int(const wchar_t* k, int v) {
     wchar_t b[16];
@@ -394,7 +407,7 @@ static void setenv_int(const wchar_t* k, int v) {
     SetEnvironmentVariableW(k, b);
 }
 
-static int launch(int online, int host, int players, const wchar_t* code, int player) {
+static int launch(int online, int host, const wchar_t* code, int player) {
     wchar_t exe[MAX_PATH], cmd[2048], extra[512], logdir[MAX_PATH], p[MAX_PATH], stamp[64];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -418,6 +431,14 @@ static int launch(int online, int host, int players, const wchar_t* code, int pl
     unpack(RES_NOISE, p);
     if (!mods_json_netplay_on()) goto locked;
     aspect_original();  // the same picture shape on every PC (gamever.c)
+    {  // tests only (MP3ONLINE_TEST_MUTE=1): the online copy muted, so rehearsals on the user's PC stay quiet
+        wchar_t m[4];
+        if (GetEnvironmentVariableW(L"MP3ONLINE_TEST_MUTE", m, 4) && m[0] == L'1') {
+            static const char quiet[] = "{\n    \"main_volume\": 0\n}\n";
+            path(p, g_online, L"sound.json");
+            write_all(p, quiet, sizeof quiet - 1);
+        }
+    }
     if (online) {
         GetLocalTime(&t);
         swprintf(stamp, 64, L"%04u-%02u-%02u_%02u-%02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
@@ -434,9 +455,10 @@ static int launch(int online, int host, int players, const wchar_t* code, int pl
         path(p, logdir, L"inputs.rec");
         SetEnvironmentVariableW(L"MP3NET_RECORD", p);
         SetEnvironmentVariableW(L"MP3NET_SNAPS", L"16");
+        room_reset(g_player_name);  // the room is shown here, in the launcher (room_ui.c)
         if (host) {
+            // no player count: whoever is in the room when the host presses Start match plays
             setenv_int(L"MP3NET_HOST", PORT);
-            setenv_int(L"MP3NET_SEATS", players);
             SetEnvironmentVariableW(L"MP3NET_CODES", L"1");
         } else {
             SetEnvironmentVariableW(L"MP3NET_JOIN", code);
@@ -480,8 +502,8 @@ static void set_buttons(void) {
     EnableWindow(g_update, idle);
     EnableWindow(g_host, idle);
     EnableWindow(g_join, idle);
-    EnableWindow(g_players, idle && host);
-    EnableWindow(g_lbl_players, host);
+    EnableWindow(g_name, idle);
+    SetWindowTextW(g_start, host ? L"Open my room" : L"Join room");
     EnableWindow(g_code, idle && !host);
     EnableWindow(g_paste, idle && !host);
     EnableWindow(g_player, idle && !host);
@@ -525,10 +547,25 @@ static void show_player_row(void) {
 static int g_pending_start = 0;  // 1 = Start was clicked before the first copy was made: start once it is done
 
 static void do_start(void) {
-    wchar_t code[256];
+    wchar_t code[256], nm[64];
     int host = is_host();
-    int players = (int)SendMessageW(g_players, CB_GETCURSEL, 0, 0) + 2;
     int player = (int)SendMessageW(g_player, CB_GETCURSEL, 0, 0) + 2, kind;
+    GetWindowTextW(g_name, nm, 64);
+    {  // the name: what the others see in the room (spaces at the ends dropped)
+        wchar_t* a = nm;
+        size_t n;
+        while (*a == L' ') a++;
+        n = wcslen(a);
+        while (n && a[n - 1] == L' ') a[--n] = 0;
+        if (!*a) {
+            status(L"Type your name first (the others see it in the room).");
+            SetFocus(g_name);
+            return;
+        }
+        a[ROOM_NAME_MAX] = 0;
+        wcscpy(g_player_name, a);
+        WritePrivateProfileStringW(L"launcher", L"name", g_player_name, g_ini);
+    }
     GetWindowTextW(g_code, code, 256);
     kind = clean_code(code);
     if (!host && !kind) {
@@ -540,8 +577,6 @@ static void do_start(void) {
     WritePrivateProfileStringW(L"launcher", L"mode", host ? L"host" : L"join", g_ini);
     {
         wchar_t b[8];
-        swprintf(b, 8, L"%d", players);
-        WritePrivateProfileStringW(L"launcher", L"players", b, g_ini);
         swprintf(b, 8, L"%d", player);
         WritePrivateProfileStringW(L"launcher", L"player", b, g_ini);
     }
@@ -562,19 +597,13 @@ static void do_start(void) {
         start_copy(-1);
         return;
     }
-    if (launch(1, host, players, code, player)) {
-        if (host)
-            status(L"The game is starting (%d players). A window with your INVITE code opens over it:\n"
-                   L"click Copy and send the code to the other players (any chat). They paste it and click Start;\n"
-                   L"the match starts once everyone is in. (If someone can't get in: Manual codes, in that window.)",
-                   players);
-        else if (player)
-            status(L"The game is starting as player %d with a manual code. A \"codes\" window opens over it:\n"
-                   L"click Copy and send your REPLY code back to the host (same chat).\n"
-                   L"The match starts once the host has added everyone's reply code.", player);
-        else
-            status(L"The game is starting and joining the host's game (the host's game gives you your player "
-                   L"number).\nThe match starts once everyone is in.");
+    if (launch(1, host, code, player)) {
+        wcscpy(g_room_last_code, host ? L"" : code);
+        if (!host && player)
+            status(L"Joining as player %d with a manual code. A \"codes\" window opens over the game:\n"
+                   L"click Copy and send your REPLY code back to the host (same chat).", player);
+        room_show(1);
+        room_tick();
     }
     set_buttons();
 }
@@ -603,11 +632,36 @@ static DWORD WINAPI unforward_thread(void* arg) {
 }
 
 static void game_ended(void) {
-    int online = g_game_online;
+    int online = g_game_online, phase = -1;
+    wchar_t why[400] = L"";
     if (online) CloseHandle(CreateThread(NULL, 0, unforward_thread, NULL, 0, NULL));
     CloseHandle(g_game);
     g_game = NULL;
-    if (install_pending()) {
+    if (online && room_read()) {
+        phase = (int)g_rs.phase;
+        wcscpy(why, g_rs.status);
+    }
+    if (online && phase == RP_RESTART) {  // got the host's mods: put them in place and join the same room again
+        status(L"Putting the host's mods in place ...");
+        UpdateWindow(g_status);
+        if (run_install() && launch(1, 0, g_room_last_code, 0)) {
+            room_show(1);
+            room_tick();
+            set_buttons();
+            return;
+        }
+        room_show(0);
+        status(L"The host's mods couldn't be put in place yet (a file is still in use). Click Join room in a "
+               L"moment: it tries again first.");
+        set_buttons();
+        return;
+    }
+    if (online) room_show(0);
+    if (online && phase == RP_ENDED && why[0]) {
+        status(L"%ls", why);
+    } else if (online && phase >= 0 && phase < RP_PLAYING) {
+        status(L"The game closed before the match started.");
+    } else if (install_pending()) {
         status(L"Putting the host's mods in place ...");
         UpdateWindow(g_status);
         if (run_install())
@@ -642,10 +696,12 @@ static HWND mk_combo(int x, int y, int id, int first, int last, int pick) {
     return c;
 }
 
+#include "room_ui.c"
+
 static void build_ui(void) {
     wchar_t code[256];
-    int host, players, player;
-    HWND title;
+    int host, player;
+    wchar_t nm[64];
     LOGFONTW lf;
     memset(&lf, 0, sizeof lf);
     lf.lfHeight = -MulDiv(10, g_dpi, 72);
@@ -660,46 +716,62 @@ static void build_ui(void) {
         GetPrivateProfileStringW(L"launcher", L"mode", L"host", m, 16, g_ini);
         host = wcscmp(m, L"join") != 0;
     }
-    players = GetPrivateProfileIntW(L"launcher", L"players", 2, g_ini);
     player = GetPrivateProfileIntW(L"launcher", L"player", 2, g_ini);
     GetPrivateProfileStringW(L"launcher", L"invite", L"", code, 256, g_ini);
 
-    title = mk(L"STATIC", L"Mario Party 3 online", 0, 16, 12, 400, 30, 0);
-    SendMessageW(title, WM_SETFONT, (WPARAM)g_font_big, 0);
+    GetPrivateProfileStringW(L"launcher", L"name", L"", nm, 64, g_ini);
 
-    g_host = mk(L"BUTTON", L"Host a game (you are player 1)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 16, 52,
+    g_title = mk(L"STATIC", L"Mario Party 3 online", 0, 16, 12, 400, 30, 0);
+    SendMessageW(g_title, WM_SETFONT, (WPARAM)g_font_big, 0);
+    g_door[g_ndoor++] = g_title;
+    g_door[g_ndoor++] = mk(L"STATIC", L"Your name:", 0, 16, 56, 90, 22, 0);
+    g_name = mk(L"EDIT", nm, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 104, 52, 200, 26, ID_NAME);
+    SendMessageW(g_name, EM_LIMITTEXT, ROOM_NAME_MAX, 0);
+    g_door[g_ndoor++] = g_name;
+    g_door[g_ndoor++] = mk(L"STATIC", L"(the others see it in the room)", 0, 314, 56, 250, 22, 0);
+
+    g_host = mk(L"BUTTON", L"Host a game (you are player 1)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 16, 94,
                 300, 22, ID_HOST);
-    g_lbl_players = mk(L"STATIC", L"Players, you included:", 0, 40, 80, 160, 22, 0);
-    g_players = mk_combo(200, 77, ID_PLAYERS, 2, 4, players);
-
-    g_join = mk(L"BUTTON", L"Join a game", BS_AUTORADIOBUTTON | WS_TABSTOP, 16, 114, 300, 22, ID_JOIN);
-    g_lbl_code = mk(L"STATIC", L"The host's invite code (paste it):", 0, 40, 142, 300, 20, 0);
-    g_code = mk(L"EDIT", code, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 40, 164, 440, 26, ID_CODE);
-    g_paste = mk(L"BUTTON", L"Paste", WS_TABSTOP, 488, 164, 72, 26, ID_PASTE);
-    g_lbl_player = mk(L"STATIC", L"Manual code: your player number:", 0, 40, 200, 300, 22, 0);
-    g_player = mk_combo(340, 197, ID_PLAYER, 2, 4, player);
+    g_door[g_ndoor++] = g_host;
+    g_join = mk(L"BUTTON", L"Join a game", BS_AUTORADIOBUTTON | WS_TABSTOP, 16, 122, 300, 22, ID_JOIN);
+    g_door[g_ndoor++] = g_join;
+    g_lbl_code = mk(L"STATIC", L"The room code from your host (paste it):", 0, 40, 148, 300, 20, 0);
+    g_door[g_ndoor++] = g_lbl_code;
+    g_code = mk(L"EDIT", code, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 40, 170, 440, 26, ID_CODE);
+    g_door[g_ndoor++] = g_code;
+    g_paste = mk(L"BUTTON", L"Paste", WS_TABSTOP, 488, 170, 72, 26, ID_PASTE);
+    g_door[g_ndoor++] = g_paste;
+    g_lbl_player = mk(L"STATIC", L"Manual code: your player number:", 0, 40, 204, 300, 22, 0);
+    g_player = mk_combo(340, 201, ID_PLAYER, 2, 4, player);
 
     SendMessageW(host ? g_host : g_join, BM_SETCHECK, BST_CHECKED, 0);
 
-    g_start = mk(L"BUTTON", L"Start", BS_DEFPUSHBUTTON | WS_TABSTOP, 16, 240, 140, 36, ID_START);
+    g_start = mk(L"BUTTON", L"Open my room", BS_DEFPUSHBUTTON | WS_TABSTOP, 16, 240, 150, 36, ID_START);
     SendMessageW(g_start, WM_SETFONT, (WPARAM)g_font_big, 0);
-    g_settings = mk(L"BUTTON", L"Game settings", WS_TABSTOP, 170, 246, 120, 28, ID_SETTINGS);
-    mk(L"BUTTON", L"Open logs folder", WS_TABSTOP, 300, 246, 130, 28, ID_LOGS);
+    g_door[g_ndoor++] = g_start;
+    g_settings = mk(L"BUTTON", L"Game settings", WS_TABSTOP, 180, 246, 120, 28, ID_SETTINGS);
+    g_door[g_ndoor++] = g_settings;
+    g_door[g_ndoor++] = mk(L"BUTTON", L"Open logs folder", WS_TABSTOP, 310, 246, 130, 28, ID_LOGS);
     g_recopy = mk(L"BUTTON", L"Copy my normal game again", WS_TABSTOP, 16, 430, 200, 26, ID_RECOPY);
+    g_door[g_ndoor++] = g_recopy;
 
     g_status = mk(L"STATIC", L"", SS_LEFT, 16, 290, 548, 100, 0);
+    g_door[g_ndoor++] = g_status;
     g_update_lbl = mk(L"STATIC", L"", SS_LEFT, 16, 396, 410, 34, 0);
     g_update = mk(L"BUTTON", L"Update", WS_TABSTOP, 440, 398, 124, 28, ID_UPDATE);
     ShowWindow(g_update_lbl, SW_HIDE);
     ShowWindow(g_update, SW_HIDE);
     g_where = mk(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS, 226, 434, 338, 22, 0);
+    g_door[g_ndoor++] = g_where;
     show_where();
+    room_build(GetModuleHandleW(NULL));
+    room_show(0);
     if (copy_made())
-        status(L"Pick Host or Join and click Start.\n\nFirst time on this PC? Click Game settings once to check your "
-               L"controller in the game's menu.");
+        status(L"Type your name, pick Host or Join, and click the big button.\n\nFirst time on this PC? Click Game "
+               L"settings once to check your controller in the game's menu.");
     else
-        status(L"Pick Host or Join and click Start. The first Start makes the online copy of your game (a separate "
-               L"copy in the folder below; your normal game and save are never changed).");
+        status(L"Type your name, pick Host or Join, and click the big button. The first time makes the online copy "
+               L"of your game (a separate copy in the folder below; your normal game and save are never changed).");
     set_buttons();
 }
 
@@ -715,7 +787,11 @@ static void open_logs(void) {
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_TIMER:
+        if (w == ROOM_TIMER && g_room_shown) room_tick();
+        return 0;
     case WM_COMMAND:
+        if (room_command(LOWORD(w))) return 0;
         switch (LOWORD(w)) {
         case ID_HOST:
         case ID_JOIN:
@@ -738,7 +814,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 start_copy(-1);
                 return 0;
             }
-            if (launch(0, 0, 0, L"", 0))
+            if (launch(0, 0, L"", 0))
                 status(L"The game is open with its own menu, offline: set up your controller and settings there "
                        L"(they are kept in the online copy), then close it.");
             set_buttons();
@@ -807,7 +883,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetBkMode((HDC)w, TRANSPARENT);
         return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
     case WM_CLOSE:
-        if (g_game && !ask_yes(L"The game is still open. Close the launcher anyway? (The game keeps running.)"))
+        if (g_game && g_game_online && g_room_shown && g_rs.phase < RP_PLAYING) {  // in the room: leave it first
+            if (!ask_yes(g_rs.host ? L"Close your room and the launcher?" : L"Leave the room and close the launcher?"))
+                return 0;
+            InterlockedExchange(&g_room->cmd_leave, 1);
+            WaitForSingleObject(g_game, 3000);
+        } else if (g_game && !ask_yes(L"The game is still open. Close the launcher anyway? (The game keeps running.)"))
             return 0;
         DestroyWindow(h);
         return 0;
@@ -844,14 +925,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     for (int i = 1; i < argc; i++) {
         if (!wcscmp(argv[i], L"--start")) g_auto_start = 1;
         else if (!wcscmp(argv[i], L"--yes")) g_auto_yes = 1;
+        else if (!wcscmp(argv[i], L"--ready")) g_auto_ready = 1;
         else if (i + 1 < argc && !wcscmp(argv[i], L"--game")) {
             wcscpy(g_game_dir, argv[++i]);
             if ((slash = wcsrchr(g_game_dir, L'\\')) != NULL && !_wcsicmp(slash + 1, L"MarioParty3Recompiled.exe"))
                 *slash = 0;
             WritePrivateProfileStringW(L"launcher", L"game_dir", g_game_dir, g_ini);
-        } else if (i + 1 < argc && !wcscmp(argv[i], L"--host")) {
+        } else if (i + 1 < argc && !wcscmp(argv[i], L"--host")) {  // --host N: with --start, Start match once N are in
             WritePrivateProfileStringW(L"launcher", L"mode", L"host", g_ini);
-            WritePrivateProfileStringW(L"launcher", L"players", argv[++i], g_ini);
+            g_auto_room = _wtoi(argv[++i]);
+        } else if (i + 1 < argc && !wcscmp(argv[i], L"--name")) {
+            WritePrivateProfileStringW(L"launcher", L"name", argv[++i], g_ini);
         } else if (i + 1 < argc && !wcscmp(argv[i], L"--join")) {
             WritePrivateProfileStringW(L"launcher", L"mode", L"join", g_ini);
             WritePrivateProfileStringW(L"launcher", L"invite", argv[++i], g_ini);
@@ -877,6 +961,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     g_win = CreateWindowExW(0, wc.lpszClassName, L"Mario Party 3 online  (version " LAUNCHER_VERSION ")",
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
                             r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    room_make_block();
     build_ui();
     update_start_check();
     ShowWindow(g_win, g_auto_start ? SW_SHOWNOACTIVATE : show);

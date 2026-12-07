@@ -98,7 +98,8 @@ def start(folder, args, env):
     e = dict(os.environ, MP3_EXTRA='--boot --window 640x480', MP3NET_GIVE_UP='60', MP3NET_FAKE_PAD='1',
              MP3NET_CODE_DIR=CODES, MP3NET_MAILBOX='http://127.0.0.1:%d' % MB_PORT,
              MP3NET_UPNP_SSDP='127.0.0.1:%d' % IGD_PORT,
-             MP3ONLINE_GAME_URL='http://127.0.0.1:%d/%s' % (ZIP_PORT, GAME_ZIP), **env)
+             MP3ONLINE_GAME_URL='http://127.0.0.1:%d/%s' % (ZIP_PORT, GAME_ZIP),
+             MP3ONLINE_TEST_MUTE='1', SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS='0', **env)
     for k in [k for k in e if k.startswith('MP3NET_') and k in ('MP3NET_HOST', 'MP3NET_JOIN', 'MP3NET_KEY')]:
         del e[k]
     subprocess.Popen([os.path.join(folder, os.path.basename(EXE)), '--game', GAME, '--yes', '--start'] + args, env=e)
@@ -184,14 +185,14 @@ ok = True
 invite = os.path.join(CODES, 'invite.txt')
 try:
     log('--- round 1: first run (makes the copies), host + join by code')
-    start(H, ['--host', '2'], {})
+    start(H, ['--host', '2', '--name', 'Mario'], {})
     ok &= wait_for(lambda: os.path.exists(invite), 60, 'host made its invite code')
     code = open(invite).read().strip()
     log('host launcher says:', launcher_status(H).replace('\n', ' / '))
     ok &= len(code) == 23
     log('invite code is short:', len(code) == 23, code)
     shot(H, 'host')
-    start(G, ['--join', code], {'MP3NET_AUTO_ACCEPT': '1'})
+    start(G, ['--join', code, '--name', 'Luigi', '--ready'], {'MP3NET_AUTO_ACCEPT': '1'})
     shot(G, 'guest')
     ok &= wait_for(lambda: "seat 1's game set matches" in all_logs(H), 60, 'match started')
     ok &= wait_for(lambda: 'made this PC player 2' in all_logs(G), 5, 'guest got player 2 from the host')
@@ -212,21 +213,16 @@ try:
     log('--- round 2: the guest lacks a mod the host has: download, close, install, Start again')
     os.remove(invite)
     os.remove(os.path.join(G, 'MP3 Online', 'mods', 'mp3_unlock_all.nrm'))
-    start(H, ['--host', '2'], {})
+    start(H, ['--host', '2', '--name', 'Mario'], {})
     ok &= wait_for(lambda: os.path.exists(invite), 60, 'host made its invite code')
     code = open(invite).read().strip()
-    start(G, ['--join', code], {'MP3NET_AUTO_ACCEPT': '1'})
-    ok &= wait_for(lambda: os.path.exists(os.path.join(G, 'MP3 Online', 'mods_incoming', 'install.cmd')), 90,
-                   'guest got the mods')
-    time.sleep(3)
-    log('guest game closes')
-    kill(G)
-    ok &= wait_for(lambda: 'mods are in place' in launcher_status(G), 120, 'launcher put the mods in place')
+    start(G, ['--join', code, '--name', 'Luigi', '--ready'], {'MP3NET_AUTO_ACCEPT': '1'})
+    # (launcher 0.4.0, the room: the guest's game closes by itself once it has the mods; the launcher puts them in
+    # place and joins the same room again, no Start click)
+    ok &= wait_for(lambda: os.path.exists(os.path.join(G, 'MP3 Online', 'mods', 'mp3_unlock_all.nrm')), 150,
+                   'guest got the mod and the launcher put it in place')
     log('guest launcher says:', launcher_status(G).replace('\n', ' / '))
-    ok &= os.path.exists(os.path.join(G, 'MP3 Online', 'mods', 'mp3_unlock_all.nrm'))
-    log('mod file in place:', ok)
-    u32.PostMessageW(launcher_win(G), 0x0111, 15, 0)  # WM_COMMAND ID_START
-    ok &= wait_for(lambda: bool(game_pids(G)), 30, 'guest game started again from the launcher')
+    ok &= wait_for(lambda: bool(game_pids(G)), 60, 'guest game started again by the launcher')
     side(game_pids(G))
     ok &= wait_for(lambda: 'back with a changed game set' in all_logs(H), 90, 'host sees the guest back')
     ok &= wait_for(lambda: all_logs(H).count("game set matches") >= 2, 30, 'game sets match')

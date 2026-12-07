@@ -221,7 +221,11 @@ def main():
 
     names = ovl_names()
     gamelog = open(os.path.join(out, 'game.log'), 'w')  # the game's own console output (errors before an exit)
-    env = dict(os.environ, MP3NET_LOG=os.path.abspath(out))
+    # Test games: no controller unless their window is in front (the user works on this PC meanwhile; the game
+    # itself asks SDL for background input, and SDL lets this environment setting win), and muted in test copies.
+    env = dict(os.environ, MP3NET_LOG=os.path.abspath(out), SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS='0')
+    if os.path.exists(os.path.join(GAME_DIR, 'portable.txt')) and not os.environ.get('MP3TEST_SOUND'):
+        json.dump({'main_volume': 0}, open(os.path.join(GAME_DIR, 'sound.json'), 'w'), indent=4)
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 4  # SW_SHOWNOACTIVATE: don't take the focus from whatever the user is doing

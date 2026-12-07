@@ -248,3 +248,35 @@ the picture is frozen for the whole wait and the note never appears; it shows on
 So the window is presented only when the game itself draws a new frame: recompui boxes (and the game's own
 windows) can't change while the game thread is held, which is how the room wait (`net_handshake` at frame 0) works
 today. The approved plan "room inside the game window" therefore needs a change; options went to the user.
+
+## 7. Step 1 built: the room in the launcher (2026-12-07; launcher 0.4.0, netplay mod 0.4.0; user chose "In the launcher")
+
+- **Launcher, start page:** Your name (kept in launcher.ini), Host a game / Join a game, room code + Paste, the big
+  button "Open my room" / "Join room". No player count any more.
+- **Launcher, room page** (while the online game runs; the game window stays dark until the match): room code +
+  Copy + Manual codes (host), the player list drawn as a dark panel (#, name, ping, mods, ready; "(host)", "(you)",
+  "(free)"), one sentence on what's happening, and the buttons. Host: Start match (on only when it can start), Remove
+  player (click a row first; asks), Close room. Player: I'm ready / Not ready, Leave room. The mods question appears
+  in the room (Yes, get them / No, leave the room) instead of a Windows message box.
+- **How it works:** the launcher makes a small shared memory block (`native/mp3_netplay/room_shared.h`), names it in
+  `MP3NET_ROOM` and passes the name in `MP3NET_NAME`. The game's netplay DLL connects as before and writes the room
+  into the block (seqlock); the launcher reads it 10 times a second and writes the buttons back. DLL side:
+  `native/mp3_netplay/room.c` + net_handshake. Without `MP3NET_ROOM` (np_test, the .bat package) nothing changes.
+- **Rules:** up to 4 come in join order (mailbox); the match is whoever is in the room at Start match. Start needs:
+  at least one player, nobody still joining, numbers without a gap (a gap: "ask Player N to leave and join again"),
+  every game the same as the host's, everyone connected and Ready. A player silent for 8 s has left (120 s while
+  restarting after getting mods; 30 s for a number given out but never used). Removed players can't take a number
+  again (the mailbox answers "removed"). The host's room closes by itself after 30 min with nobody in it (never waits
+  forever). Players' games close themselves when they leave, are removed, the room closes, or the host stops
+  answering for 30 s; the launcher then says why in one sentence.
+- **Restart after a mod download is automatic now** (was step 3 in the brief): the player's game closes itself, the
+  launcher puts the mods in place and joins the same room again.
+- **Wire changes (not compatible with 0.3.0):** NetHead gained `seats` (FRAME/PONG: how many play); HELLO carries
+  the name + Ready (RoomHello); PK_ROOM (11, host -> players every 300 ms: the list; first = 1 removed, 2 closed,
+  3 lost your place) and PK_BYE (12, a player leaving).
+- **Not in step 1:** the controller check (S9) and kick reasons. The game can't read controllers while it waits at
+  its first frame; to add later if wanted, through the launcher.
+- **Tests:** `tools/np_room_test.py TOOLS EXE [--round 1|2]` (4 launchers on this PC, buttons pressed by window
+  messages, screenshots in D:\Projects\mp3-online-test\room-shots); launcher test switches `--name`, `--ready`,
+  `--host N` (with --start: Start match once N are in). Test games are muted (`MP3ONLINE_TEST_MUTE=1`) and ignore the
+  user's controller (`SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=0`).

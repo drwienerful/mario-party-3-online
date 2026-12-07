@@ -156,8 +156,10 @@ static int fix_plan(const GameSet* host, const GameSet* mine) {
     n += snprintf(text + n, sizeof text - n, "\nOnly accept mods from people you trust.%s\n",
                   dlls ? " WARNING: a mod with a program file (.dll) can do anything a program can on this PC." : "");
     n += snprintf(text + n, sizeof text - n,
-                  "Your current mod files and mod list are kept in the mods_backup folder.\n\n"
-                  "Yes: get them, then close the game and start it again to play.\nNo: don't join.");
+                  "Your current mod files and mod list are kept in the mods_backup folder.\n\n%s",
+                  g_room ? "Yes: get them. The game restarts by itself and you're back in the room.\nNo: you leave "
+                           "the room."
+                         : "Yes: get them, then close the game and start it again to play.\nNo: don't join.");
     MultiByteToWideChar(CP_UTF8, 0, text, -1, g_fix_question, (int)(sizeof g_fix_question / sizeof(wchar_t)));
     for (uint32_t f = 0; f < g_fix_total; f++) {
         if (!g_fix[f].need) continue;
@@ -182,6 +184,10 @@ static void fix_ask(void) {  // MP3NET_AUTO_ACCEPT=1/0 (tests): answer without t
     if (GetEnvironmentVariableA("MP3NET_AUTO_ACCEPT", buf, sizeof buf)) {
         InterlockedExchange(&g_fix_answer, buf[0] == '1' ? 1 : 2);
         say("network: MP3NET_AUTO_ACCEPT=%s: answered %s (test)\n", buf, buf[0] == '1' ? "Yes" : "No");
+        return;
+    }
+    if (g_room) {  // the launcher asks (room.c)
+        InterlockedExchange(&g_rm_asking, 1);
         return;
     }
     CloseHandle(CreateThread(NULL, 0, fix_ask_thread, NULL, 0, NULL));

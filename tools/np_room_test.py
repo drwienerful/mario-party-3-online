@@ -1,0 +1,305 @@
+"""Rehearse the room (netplay UI milestone step 1) with real launchers on this PC: a host and up to 3 players, each in
+its own folder (made from this PC's normal game: the copies hold a ROM copy, so the folder is deleted at the end).
+The buttons are pressed by sending the launcher windows the same messages a click sends.
+
+  round 1: host + 3 players join; two press Ready; the host removes the third; the second leaves; the host presses
+           Start match: 2 players play for a while (the host's checker must find no difference)
+  round 2: a player lacks a mod the host has: the room asks, Yes, the player's game closes, the launcher puts the mod
+           in place and joins the same room again by itself, Ready, Start match
+
+Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2]"""
+import ctypes, glob, os, shutil, subprocess, sys, time, struct, zlib
+from ctypes import wintypes as wt
+
+TOOLS, EXE = sys.argv[1], sys.argv[2]
+ROUNDS = [int(sys.argv[sys.argv.index('--round') + 1])] if '--round' in sys.argv else [1, 2]
+sys.path.insert(0, TOOLS)
+import watch  # our own tool: to_side_monitor
+
+ROOT = r'D:\Projects\mp3-online-test\room-rehearse'
+FOLDERS = [os.path.join(ROOT, n) for n in ('H', 'P2', 'P3', 'P4')]
+NAMES = ['Mario', 'Luigi', 'Peach', 'Yoshi']  # (test names)
+GAME = os.environ.get('MP3_GAME_EXE', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'MarioParty3Recompiled.exe'))
+CODES = os.path.join(ROOT, 'codes')
+SHOTS = r'D:\Projects\mp3-online-test\room-shots'
+MB_PORT, IGD_PORT, ZIP_PORT = 8890, 19400, 8891
+GAME_ZIPS, GAME_ZIP = r'D:\Projects\mp3-recomp-releases\v0.2.59-dl', 'MarioParty3Recompiled-v0.2.59-windows-x64.zip'
+ROUTER = os.path.join(ROOT, 'router.json')
+ID_START, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_LEAVE, ID_ROOM_READY = 15, 42, 43, 44, 45
+u32 = ctypes.windll.user32
+u32.SetProcessDPIAware()
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def pids_of(path):
+    out = subprocess.run(['powershell', '-NoProfile', '-Command',
+                          "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath } | "
+                          "ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)\" }"],
+                         capture_output=True, text=True).stdout
+    return [int(l.split('|')[0]) for l in out.splitlines() if '|' in l and l.split('|', 1)[1].lower() == path.lower()]
+
+
+def game_pids(folder):
+    return pids_of(os.path.join(folder, 'MP3 Online', 'MarioParty3Recompiled.exe'))
+
+
+def windows_of(pids):
+    found = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(h, _):
+        pid = wt.DWORD()
+        u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value in pids and u32.IsWindowVisible(h):
+            found.append(h)
+        return True
+    u32.EnumWindows(cb, 0)
+    return found
+
+
+def launcher_win(folder):
+    for h in windows_of(pids_of(os.path.join(folder, os.path.basename(EXE)))):
+        buf = ctypes.create_unicode_buffer(64)
+        u32.GetClassNameW(h, buf, 64)
+        if buf.value == 'mp3online_launcher':
+            return h
+    return None
+
+
+def child_of_class(h, cls):
+    found = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(c, _):
+        buf = ctypes.create_unicode_buffer(64)
+        u32.GetClassNameW(c, buf, 64)
+        if buf.value == cls:
+            found.append(c)
+        return True
+    u32.EnumChildWindows(h, cb, 0)
+    return found[0] if found else None
+
+
+def texts(folder):  # every visible text in the launcher window
+    h = launcher_win(folder)
+    out = []
+    if not h:
+        return ''
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(c, _):
+        if u32.IsWindowVisible(c):
+            buf = ctypes.create_unicode_buffer(2048)
+            u32.GetWindowTextW(c, buf, 2048)
+            if buf.value:
+                out.append(buf.value)
+        return True
+    u32.EnumChildWindows(h, cb, 0)
+    return ' | '.join(out)
+
+
+def logs(folder):
+    text = ''
+    for f in glob.glob(os.path.join(folder, 'MP3 Online', 'netplay-logs', '*', '*.txt')):
+        text += open(f, encoding='utf-8', errors='replace').read()
+    return text
+
+
+def press(folder, cid):
+    u32.PostMessageW(launcher_win(folder), 0x0111, cid, 0)  # WM_COMMAND, as a click sends
+
+
+def pick_row(folder, seat):  # host: click a player's row in the list
+    lst = child_of_class(launcher_win(folder), 'mp3online_players')
+    r = wt.RECT()
+    u32.GetClientRect(lst, ctypes.byref(r))
+    scale = r.bottom / (30 + 4 * 34 + 6)
+    y = int((30 + seat * 34 + 17) * scale)
+    u32.PostMessageW(lst, 0x0201, 1, (y << 16) | 40)  # WM_LBUTTONDOWN
+
+
+def start(folder, args, env=None):
+    e = dict(os.environ, MP3_EXTRA='--boot --window 640x480', MP3NET_GIVE_UP='60', MP3NET_FAKE_PAD='1',
+             MP3NET_CODE_DIR=CODES, MP3NET_MAILBOX='http://127.0.0.1:%d' % MB_PORT,
+             MP3NET_UPNP_SSDP='127.0.0.1:%d' % IGD_PORT,
+             MP3ONLINE_GAME_URL='http://127.0.0.1:%d/%s' % (ZIP_PORT, GAME_ZIP),
+             MP3ONLINE_TEST_MUTE='1', SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS='0', **(env or {}))
+    for k in ('MP3NET_HOST', 'MP3NET_JOIN', 'MP3NET_KEY', 'MP3NET_SEATS', 'MP3NET_ROOM', 'MP3NET_NAME'):
+        e.pop(k, None)
+    subprocess.Popen([os.path.join(folder, os.path.basename(EXE)), '--game', GAME, '--yes', '--start'] + args, env=e)
+    for _ in range(240):  # (the first start copies the game first)
+        time.sleep(0.5)
+        if launcher_win(folder):
+            watch.to_side_monitor(launcher_win(folder))
+            break
+    for _ in range(240):
+        p = game_pids(folder)
+        if p:
+            time.sleep(2)
+            for h in windows_of(p):
+                watch.to_side_monitor(h)
+            return p
+        time.sleep(0.5)
+    raise SystemExit('game did not start in ' + folder + ': ' + texts(folder))
+
+
+def shot(folder, name):  # the launcher's own window (PrintWindow), as a PNG
+    h = launcher_win(folder)
+    if not h:
+        log('no window for screenshot', name)
+        return
+    g32 = ctypes.windll.gdi32
+    r = wt.RECT()
+    u32.GetWindowRect(h, ctypes.byref(r))
+    w, hh = r.right - r.left, r.bottom - r.top
+    wdc = u32.GetDC(h)
+    mdc = g32.CreateCompatibleDC(wdc)
+    bmp = g32.CreateCompatibleBitmap(wdc, w, hh)
+    g32.SelectObject(mdc, bmp)
+    u32.PrintWindow(h, mdc, 2)
+    bi = (ctypes.c_uint32 * 10)(40, w, (-hh) & 0xffffffff, 1 | (32 << 16), 0, 0, 0, 0, 0, 0)
+    buf = ctypes.create_string_buffer(w * hh * 4)
+    g32.GetDIBits(mdc, bmp, 0, hh, buf, bi, 0)
+    g32.DeleteObject(bmp)
+    g32.DeleteDC(mdc)
+    u32.ReleaseDC(h, wdc)
+    raw = buf.raw
+    rows = b''.join(b'\0' + b''.join(raw[(y * w + x) * 4:(y * w + x) * 4 + 3][::-1] for x in range(w)) for y in range(hh))
+    chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+    os.makedirs(SHOTS, exist_ok=True)
+    open(os.path.join(SHOTS, name + '.png'), 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack(
+        '>IIBBBBB', w, hh, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows, 6)) + chunk(b'IEND', b''))
+    log('screenshot', name)
+
+
+def wait_for(cond, secs, what):
+    t = time.time()
+    while time.time() - t < secs:
+        if cond():
+            log('ok:', what, '(%.0f s)' % (time.time() - t))
+            return True
+        time.sleep(1)
+    log('TIMEOUT:', what)
+    return False
+
+
+def kill_all():  # only our test copies' games and launchers (by their paths)
+    for d in FOLDERS:
+        for p in game_pids(d) + pids_of(os.path.join(d, os.path.basename(EXE))):
+            subprocess.run(['taskkill', '/PID', str(p), '/F'], capture_output=True)
+
+
+def clear_invite():  # before the host starts (its game writes the new code within a second or two)
+    inv = os.path.join(CODES, 'invite.txt')
+    if os.path.exists(inv):
+        os.remove(inv)
+
+
+def fresh_invite():
+    inv = os.path.join(CODES, 'invite.txt')
+    ok = wait_for(lambda: os.path.exists(inv), 60, 'host made its room code')
+    return ok, (open(inv).read().strip() if ok else '')
+
+
+shutil.rmtree(ROOT, ignore_errors=True)
+shutil.rmtree(SHOTS, ignore_errors=True)
+for d in FOLDERS:
+    os.makedirs(d)
+    shutil.copy2(EXE, d)
+os.makedirs(CODES)
+helpers = [subprocess.Popen([sys.executable, '-I', os.path.join(TOOLS, 'fake_ntfy.py'), str(MB_PORT)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT),
+           subprocess.Popen([sys.executable, '-I', os.path.join(TOOLS, 'fake_igd.py'), str(IGD_PORT), '--ext', 'stun',
+                             '--state', ROUTER], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT),
+           subprocess.Popen([sys.executable, '-I', '-m', 'http.server', str(ZIP_PORT), '--bind', '127.0.0.1',
+                             '--directory', GAME_ZIPS], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)]
+time.sleep(3)
+ok = True
+H, P2, P3, P4 = FOLDERS
+try:
+    if 1 in ROUNDS:
+        log('--- round 1: 4 in the room; Ready; remove one; one leaves; Start match with 2')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good and len(code) == 23
+        time.sleep(1)
+        shot(H, '1-host-empty-room')
+        for d, nm in ((P2, NAMES[1]), (P3, NAMES[2]), (P4, NAMES[3])):
+            start(d, ['--join', code, '--name', nm])
+        ok &= wait_for(lambda: all('"%s"' % n in logs(H) for n in NAMES[1:]), 90, 'the host sees all three names')
+        ok &= wait_for(lambda: 'Waiting for Luigi to press Ready' in texts(H), 60, 'host: waiting for Ready')
+        shot(H, '2-host-room-full')
+        shot(P2, '3-player-room-not-ready')
+        press(P2, ID_ROOM_READY)
+        press(P3, ID_ROOM_READY)
+        ok &= wait_for(lambda: 'Waiting for Yoshi to press Ready' in texts(H), 20, 'host: only Yoshi not ready')
+        shot(H, '4-host-two-ready')
+        shot(P3, '5-player-ready')
+        pick_row(H, 3)
+        time.sleep(0.5)
+        press(H, ID_ROOM_KICK)
+        ok &= wait_for(lambda: not game_pids(P4) and 'removed you' in texts(P4), 30, 'Yoshi removed; their game closed')
+        log('Yoshi\'s launcher says:', texts(P4)[:200])
+        shot(P4, '6-removed-player')
+        press(P3, ID_ROOM_LEAVE)
+        ok &= wait_for(lambda: not game_pids(P3) and 'You left the room' in texts(P3), 30, 'Peach left; their game closed')
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 30, 'host: everyone ready (2 players)')
+        shot(H, '7-host-can-start')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: 'pressed Start match: 2 players' in logs(H), 20, 'match started with 2 players')
+        ok &= wait_for(lambda: 'The match is on' in texts(H) and 'The match is on' in texts(P2), 20, 'both launchers: match on')
+        time.sleep(40)
+        shot(H, '8-host-playing')
+        shot(P2, '9-player-playing')
+        diffs = logs(H).count('DIFFERENT')
+        frames = [l for l in logs(H).splitlines() if 'fingerprints compared' in l]
+        log('host:', frames[-1].strip() if frames else 'no compare line yet', '| DIFFERENT lines:', diffs)
+        ok &= diffs == 0 and bool(frames)
+        kill_all()
+        time.sleep(3)
+    if 2 in ROUNDS:
+        log('--- round 2: a player lacks a mod: asked, Yes, restart, rejoins by itself')
+        if not os.path.exists(os.path.join(P2, 'MP3 Online')):
+            log('(round 2 alone: making the copies first)')
+        starts_before = logs(H).count('pressed Start match')  # (round 1's logs are in the same folder)
+        clear_invite()
+        start(H, ['--host', '2', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        mod = os.path.join(P2, 'MP3 Online', 'mods', 'mp3_unlock_all.nrm')
+        if os.path.exists(mod):
+            os.remove(mod)
+            log('removed mp3_unlock_all.nrm from Luigi\'s online copy')
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'])
+        if not os.path.exists(os.path.join(P2, 'MP3 Online', 'mods')):
+            log('NOTE: Luigi\'s copy was made just now')
+        ok &= wait_for(lambda: 'Get the host' in texts(P2), 90, 'Luigi is asked about the host\'s mods')
+        shot(P2, '10-player-mods-question')
+        ok &= wait_for(lambda: 'restarting its game' in logs(H), 90, 'host: Luigi got the mods and restarts')
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 180,
+                       'restarted, rejoined, match started')
+        ok &= os.path.exists(mod)
+        log('mod in place on Luigi\'s copy:', os.path.exists(mod))
+        log('Luigi\'s logs:', ' / '.join(l.strip() for l in logs(P2).splitlines() if 'mods' in l or 'restart' in l)[:600])
+        time.sleep(30)
+        diffs = logs(H).count('DIFFERENT')
+        log('host DIFFERENT lines:', diffs)
+        ok &= diffs == 0
+        shot(H, '11-host-playing-after-mods')
+finally:
+    kill_all()
+    for p in helpers:
+        p.kill()
+for name, d in zip(NAMES, FOLDERS):
+    print('=====', name)
+    for line in logs(d).splitlines():
+        if 'network:' in line or 'DIFFERENT' in line:
+            print('  ', line[:220])
+if not os.environ.get('MP3_REHEARSE_KEEP'):
+    shutil.rmtree(ROOT, ignore_errors=True)  # (the copies hold a ROM copy)
+print('RESULT', 'ok' if ok else 'FAILED')

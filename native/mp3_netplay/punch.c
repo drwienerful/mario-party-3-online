@@ -74,6 +74,8 @@ static DWORD g_note_at;               // last HOST (host) / JOIN (guest) note po
 static uint8_t g_seat_gid[MAX_SEATS][8];
 static int g_seat_taken[MAX_SEATS];
 static DWORD g_seat_note_at[MAX_SEATS];
+static int rm_is_kicked(const uint8_t* gid);  // (room.c) host: a player removed from the room
+static int g_rm_removed;                      // player: the host removed us from the room
 
 // ---- codes ----
 static uint8_t code_check(const uint8_t* b, int n) {
@@ -462,7 +464,7 @@ static DWORD WINAPI cw_thread(LPVOID arg) {
     CW_CHILD("BUTTON", "Copy", BS_PUSHBUTTON, 604, y, 90, 30, 1, font);
     y += 44;
     if (host) {
-        if (g_short) {  // short codes: the paste box (manual reply codes) stays hidden until "Manual codes" is clicked
+        if (g_short && !g_cw_manual) {  // short codes: the paste box (manual reply codes) stays hidden until "Manual codes" is clicked
             CW_CHILD("BUTTON", "Manual codes", BS_PUSHBUTTON, 14, y, 150, 30, 3, font);
             g_cw_manual_btn = c;
             CW_CHILD("STATIC", "(only if a player can't join: shows a longer code for them)", 0, 176, y + 5, 510, 22, 0,
@@ -478,7 +480,7 @@ static DWORD WINAPI cw_thread(LPVOID arg) {
         CW_CHILD("BUTTON", "Add", BS_DEFPUSHBUTTON, 604, y, 90, 30, 2, font);
         g_cw_add = c;
         y += 44;
-        if (g_short) {
+        if (g_short && !g_cw_manual) {
             ShowWindow(g_cw_paste_label, SW_HIDE);
             ShowWindow(g_cw_paste, SW_HIDE);
             ShowWindow(g_cw_add, SW_HIDE);
@@ -500,10 +502,19 @@ static DWORD WINAPI cw_thread(LPVOID arg) {
     DeleteObject(mono);
     return 0;
 }
+static int g_cw_lock_ok;
+static void cw_lock_init(void) {  // (the paste list uses the lock even when the window never opens: the room)
+    if (!g_cw_lock_ok) {
+        InitializeCriticalSection(&g_cw_lock);
+        g_cw_lock_ok = 1;
+    }
+}
 static void cw_set(const char* code, const char* status) {
     int changed;
+    cw_lock_init();
+    // the room is in the launcher: with a short code the window is only for "Manual codes" (long codes still need it)
+    if (g_room && g_short && !g_cw_manual) return;
     if (!g_cw_thread) {
-        InitializeCriticalSection(&g_cw_lock);
         g_cw_thread = CreateThread(NULL, 0, cw_thread, (LPVOID)(intptr_t)(g_net == 1), 0, NULL);
     }
     EnterCriticalSection(&g_cw_lock);
@@ -609,6 +620,7 @@ static int punch_guest_setup(const char* join) {
 }
 // Start of the handshake (the socket is bound): our addresses, and ask a STUN server for the internet one.
 static void punch_start(void) {
+    cw_lock_init();
     if (!g_codes) return;
     find_lan();
     stun_begin();
@@ -757,6 +769,12 @@ static void punch_tick(DWORD now, const uint32_t* got) {
             Eps e;
             int s = -1;
             if (n < 13 || b[0] != 'M' || b[1] != '3' || b[3] != NOTE_JOIN || eps_get(b + 13, n - 13, &e) < 0) continue;
+            if (rm_is_kicked(b + 4)) {  // removed from the room: it can't take a number again
+                memcpy(body, b + 4, 8);
+                body[8] = 0xFE;
+                note_post(NOTE_SEAT, body, 9);
+                continue;
+            }
             for (int i = 1; i < g_seats; i++)  // the same player again (e.g. back after getting our mods)
                 if (g_seat_taken[i] && !memcmp(g_seat_gid[i], b + 4, 8)) s = i;
             if (s < 0 && b[12] >= 1 && b[12] < g_seats && !g_seat_taken[b[12]]) s = b[12];
@@ -817,6 +835,11 @@ static void punch_tick(DWORD now, const uint32_t* got) {
                     }
                 }
             } else if (b[3] == NOTE_SEAT && n >= 13 && !memcmp(b + 4, g_gid, 8) && g_seat_given < 0) {
+                if (b[12] == 0xFE) {
+                    if (!g_rm_removed) say("network: the host removed this PC from the room\n");
+                    g_rm_removed = 1;
+                    continue;
+                }
                 if (b[12] == 0xFF) {
                     if (!g_mb_full) say("network: the host's game is full\n");
                     g_mb_full = 1;

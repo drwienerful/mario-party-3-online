@@ -66,6 +66,8 @@ def main():
         open(os.path.join(dest, 'portable.txt'), 'w').close()
         for name in SETTINGS + SETTING_DIRS:
             copy_any(os.path.join(APPDATA, name), os.path.join(dest, name))
+        if not os.environ.get('MP3TEST_SOUND'):  # test copies are muted (MP3TEST_SOUND=1 keeps the user's volume)
+            open(os.path.join(dest, 'sound.json'), 'w').write('{\n    "main_volume": 0\n}\n')
     for folder, files in MODS:
         for f in files:
             # The netplay and test_log mods come from their build folders (test_log is never installed); the others are the installed ones (their build folders

@@ -63,6 +63,7 @@
 #endif
 
 #define EXPORT __declspec(dllexport)
+#include "room_shared.h"
 
 typedef uint64_t gpr;
 typedef struct {
@@ -552,6 +553,7 @@ typedef struct {
     uint32_t rtt;             // HELLO: the guest's ping so far (ms), PONG: the time the HELLO carried, echoed
     uint32_t waiting;         // FRAME: seats the host is waiting for (bit per seat), so guests can say who
     uint32_t ended;           // FRAME: seat + 1 that left; the match is over for everyone (0 = going on)
+    uint32_t seats;           // FRAME / PONG once started: how many play (the room decides it at Start)
 } NetHead;
 
 static SOCKET g_sock = INVALID_SOCKET;
@@ -641,9 +643,12 @@ static uint32_t percentile90(const uint32_t* v, uint32_t n) {
 #define HS_SAMPLES 25
 #define now_ms() GetTickCount()
 static void pop_say(const char* text);
+static RoomShm* g_room;              // the launcher's room block (room.c), or NULL
+static volatile LONG g_rm_asking;    // player: the mods question is waiting for the launcher's answer
 #include "gameset.c"  // the game set: what must match on every PC (Phase 3)
 #include "modfix.c"   // a guest getting the host's mods (Phase 3 step 3)
 #include "punch.c"    // connecting with invite / reply codes, no port forwarding (Phase 4 step 1)
+#include "room.c"     // the room, shown in the launcher (UI milestone step 1)
 
 // A guest's game set, sent while connecting: same as the host's -> 1, different -> 2 (lines say what).
 static int set_check(const GameSet* host, const GameSet* guest, int you, int player, char* problem, size_t cap) {
@@ -753,6 +758,21 @@ static void net_handshake(void) {
     static uint8_t* file_data[GF_MAX];  // host: files read when first asked for
     static GameSet host_set;            // guest: the host's
     DWORD alive = t0;                   // the give-up timer: restarted while mods are being asked about / sent
+    // the room (room.c): host = start pressed this turn; player = the host's player count at the start, when the host
+    // was last heard, when the room was last sent / shown
+    int rm_start_now = 0, rm_can_start = 0, rm_k = 0;
+    uint32_t final_seats = 0;
+    DWORD rm_host_heard = 0, rm_sent = 0, rm_shown = 0;
+    char rm_why[400] = "";
+    // a player's place in the room given up (left, removed, silent): everything about that seat starts over
+#define RM_FREE(s)                                                                                                    \
+    do {                                                                                                              \
+        g_seat_taken[s] = 0, g_guest_has_reply[s] = 0, g_seat_note_at[s] = 0, g_peer_known[s] = 0;                   \
+        memset(g_seat_gid[s], 0, 8);                                                                                  \
+        got[s] = 0, acked[s] = 0, set_state[s] = 0, set_hash[s] = 0, save_ok[s] = 0, guest_fix[s] = 0;               \
+        fetch_at[s] = 0, sent_bytes[s] = 0, set_problem[s][0] = 0;                                                    \
+        g_rm_ready[s] = 0, g_rm_name[s][0] = 0, g_rm_heard[s] = 0, g_ping[s] = 0;                                      \
+    } while (0)
     memset(set_problem, 0, sizeof set_problem);
     gs_build();
     if (g_net == 1) {
@@ -781,6 +801,7 @@ static void net_handshake(void) {
             memcpy(&h, pkt, sizeof h);
             inet_ntop(AF_INET, &from.sin_addr, who, sizeof who);
             if (h.magic != NET_MAGIC) continue;  // not our game's
+            if (g_room && g_net == 1 && rm_from_kicked(&from)) continue;  // removed from the room just now
             heard_any = 1;
             if (h.key_lo != (uint32_t)g_key || h.key_hi != (uint32_t)(g_key >> 32)) {  // a player with another password
                 if (!bad_key) {
@@ -797,6 +818,39 @@ static void net_handshake(void) {
                              h.seat + 1, g_seats);
                 }
                 bad_seat = 1;
+                continue;
+            }
+            if (g_room && g_short && g_net == 1 && h.seat >= 1 && h.seat < (uint32_t)g_seats) {
+                if (!g_seat_taken[h.seat]) {  // its place was given up (silent too long): it has to join again
+                    if (h.type == PK_HELLO) {
+                        head_init(&r, PK_ROOM, h.seat);
+                        r.first = 3;
+                        sendto(g_sock, (const char*)&r, sizeof r, 0, (const struct sockaddr*)&from, sizeof from);
+                    }
+                    continue;
+                }
+                g_rm_heard[h.seat] = now_ms();
+            }
+            if (g_net == 1 && h.type == PK_BYE && h.seat >= 1 && h.seat < (uint32_t)g_seats) {
+                int s = (int)h.seat;
+                if (g_seat_taken[s] || g_peer_known[s]) say("network: player %d (%s) left the room\n", s + 1, g_rm_name[s]);
+                RM_FREE(s);
+                continue;
+            }
+            if (g_net == 2 && h.type == PK_ROOM && h.seat == (uint32_t)g_seat) {
+                if (h.first == 0 && n >= (int)(sizeof h + sizeof(RoomWire))) {
+                    memcpy(&g_rm_wire, pkt + sizeof h, sizeof g_rm_wire);
+                    for (int i = 0; i < ROOM_SEATS; i++) g_rm_wire.p[i].name[sizeof g_rm_wire.p[i].name - 1] = 0;
+                    g_rm_have_wire = 1;
+                } else if (h.first >= 1 && h.first <= 3 && g_room) {
+                    room_end_say(h.first == 1   ? "The host removed you from the room."
+                                 : h.first == 2 ? "The host closed the room."
+                                                : "You lost your place in the room (no connection for a while). "
+                                                  "Click Join to go back in.");
+                    room_quit(h.first == 1 ? "removed from the room" : h.first == 2 ? "the host closed the room"
+                                                                                    : "lost our place in the room");
+                }
+                rm_host_heard = alive = now_ms();
                 continue;
             }
             if (g_net == 1 && h.type == PK_SET && h.seat >= 1 && h.seat < (uint32_t)g_seats) {
@@ -971,6 +1025,20 @@ static void net_handshake(void) {
                 }
                 g_ping[s] = h.rtt;
                 got[s] = h.count;
+                if (n >= (int)(sizeof h + sizeof(RoomHello))) {  // its name and Ready (the room)
+                    RoomHello b;
+                    memcpy(&b, pkt + sizeof h, sizeof b);
+                    b.name[sizeof b.name - 1] = 0;
+                    for (char* c = b.name; *c; c++) {
+                        if ((uint8_t)*c < 32) *c = ' ';
+                    }
+                    if (strcmp(g_rm_name[s], b.name)) {
+                        snprintf(g_rm_name[s], sizeof g_rm_name[s], "%s", b.name);
+                        say("network: player %d's name is \"%s\"\n", s + 1, b.name);
+                    }
+                    if (g_rm_ready[s] != (b.ready != 0)) say("network: player %d %s\n", s + 1, b.ready ? "is ready" : "is not ready");
+                    g_rm_ready[s] = b.ready != 0;
+                }
                 save_ok[s] = h.waiting & 1;  // HELLO.waiting bit 0: it has our save
                 if ((h.waiting & 6) && !(guest_fix[s] & 6))
                     say("network: seat %d %s\n", s, h.waiting & 2 ? "got our mods and is restarting its game"
@@ -979,14 +1047,253 @@ static void net_handshake(void) {
                 head_init(&r, PK_PONG, (uint32_t)s);
                 r.rtt = h.ack_a;
                 r.start = start;
+                r.seats = start ? (uint32_t)g_seats : 0;
                 net_send(s, &r, NULL, 0);
             } else if (g_net == 2 && (h.type == PK_PONG || h.type == PK_FRAME) && h.seat == (uint32_t)g_seat) {
                 if (h.type == PK_PONG && ns < 64) samples[ns++] = GetTickCount() - h.rtt;
                 if (h.start) start = h.start;
+                if (h.seats >= 2 && h.seats <= MAX_SEATS) final_seats = h.seats;
+                rm_host_heard = now_ms();
+                if (g_room) alive = rm_host_heard;
             }
         }
         now = GetTickCount();
         punch_tick(now, got);
+        if (g_room && g_net == 1) {  // ---- the room, host ----
+            int present[MAX_SEATS] = {0}, joining = 0, gap = 0, guests = 0, kick;
+            RoomWire w;
+            for (int s = 1; s < MAX_SEATS; s++) {
+                DWORD limit = (guest_fix[s] & 2) ? ROOM_RESTART_MS : got[s] ? ROOM_LEFT_MS : ROOM_JOINING_MS;
+                if (g_seat_taken[s] && !g_rm_heard[s]) g_rm_heard[s] = now;  // (a number just given out)
+                if ((g_seat_taken[s] || g_peer_known[s]) && g_rm_heard[s] && now - g_rm_heard[s] > limit) {
+                    say("network: player %d (%s) stopped answering: their place in the room is free again\n", s + 1,
+                        g_rm_name[s][0] ? g_rm_name[s] : "not named yet");
+                    RM_FREE(s);
+                }
+            }
+            if ((kick = InterlockedExchange(&g_room->cmd_kick, 0)) >= 2 && kick <= MAX_SEATS) {
+                int s = kick - 1;
+                if (g_seat_taken[s] || g_peer_known[s]) {
+                    int i = g_rm_nkicked % 8;
+                    say("network: the host removed player %d (%s) from the room\n", s + 1, g_rm_name[s]);
+                    memcpy(g_rm_kicked[i], g_seat_gid[s], 8);
+                    g_rm_kicked_addr[i] = g_peer[s];
+                    g_rm_kicked_at[i] = now;
+                    if (g_rm_nkicked < 8) g_rm_nkicked++;
+                    if (g_peer_known[s]) {
+                        NetHead r;
+                        head_init(&r, PK_ROOM, (uint32_t)s);
+                        r.first = 1;
+                        for (int k = 0; k < 3; k++) net_send(s, &r, NULL, 0);
+                    }
+                    RM_FREE(s);
+                }
+            }
+            if (InterlockedExchange(&g_room->cmd_leave, 0)) {
+                NetHead r;
+                for (int s = 1; s < MAX_SEATS; s++) {
+                    if (!g_peer_known[s]) continue;
+                    head_init(&r, PK_ROOM, (uint32_t)s);
+                    r.first = 2;
+                    for (int k = 0; k < 3; k++) net_send(s, &r, NULL, 0);
+                }
+                room_end_say("You closed the room.");
+                room_quit("the host closed the room");
+            }
+            if (InterlockedExchange(&g_room->cmd_manual, 0)) g_cw_manual = 1;  // (punch_tick then opens the window)
+            // who is here, and can the match start?
+            memset(&w, 0, sizeof w);
+            w.p[0].here = 1;
+            w.p[0].mods = RM_HOST;
+            w.p[0].ready = 1;
+            snprintf(w.p[0].name, sizeof w.p[0].name, "%s", g_rm_name[0]);
+            rm_k = 0;
+            for (int s = 1; s < MAX_SEATS; s++) {
+                present[s] = g_peer_known[s] && got[s] > 0;
+                if (present[s]) guests++, rm_k = s;
+                else if (g_seat_taken[s]) joining = 1;
+                w.p[s].here = present[s] || g_seat_taken[s];
+                w.p[s].mods = !set_state[s]                          ? RM_UNKNOWN
+                              : set_state[s] == 1                    ? RM_SAME
+                              : (guest_fix[s] & 2)                   ? RM_RESTART
+                              : (guest_fix[s] & 4)                   ? RM_SAID_NO
+                              : fetch_at[s] && now - fetch_at[s] < 3000 ? RM_GETTING
+                                                                     : RM_DIFFER;
+                w.p[s].ready = (uint8_t)g_rm_ready[s];
+                w.p[s].ping = (uint16_t)(g_ping[s] > 9999 ? 9999 : g_ping[s]);
+                snprintf(w.p[s].name, sizeof w.p[s].name, "%s", g_rm_name[s][0] ? g_rm_name[s] : "");
+            }
+            for (int s = 1; s < rm_k; s++) gap |= !present[s];
+            rm_can_start = 0;
+            if (!guests && !joining) {
+                snprintf(rm_why, sizeof rm_why, g_my_code[0] ? "Nobody is here yet. Copy the room code and send it to "
+                                                               "your friends (any chat)."
+                                                             : "Making the room ...");
+            } else if (joining) {
+                snprintf(rm_why, sizeof rm_why, "Someone is joining ...");
+            } else if (gap) {
+                int s = 1;
+                while (present[s]) s++;
+                snprintf(rm_why, sizeof rm_why, "Player %d's place is empty (they left), so the players can't be "
+                                                "numbered 1 to %d. Wait for someone to join, or ask Player %d to leave "
+                                                "and join again.", s + 1, rm_k + 1, rm_k + 1);
+            } else {
+                rm_why[0] = 0;
+                for (int s = 1; s <= rm_k && !rm_why[0]; s++) {
+                    const char* nm = g_rm_name[s][0] ? g_rm_name[s] : "A player";
+                    if (w.p[s].mods == RM_RESTART)
+                        snprintf(rm_why, sizeof rm_why, "%s got your mods and is restarting their game ...", nm);
+                    else if (w.p[s].mods == RM_GETTING)
+                        snprintf(rm_why, sizeof rm_why, "%s is getting your mods: %u KB sent ...", nm, sent_bytes[s] / 1024);
+                    else if (w.p[s].mods == RM_SAID_NO)
+                        snprintf(rm_why, sizeof rm_why, "%s said No to your mods, so they can't play in this room. "
+                                                        "Remove them, or they can leave.", nm);
+                    else if (w.p[s].mods == RM_DIFFER)
+                        snprintf(rm_why, sizeof rm_why, "%s's game differs from yours: %s.", nm, set_problem[s]);
+                }
+                for (int s = 1; s <= rm_k && !rm_why[0]; s++) {
+                    if (got[s] < HS_SAMPLES || set_state[s] != 1 || !save_ok[s])
+                        snprintf(rm_why, sizeof rm_why, "%s is connecting ...", g_rm_name[s][0] ? g_rm_name[s] : "A player");
+                }
+                for (int s = 1; s <= rm_k && !rm_why[0]; s++) {
+                    if (!g_rm_ready[s])
+                        snprintf(rm_why, sizeof rm_why, "Waiting for %s to press Ready.",
+                                 g_rm_name[s][0] ? g_rm_name[s] : "a player");
+                }
+                if (!rm_why[0]) {
+                    rm_can_start = 1;
+                    snprintf(rm_why, sizeof rm_why, "Everyone is ready: press Start match (%d players).", rm_k + 1);
+                }
+            }
+            if (problem[0]) snprintf(rm_why + strlen(rm_why), sizeof rm_why - strlen(rm_why), " (Someone else couldn't "
+                                     "join: %s.)", problem);
+            rm_start_now = InterlockedExchange(&g_room->cmd_start, 0) && rm_can_start && !start;
+            if (now - rm_sent >= 300) {  // the room to everyone in it
+                for (int s = 1; s < MAX_SEATS; s++) {
+                    NetHead r;
+                    if (!g_peer_known[s]) continue;
+                    head_init(&r, PK_ROOM, (uint32_t)s);
+                    net_send(s, &r, &w, sizeof w);
+                }
+                rm_sent = now;
+            }
+            if (guests || joining) alive = now;
+            if (now - rm_shown >= 100) {
+                rm_begin();
+                g_room->phase = start ? RP_PLAYING : g_my_code[0] ? RP_ROOM : RP_CONNECTING;
+                g_room->host = 1;
+                g_room->my_seat = 0;
+                g_room->can_start = (uint32_t)rm_can_start;
+                MultiByteToWideChar(CP_UTF8, 0, g_my_code, -1, g_room->code, 32);
+                rm_w(g_room->status, 400, start ? "Starting the match ..." : rm_why);
+                for (int s = 0; s < ROOM_SEATS; s++) {
+                    RoomPlayer* q = &g_room->p[s];
+                    q->here = w.p[s].here;
+                    q->ping = w.p[s].ping;
+                    q->mods = w.p[s].mods;
+                    q->ready = w.p[s].ready;
+                    q->you = s == 0;
+                    rm_w(q->name, ROOM_NAME_MAX + 1, w.p[s].name);
+                    rm_w(q->problem, 160, s ? set_problem[s] : "");
+                }
+                rm_end();
+                rm_shown = now;
+            }
+        } else if (g_room && g_net == 2) {  // ---- the room, player ----
+            uint32_t phase;
+            if (g_rm_removed) {
+                room_end_say("The host removed you from the room.");
+                room_quit("removed from the room");
+            }
+            if (g_mb_full) {
+                room_end_say("That room is full (4 players).");
+                room_quit("the room is full");
+            }
+            if (InterlockedExchange(&g_room->cmd_leave, 0)) {
+                if (g_seat_ready) {
+                    NetHead r;
+                    head_init(&r, PK_BYE, (uint32_t)g_seat);
+                    for (int k = 0; k < 3; k++) net_send(0, &r, NULL, 0);
+                }
+                room_end_say("You left the room.");
+                room_quit("left the room");
+            }
+            if (g_rm_asking && g_room->mods_answer) {
+                InterlockedExchange(&g_fix_answer, g_room->mods_answer == 1 ? 1 : 2);
+                InterlockedExchange(&g_room->mods_answer, 0);
+                InterlockedExchange(&g_rm_asking, 0);
+            }
+            if (g_fix_state == FIX_DONE || g_fix_state == FIX_NO || g_fix_state == FIX_FAIL) {
+                NetHead r;  // tell the host now (its room shows it), then close: the launcher takes over
+                head_init(&r, PK_HELLO, (uint32_t)g_seat);
+                r.waiting = (uint32_t)g_have_host_save | (g_fix_state == FIX_DONE ? 2u : 0) | (g_fix_state == FIX_NO ? 4u : 0);
+                for (int k = 0; k < 3; k++) net_send(0, &r, NULL, 0);
+                if (g_fix_state == FIX_DONE) {
+                    rm_begin();
+                    g_room->phase = RP_RESTART;
+                    rm_w(g_room->status, 400, "Got the host's mods. Restarting the game to use them ...");
+                    rm_end();
+                    room_quit("got the host's mods");
+                }
+                if (g_fix_state == FIX_NO) {
+                    room_end_say("You said No to the host's mods, so you can't play in this room.");
+                    room_quit("said No to the host's mods");
+                }
+                {
+                    char t[300];
+                    snprintf(t, sizeof t, "Couldn't get the host's mods: %s. Try joining again.", g_fix_why);
+                    room_end_say(t);
+                    room_quit("couldn't get the host's mods");
+                }
+            }
+            if (g_rm_have_wire && now - rm_host_heard > 30000) {
+                room_end_say("The host's game stopped answering, so the room is gone.");
+                room_quit("the host stopped answering");
+            }
+            phase = start                       ? RP_PLAYING
+                    : g_rm_asking               ? RP_MODS_ASK
+                    : g_fix_state == FIX_LIST || g_fix_state == FIX_GET || g_fix_state == FIX_ASK ? RP_MODS_GET
+                    : g_rm_have_wire            ? RP_ROOM
+                                                : RP_CONNECTING;
+            if (now - rm_shown >= 100) {
+                const char* host_name = g_rm_wire.p[0].name[0] ? g_rm_wire.p[0].name : "the host";
+                char t[400];
+                if (phase == RP_ROOM && set_state[0] == 2)
+                    snprintf(t, sizeof t, "%s", g_rm_status);
+                else if (phase == RP_ROOM)
+                    snprintf(t, sizeof t, g_room->ready ? "Waiting for %s to start the match." : "Press Ready when you "
+                             "are.", host_name);
+                else if (phase == RP_PLAYING)
+                    snprintf(t, sizeof t, "Starting the match ...");
+                else if (phase == RP_MODS_ASK)
+                    snprintf(t, sizeof t, "%s plays with mods you don't have.", host_name);
+                else
+                    snprintf(t, sizeof t, "%s", g_rm_status[0] ? g_rm_status : "Joining the room ...");
+                rm_begin();
+                g_room->phase = phase;
+                g_room->host = 0;
+                g_room->my_seat = (uint32_t)g_seat;
+                if (phase == RP_MODS_ASK) {
+                    wcsncpy(g_room->question, g_fix_question, 1199);
+                    g_room->question[1199] = 0;
+                }
+                rm_w(g_room->status, 400, t);
+                for (int s = 0; s < ROOM_SEATS; s++) {
+                    RoomPlayer* q = &g_room->p[s];
+                    const RoomWireP* o = &g_rm_wire.p[s];
+                    int me = g_seat_ready && s == g_seat;
+                    q->here = g_rm_have_wire ? o->here : me;
+                    q->ping = o->ping;
+                    q->mods = me && set_state[0] ? (uint32_t)(set_state[0] == 1 ? RM_SAME : RM_DIFFER) : o->mods;
+                    q->ready = me ? (g_room->ready != 0) : o->ready;
+                    q->you = (uint32_t)me;
+                    rm_w(q->name, ROOM_NAME_MAX + 1, me ? g_rm_name[0] : o->name);
+                    rm_w(q->problem, 160, me ? set_problem[0] : "");
+                }
+                rm_end();
+                rm_shown = now;
+            }
+        }
         if (now - t0 >= 1000) {  // the game window stays black meanwhile: say what we're doing
             char text[512];
             int here = 1, differs = -1, silent = -1;
@@ -1056,6 +1363,14 @@ static void net_handshake(void) {
                 if (got[s] < HS_SAMPLES || set_state[s] != 1 || !save_ok[s]) all = 0;
                 if (!acked[s]) all_acked = 0;
             }
+            if (g_room) {  // the room: the host presses Start match; whoever is in the room plays
+                all = rm_start_now;
+                if (all) {
+                    g_seats = rm_k + 1;
+                    say("network: the host pressed Start match: %d players\n", g_seats);
+                    for (int s = 0; s < g_seats; s++) say("    player %d: %s\n", s + 1, g_rm_name[s]);
+                }
+            }
             if (!start && all) {
                 g_ping_worst = 0;
                 for (int s = 1; s < g_seats; s++) {
@@ -1073,6 +1388,7 @@ static void net_handshake(void) {
         } else if (g_seat_ready) {  // (short codes: once the host gave us a player number)
             if (start) {
                 NetHead h;
+                if (final_seats) g_seats = (int)final_seats;  // (the room: the host's count at Start)
                 g_delay = start - 1;
                 g_ping[g_seat] = percentile90(samples, ns);
                 g_ping_worst = g_ping[g_seat];
@@ -1131,14 +1447,18 @@ static void net_handshake(void) {
                 // bit 0: we have the host's save; bit 1: got the host's mods, restarting; bit 2: said No to them
                 h.waiting = (uint32_t)g_have_host_save | (g_fix_state == FIX_DONE ? 2u : 0) |
                             (g_fix_state == FIX_NO ? 4u : 0);
-                net_send(0, &h, NULL, 0);
+                {
+                    RoomHello b;  // our name and Ready (the host's room shows them)
+                    room_hello_body(&b);
+                    net_send(0, &h, &b, sizeof b);
+                }
                 last = now;
             }
         }
         // nobody (or not everybody) came in 3 min (counted again while mods are being asked about or sent; not while
         // the Yes/No window is open): play offline, and say so
         if (g_fix_state == FIX_ASK && !g_fix_answer) alive = now;
-        if (now - alive > 3 * g_give_up) {
+        if (now - alive > (g_room && g_net == 1 ? ROOM_IDLE_MS : 3 * g_give_up)) {
             int differs = 0;
             for (int s = 0; s < g_seats; s++) differs |= set_state[s] == 2;
             say("network: not everyone answered in %lu s (%s); playing offline\n", (unsigned long)(3 * g_give_up / 1000),
@@ -1153,6 +1473,22 @@ static void net_handshake(void) {
         }
     }
     punch_stop();
+    if (g_room) {  // the room is over: the match starts, or this game closes and the launcher says why
+        if (g_net_dead) {
+            room_end_say(g_net == 1                ? "Nobody joined for 30 minutes, so the room closed."
+                         : g_ended == 9            ? "Your game differs from the host's, so you can't play together."
+                         : g_have_host_note || heard_any ? "Lost the connection to the host."
+                                                   : "Couldn't find that room. Check the code with your host, and that "
+                                                     "the host's game is still open.");
+            room_quit("the room is over");
+        }
+        rm_begin();
+        g_room->phase = RP_PLAYING;
+        g_room->players = (uint32_t)g_seats;
+        rm_w(g_room->status, 400, "The match is on: play in the game window.");
+        rm_end();
+        g_rm_playing = 1;
+    }
     pop_say("");
 }
 
@@ -1174,9 +1510,11 @@ static void net_setup(void) {
     g_key = key_hash(buf);
     memset(&me, 0, sizeof me);
     me.sin_family = AF_INET;
+    room_open();  // the launcher's room (room.c), if it made one
     if (GetEnvironmentVariableA("MP3NET_HOST", buf, sizeof buf)) {
         g_net = 1;
         g_seat = 0;
+        if (g_room) g_seats = MAX_SEATS;  // the room: up to 4 come; Start match decides how many play
         me.sin_port = htons((u_short)atoi(buf));
         GetEnvironmentVariableA("MP3NET_BIND", bind_addr, sizeof bind_addr);
         inet_pton(AF_INET, bind_addr, &me.sin_addr);
@@ -1282,6 +1620,7 @@ static void host_send(int s) {
     h.dump = g_dump_req;
     h.start = g_delay + 1;
     h.ended = g_ended;
+    h.seats = (uint32_t)g_seats;
     for (int k = 1; k < g_seats; k++) {
         if (g_rep_upto[k] <= g_rec.frame) h.waiting |= 1u << k;
     }
@@ -1580,6 +1919,10 @@ static DWORD WINAPI pop_thread(LPVOID arg) {
 
 // text = what to say, or "" to hide it.
 static void pop_say(const char* text) {
+    if (g_room && !g_rm_playing) {  // in the room: the launcher shows it
+        room_status(text);
+        return;
+    }
     if (!g_pop_thread) {
         if (!text[0]) return;
         InitializeCriticalSection(&g_pop_lock);
