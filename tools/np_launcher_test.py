@@ -6,7 +6,7 @@ mailbox (tools/fake_ntfy.py); the host asks a pretend router (tools/fake_igd.py)
 that the host's launcher removes it once the host's game closes. Screenshots of both launcher windows (their own
 windows only) go to D:\\Projects\\mp3-online-test\\launcher-shots.
 python -I np_launcher_test.py TOOLS_DIR LAUNCHER_EXE"""
-import ctypes, glob, os, shutil, subprocess, sys, time
+import ctypes, glob, json, os, shutil, subprocess, sys, time, zipfile
 from ctypes import wintypes as wt
 
 TOOLS, EXE = sys.argv[1], sys.argv[2]
@@ -20,6 +20,10 @@ CODES = os.path.join(ROOT, 'codes')
 u32 = ctypes.windll.user32
 SHOTS = r'D:\Projects\mp3-online-test\launcher-shots'
 MB_PORT, IGD_PORT = 8890, 19400
+# Launcher 0.3.0: the online copy's game program is the tested version from the recomp's GitHub release (gamever.c).
+# Here the same zip is served from this PC (GAME_ZIPS: the folder it was downloaded to), so rehearsals don't download
+# it from GitHub each time; the launcher checks its SHA-256 all the same.
+ZIP_PORT, GAME_ZIPS, GAME_ZIP = 8891, r'D:\Projects\mp3-recomp-releases\v0.2.59-dl', 'MarioParty3Recompiled-v0.2.59-windows-x64.zip'
 ROUTER = os.path.join(ROOT, 'router.json')
 
 
@@ -93,7 +97,8 @@ def all_logs(folder):
 def start(folder, args, env):
     e = dict(os.environ, MP3_EXTRA='--boot --window 640x480', MP3NET_GIVE_UP='60', MP3NET_FAKE_PAD='1',
              MP3NET_CODE_DIR=CODES, MP3NET_MAILBOX='http://127.0.0.1:%d' % MB_PORT,
-             MP3NET_UPNP_SSDP='127.0.0.1:%d' % IGD_PORT, **env)
+             MP3NET_UPNP_SSDP='127.0.0.1:%d' % IGD_PORT,
+             MP3ONLINE_GAME_URL='http://127.0.0.1:%d/%s' % (ZIP_PORT, GAME_ZIP), **env)
     for k in [k for k in e if k.startswith('MP3NET_') and k in ('MP3NET_HOST', 'MP3NET_JOIN', 'MP3NET_KEY')]:
         del e[k]
     subprocess.Popen([os.path.join(folder, os.path.basename(EXE)), '--game', GAME, '--yes', '--start'] + args, env=e)
@@ -171,7 +176,9 @@ os.makedirs(CODES)
 helpers = [subprocess.Popen([sys.executable, '-I', os.path.join(TOOLS, 'fake_ntfy.py'), str(MB_PORT)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT),
            subprocess.Popen([sys.executable, '-I', os.path.join(TOOLS, 'fake_igd.py'), str(IGD_PORT), '--ext', 'stun',
-                             '--state', ROUTER], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)]
+                             '--state', ROUTER], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT),
+           subprocess.Popen([sys.executable, '-I', '-m', 'http.server', str(ZIP_PORT), '--bind', '127.0.0.1',
+                             '--directory', GAME_ZIPS], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)]
 time.sleep(3)
 ok = True
 invite = os.path.join(CODES, 'invite.txt')
@@ -189,6 +196,14 @@ try:
     ok &= wait_for(lambda: "seat 1's game set matches" in all_logs(H), 60, 'match started')
     ok &= wait_for(lambda: 'made this PC player 2' in all_logs(G), 5, 'guest got player 2 from the host')
     ok &= wait_for(lambda: 'forwards' in all_logs(H), 5, 'host used the (pretend) router forward')
+    for d in (H, G):  # the tested game version, not the normal game's, and the same picture shape
+        mo = os.path.join(d, 'MP3 Online')
+        ver = open(os.path.join(mo, 'game_version.txt')).read().strip() if os.path.exists(os.path.join(mo, 'game_version.txt')) else '?'
+        same = open(os.path.join(mo, 'MarioParty3Recompiled.exe'), 'rb').read() == \
+            zipfile.ZipFile(os.path.join(GAME_ZIPS, GAME_ZIP)).read(GAME_ZIP[:-4] + '/MarioParty3Recompiled.exe')
+        ar = json.load(open(os.path.join(mo, 'graphics.json'))).get('ar_option')
+        log(os.path.basename(d), 'game version file:', ver, "| exe is the release's:", same, '| Aspect Ratio:', ar)
+        ok &= ver == '0.2.59' and same and ar == 'Original'
     time.sleep(35)
     log('guest launcher says:', launcher_status(G).replace('\n', ' / '))
     kill_all()

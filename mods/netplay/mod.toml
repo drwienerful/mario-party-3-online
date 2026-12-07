@@ -1,12 +1,12 @@
 [manifest]
 id = "mp3_netplay"
-version = "0.2.0"
+version = "0.3.0"
 display_name = "Netplay (in development)"
 description = "Online netplay for up to 4 players. In development: this version only records a fingerprint of game memory every frame, for the desync checker. Needs mp3_netplay.dll next to it in the mods folder."
 short_description = "Netplay (development build)."
 authors = [ "You" ]
 game_id = "marioparty3"
-minimum_recomp_version = "0.2.18"
+minimum_recomp_version = "0.2.59"
 dependencies = []
 optional_dependencies = []
 native_libraries = [

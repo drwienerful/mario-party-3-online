@@ -36,7 +36,7 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import watch
 import testcheck
-from np_testcopy import PROGRAM, SETTINGS, SETTING_DIRS, GAME_DIR, APPDATA, copy_any
+from np_testcopy import PROGRAM, SETTINGS, SETTING_DIRS, GAME_DIR, APPDATA, copy_any, program_stale
 
 EXE = 'MarioParty3Recompiled.exe'
 # Record / replay (step 7): the netplay mod makes the game deterministic and owns the input point, so both go
@@ -83,6 +83,11 @@ def ints(s):
 
 def prepare_copy(dest, refresh):
     """A portable test copy with only the test mods (made once; mods refreshed every run)."""
+    if not refresh and os.path.exists(os.path.join(dest, EXE)) and program_stale(dest):  # another game version
+        for name in PROGRAM:
+            if name == 'assets' and os.path.isdir(os.path.join(dest, name)):
+                shutil.rmtree(os.path.join(dest, name))
+            copy_any(os.path.join(GAME_DIR, name), os.path.join(dest, name))
     if refresh or not os.path.exists(os.path.join(dest, EXE)):
         os.makedirs(dest, exist_ok=True)
         for name in PROGRAM:

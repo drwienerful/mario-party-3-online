@@ -49,7 +49,8 @@ COPY:N: that copy asks for seat N, 1-3 = player 2-4). The report says which play
 --drop SEAT:S: that copy's game is closed after S seconds (its watch.py runs S seconds), as if the player left.
 --rejoin SEAT:S: that copy's game closes after S seconds and starts again 3 s later (its usual mods: e.g. after
 getting the host's mods with --seat-mods and --auto-accept 1); its second game's output is seatN, the first's seatNfirst.
---window SEAT:WxH: that copy's game window is W x H (default 640x480 for all), e.g. 1:854x480 for a 16:9 window
+--aspect Original|Expand: every copy's Aspect Ratio setting.
+--window SEAT:WxH[,SEAT:WxH...]: that copy's game window is W x H (default 640x480 for all), e.g. 1:854x480 for a 16:9 window
 (the test copies' Aspect Ratio is Expand, so the picture takes the window's shape).
 --give-up SECS: with --net, how long a copy waits for a missing player before the match ends (MP3NET_GIVE_UP;
 the game's default is 60).
@@ -138,6 +139,11 @@ def main():
             gp = os.path.join(c, 'graphics.json')
             g = json.load(open(gp)) if os.path.exists(gp) else {}
             g.update({'res_option': 'Original', 'msaa_option': 'None', 'rr_option': 'Original'})
+            json.dump(g, open(gp, 'w'), indent=4)
+        gp = os.path.join(c, 'graphics.json')  # --aspect Original|Expand: the copies' Aspect Ratio (default: as copied)
+        if '--aspect' in args:
+            g = json.load(open(gp)) if os.path.exists(gp) else {}
+            g['ar_option'] = args[args.index('--aspect') + 1]
             json.dump(g, open(gp, 'w'), indent=4)
     pair = 'nptest%d' % os.getpid()
     net_port = 27000 + os.getpid() % 1000
@@ -306,8 +312,9 @@ def main():
         log = open(os.path.join(out, 'seat%d.log' % s), 'w')
         run_secs = secs
         size = []
-        if '--window' in args and args[args.index('--window') + 1].split(':')[0] == str(s):
-            size = ['--size', args[args.index('--window') + 1].split(':')[1]]
+        for w in (args[args.index('--window') + 1].split(',') if '--window' in args else []):  # SEAT:WxH[,SEAT:WxH]
+            if w.split(':')[0] == str(s):
+                size = ['--size', w.split(':')[1]]
         if '--drop' in args and args[args.index('--drop') + 1].split(':')[0] == str(s):
             run_secs = args[args.index('--drop') + 1].split(':')[1]  # this player leaves early
         seat_mods = list(mods)

@@ -4,7 +4,11 @@
 //   game program   SHA-256 of MarioParty3Recompiled.exe
 //   ROM            SHA-256 of the game's stored ROM copy (<data>\*.z64); only the code ever leaves this PC
 //   mod <id>       for each turned-on mod, in load order: SHA-256 of its .nrm + its .dll files + mod_config\<id>.json
-//   option         "Board Movement" and "Map Scrolling" (general.json): they change how fast players walk
+//   option         "Board Movement" and "Map Scrolling" (general.json): they change how fast players walk;
+//                  "Character Models" (general.json, game v0.2.59+): which model files load, so the memory differs;
+//                  "Input Lag" (graphics.json, v0.2.59+): the game's frame loop waits; "Aspect Ratio" (graphics.json):
+//                  the launcher sets Original (Expand lays out memory by each window's shape). Since v0.2.59 the game saves a
+//                  setting only once it is changed, so a missing one counts as its default (Original / Reduced).
 // <data> = the folder the game keeps settings, saves and mods in (portable copy: the game folder): the parent of the
 // folder this DLL was loaded from (mods\). A mod's id, version and .dll names come from the mod.json inside its .nrm
 // (a zip; inflate below), as the game reads them, so renamed .nrm files still match.
@@ -588,7 +592,7 @@ static void gs_build(void) {
                     sha_add_file(&s, p2);
                     sha_end(&s, code);
                 }
-                if (g_set.n >= GS_MAX - 2) {
+                if (g_set.n >= GS_MAX - 5) {  // room for the 5 options
                     too_many = 1;
                 } else {
                     wchar_t p2[MAX_PATH];
@@ -610,23 +614,37 @@ static void gs_build(void) {
         }
     }
     free(js);
-    // the two game options that change play
-    swprintf(path, MAX_PATH, L"%ls\\general.json", g_data_dir);
-    js = read_whole(path, NULL);
+    // the game options that change play: (file, key, name, default)
     {
-        static const char* keys[2][2] = {{"board_movement", "Board Movement"}, {"map_scrolling", "Map Scrolling"}};
-        for (int k = 0; k < 2; k++) {
-            char v[32] = "(not set)";
-            if (js) json_str(js, keys[k][0], v, sizeof v);
+        static const char* opts[5][4] = {
+            {"general", "board_movement", "Board Movement", "Original"},
+            {"general", "map_scrolling", "Map Scrolling", "Original"},
+            {"general", "character_models", "Character Models", "Original"},
+            {"graphics", "input_lag", "Input Lag", "Reduced"},
+            {"graphics", "ar_option", "Aspect Ratio", "Expand"},
+        };
+        char* files[2] = {NULL, NULL};
+        static const char* fnames[2] = {"general", "graphics"};
+        for (int f = 0; f < 2; f++) {
+            swprintf(path, MAX_PATH, L"%ls\\%hs.json", g_data_dir, fnames[f]);
+            files[f] = read_whole(path, NULL);
+        }
+        for (int k = 0; k < 5; k++) {
+            char v[32];
+            const char* jf = files[strcmp(opts[k][0], "graphics") == 0];
+            if (!jf || !json_str(jf, opts[k][1], v, sizeof v) || !v[0])
+                snprintf(v, sizeof v, "%s", opts[k][3]);  // not saved: the game's default
             memset(code, 0, sizeof code);
             if (sha_begin(&s)) {
                 sha_add(&s, v, strlen(v));
                 sha_end(&s, code);
             }
-            gs_add(keys[k][1], v, GS_OPTION, code);
+            gs_add(opts[k][2], v, GS_OPTION, code);
         }
+        free(files[0]);
+        free(files[1]);
+
     }
-    free(js);
     // log it
     say("game set (%u items%s):\n", g_set.n, too_many ? "; TOO MANY MODS, some left out" : "");
     for (uint32_t i = 0; i < g_set.n; i++) {

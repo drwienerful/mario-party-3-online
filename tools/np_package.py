@@ -19,7 +19,7 @@ import json, os, shutil, sys, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-GAME_DIR = os.path.dirname(REPO)
+GAME_DIR = os.environ.get('MP3_GAME_DIR') or os.path.dirname(REPO)
 APPDATA = os.path.join(os.environ['LOCALAPPDATA'], 'MarioParty3Recompiled')
 PROGRAM = ['MarioParty3Recompiled.exe', 'SDL2.dll', 'dxcompiler.dll', 'dxil.dll', 'recompcontrollerdb.txt', 'assets',
            'LICENSE']

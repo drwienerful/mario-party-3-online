@@ -9,13 +9,23 @@ gets the installed mods plus the netplay build (mods/netplay/build: mp3_netplay.
 test_log build (mods/test_log/build, for np_test.py --speed). --mods-only refreshes just the mods.
 The real install is only read, never changed. DEST holds the ROM and game files: keep it out of git and never upload it.
 """
-import json, os, shutil, sys
+import filecmp, json, os, shutil, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-GAME_DIR = os.path.dirname(REPO)
+# The game the copies are made from: the folder above the repo (v0.2.18), or MP3_GAME_DIR (another version, e.g.
+# D:\Projects\mp3-recomp-releases\v0.2.59\MarioParty3Recompiled-v0.2.59-windows-x64). A copy whose exe differs from
+# that game's gets the game's program files again (settings, saves and mods kept).
+GAME_DIR = os.environ.get('MP3_GAME_DIR') or os.path.dirname(REPO)
 APPDATA = os.path.join(os.environ['LOCALAPPDATA'], 'MarioParty3Recompiled')
-PROGRAM = ['MarioParty3Recompiled.exe', 'SDL2.dll', 'dxcompiler.dll', 'dxil.dll', 'recompcontrollerdb.txt', 'assets']
+PROGRAM = ['MarioParty3Recompiled.exe', 'SDL2.dll', 'dxcompiler.dll', 'dxil.dll', 'recompcontrollerdb.txt', 'assets',
+           'recomplauncher.json']  # (v0.2.59+)
+
+
+def program_stale(dest):
+    """True if the copy at dest has no exe or another game version's."""
+    exe = os.path.join(dest, 'MarioParty3Recompiled.exe')
+    return not os.path.exists(exe) or not filecmp.cmp(exe, os.path.join(GAME_DIR, 'MarioParty3Recompiled.exe'), shallow=False)
 SETTINGS = ['controls.json', 'general.json', 'graphics.json', 'sound.json', 'marioparty3.n64.us.1.0.z64']
 SETTING_DIRS = ['saves', 'mod_config']
 # Mod builds to put in the copy: (build folder, files).
@@ -44,6 +54,12 @@ def main():
         sys.exit(1)
     dest = os.path.abspath(sys.argv[1])
     os.makedirs(os.path.join(dest, 'mods'), exist_ok=True)
+    if '--mods-only' in sys.argv and program_stale(dest):
+        print('  game version changed: program files from', GAME_DIR)
+        for name in PROGRAM:
+            if name == 'assets' and os.path.isdir(os.path.join(dest, name)):
+                shutil.rmtree(os.path.join(dest, name))
+            copy_any(os.path.join(GAME_DIR, name), os.path.join(dest, name))
     if '--mods-only' not in sys.argv:
         for name in PROGRAM:
             copy_any(os.path.join(GAME_DIR, name), os.path.join(dest, name))

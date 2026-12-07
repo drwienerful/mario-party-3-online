@@ -5,9 +5,11 @@
 //     folder and the normal game is never touched;
 //   - launcher.ini: the last answers and where the normal game is.
 // First run: finds the normal game (this folder, the one above it, or asks for MarioParty3Recompiled.exe) and copies
-// the game program, the stored ROM copy, settings, save, mods and mod list into the online copy, all on this PC.
-// Nothing is downloaded for that, and nothing is sent anywhere by the launcher itself, except the update check
-// (update.c: asks GitHub for the newest version; downloads it only when the player clicks Update).
+// the stored ROM copy, settings, save, mods and mod list into the online copy, all on this PC. The game program comes
+// from the recomp's own GitHub release instead, the version this launcher was tested with (gamever.c; 0.2.1+), so
+// every player has the same one whatever version their normal game is. Nothing else is downloaded, and nothing is
+// sent anywhere by the launcher itself, except the update check (update.c: asks GitHub for the newest version;
+// downloads it only when the player clicks Update).
 // Every start: writes the netplay mod packed inside this .exe into the copy (a newer launcher = a newer mod), puts
 // mods got from a host in place (mods_incoming\install.cmd, made by the netplay mod), sets the MP3NET_* answers the
 // netplay mod reads (the same ones the .bat files set) and starts the game with --boot (no game menu). The host's
@@ -284,27 +286,28 @@ found:
 // ---- making the online copy (worker thread) ----
 
 static const wchar_t* PROGRAM[] = {L"MarioParty3Recompiled.exe", L"SDL2.dll", L"dxcompiler.dll", L"dxil.dll",
-                                   L"recompcontrollerdb.txt", L"assets", L"LICENSE"};
+                                   L"recompcontrollerdb.txt", L"assets", L"LICENSE", L"recomplauncher.json"};
 static const wchar_t* DATA[] = {L"controls.json", L"general.json", L"graphics.json", L"sound.json", L"saves",
                                 L"mod_config", L"mods", L"mods.json", L"marioparty3.n64.us.1.0.z64"};
 static wchar_t g_copy_err[512];
+static int game_version_current(void);  // (gamever.c)
+static int game_program_get(void);
+static void aspect_original(void);
 
 static DWORD WINAPI copy_thread(void* arg) {
-    int fresh = (int)(INT_PTR)arg;  // 1 = first copy, 0 = "copy my normal game again"
+    // 1 = first copy, 0 = "copy my normal game again", -1 = only get the game program (a newer tested version)
+    int fresh = (int)(INT_PTR)arg;
     wchar_t data[MAX_PATH], s[MAX_PATH], d[MAX_PATH];
     int ok = 1;
     g_copy_err[0] = 0;
-    data_dir_of(g_game_dir, data);
     CreateDirectoryW(g_online, NULL);
-    status_bg(L"Copying the game program ...");
-    for (size_t i = 0; i < sizeof PROGRAM / sizeof *PROGRAM; i++) {
-        path(s, g_game_dir, PROGRAM[i]);
-        path(d, g_online, PROGRAM[i]);
-        if (!copy_tree(s, d)) {
-            ok = 0;
-            swprintf(g_copy_err, 512, L"couldn't copy %ls (is the online game still open?)", PROGRAM[i]);
-        }
+    // the game program: the tested version from the recomp's GitHub release (gamever.c), not the normal game's
+    if (!game_version_current() && !game_program_get()) ok = 0;
+    if (fresh < 0 || !ok) {
+        PostMessageW(g_win, WM_APP_COPY_DONE, ok, fresh);
+        return 0;
     }
+    data_dir_of(g_game_dir, data);
     path(d, g_online, L"portable.txt");
     write_all(d, "", 0);
     status_bg(L"Copying your ROM copy, settings, save and mods ...");
@@ -414,6 +417,7 @@ static int launch(int online, int host, int players, const wchar_t* code, int pl
     swprintf(p, MAX_PATH, L"%ls\\netplay-files\\noise.txt", g_online);
     unpack(RES_NOISE, p);
     if (!mods_json_netplay_on()) goto locked;
+    aspect_original();  // the same picture shape on every PC (gamever.c)
     if (online) {
         GetLocalTime(&t);
         swprintf(stamp, 64, L"%04u-%02u-%02u_%02u-%02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
@@ -462,6 +466,7 @@ locked:
 }
 
 #include "update.c"
+#include "gamever.c"
 
 // ---- the window ----
 
@@ -550,6 +555,11 @@ static void do_start(void) {
         }
         g_pending_start = 1;
         start_copy(1);
+        return;
+    }
+    if (!game_version_current()) {  // this launcher plays a newer game version: get it first
+        g_pending_start = 1;
+        start_copy(-1);
         return;
     }
     if (launch(1, host, players, code, player)) {
@@ -723,6 +733,11 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 start_copy(1);
                 return 0;
             }
+            if (!game_version_current()) {
+                g_pending_start = 2;
+                start_copy(-1);
+                return 0;
+            }
             if (launch(0, 0, 0, L"", 0))
                 status(L"The game is open with its own menu, offline: set up your controller and settings there "
                        L"(they are kept in the online copy), then close it.");
@@ -731,8 +746,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case ID_RECOPY:
             if (g_game || g_busy) return 0;
             if (!find_game()) return 0;
-            if (!ask_yes(L"Copy your normal game into the online copy again?\n\nThe game program, your ROM copy, "
-                         L"settings, save and mods are copied again from your normal game. Mods you got from a "
+            if (!ask_yes(L"Copy your normal game into the online copy again?\n\nYour ROM copy, settings, save "
+                         L"and mods are copied again from your normal game (the game program stays the version "
+                         L"online play is tested with). Mods you got from a "
                          L"host are replaced by your normal ones (the host's come back when you join them).")) return 0;
             start_copy(0);
             return 0;
@@ -761,7 +777,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         status(L"%ls", (wchar_t*)l);
         free((void*)l);
         return 0;
-    case WM_APP_COPY_DONE:
+    case WM_APP_COPY_DONE: {
+        int fresh_done = (int)l;
         g_busy = 0;
         if (!w) {
             status(L"The online copy isn't complete: %ls. Close the online game if it is open and try again.",
@@ -770,7 +787,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         } else {
             wchar_t rom[MAX_PATH];
             path(rom, g_online, L"marioparty3.n64.us.1.0.z64");
-            status(exists(rom) ? L"Online copy made." : L"Online copy made. The game will ask for your Mario Party 3 "
+            if (fresh_done < 0) status(L"Game program updated to v%hs.", GAME_VERSION);
+            else status(exists(rom) ? L"Online copy made." : L"Online copy made. The game will ask for your Mario Party 3 "
                                                         L"ROM file once.");
             if (g_pending_start == 1) do_start();
             else if (g_pending_start == 2) PostMessageW(h, WM_COMMAND, ID_SETTINGS, 0);
@@ -778,6 +796,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         set_buttons();
         return 0;
+    }
     case WM_APP_UPDATE:
         update_offer();
         return 0;

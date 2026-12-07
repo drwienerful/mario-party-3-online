@@ -101,3 +101,9 @@
 # way by the mod itself (pic_dyn_noise: dynamic, so rdiff doesn't know them).
 0x80102dd0 0x80102dd4 when=0  # D_80102DD0_shared_board: shared_board decoder's current request
 0x80102d40 0x80102d44 when=1  # name_81 decoder's current request (same code at 0x80102D40)
+# Game v0.2.59+ widescreen moves HUD sprites to the window's sides (us.toml hooks on func_800579E4_main), so with
+# differently shaped windows (2026-12-07 test: 4:3, 16:9, 21:9) these drawing-only areas differ:
+0x800bd810 0x800bd830  # D_800BD810_main: a sprite's 4 corners (x, y floats), written by func_80057400 and read only by
+                       # the sprite-drawing functions in sprput.c (func_800579E4/800589F4/8005988C/80059CDC_main)
+0x800cbb80 0x800cc080  # gMesgRingBuffer[0x40] (0x14 each): messages to the swap-chain thread, holding a drawing
+                       # list's address and end; only the swap-chain thread reads them (graphics.c)

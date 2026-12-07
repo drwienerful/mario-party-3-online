@@ -14,14 +14,18 @@ EXE = os.path.join(REPO, 'native', 'mp3_online', 'build', 'Mario Party 3 Online.
 README = '''Mario Party 3 online
 ====================
 
-You need: Mario Party 3: Recompiled installed and working on this PC, with your own Mario Party 3 ROM (US).
+You need: Mario Party 3: Recompiled installed and working on this PC (any version), with your own Mario Party 3
+ROM (US).
 
 1. Put "Mario Party 3 Online.exe" in any folder (for example a new folder on your Desktop) and double-click it.
    It keeps everything in a folder "MP3 Online" next to itself.
-2. The first time, click Start (or Game settings): it makes a separate online copy of your game (the game program,
-   your ROM copy, settings, save and mods, copied on your own PC; nothing is downloaded). If it can't find your
-   game by itself, it asks you to pick MarioParty3Recompiled.exe in your normal game folder. Your normal game and
-   save are never changed.
+2. The first time, click Start (or Game settings): it makes a separate online copy of your game. Your ROM copy,
+   settings, save and mods are copied on your own PC; the game program itself (27 MB) is downloaded from
+   Mario Party 3: Recompiled's own GitHub page, in the version online play was tested with, so everyone in a match
+   has the same one. If the launcher can't find your game by itself, it asks you to pick MarioParty3Recompiled.exe
+   in your normal game folder. Your normal game and save are never changed.
+   Online, the picture is 4:3 (Aspect Ratio "Original") on every PC: with widescreen, players with differently
+   shaped windows would see different things.
    Check your controller once: click Game settings, look in the game's menu, then close the game.
 3. HOST: pick "Host a game", the number of players, and click Start. A window with your INVITE code opens over
    the game: click Copy and send the code to the others in any chat. The match starts once everyone is in.

@@ -11,13 +11,17 @@ players on their own PCs, each with their own controller, as if they were sittin
   the host (checked piece by piece) and puts them in place. You also play on the host's save while connected; your
   own save is never touched.
 - **Your normal game is never changed.** The launcher makes a separate online copy of it on your own PC.
+- **Everyone plays the same game version.** Mario Party 3: Recompiled gets new versions often; the online copy uses
+  the version this launcher was tested with, downloaded from the recomp's own
+  [GitHub releases](https://github.com/n64hub/mario-party-3-recomp/releases) (and checked), whatever version your
+  normal game is. A newer tested version comes with a launcher update.
 
 Mods to play with: see [mario-party-3-mods](https://github.com/drwienerful/mario-party-3-mods).
 
 ## What you need
 
 - Windows 10 or 11.
-- Mario Party 3: Recompiled **v0.2.18**, installed and working, with your own Mario Party 3 (US) ROM. Nothing from
+- Mario Party 3: Recompiled (any version), installed and working, with your own Mario Party 3 (US) ROM. Nothing from
   the game or the ROM is in this project, and the game never sends the ROM to anyone (PCs only compare a fingerprint
   of it to check everyone has the same one).
 - Everyone in a match needs the same version of this launcher (it tells you when there is a new one).
@@ -28,9 +32,10 @@ Mods to play with: see [mario-party-3-mods](https://github.com/drwienerful/mario
    example a new folder on your Desktop) and double-click **Mario Party 3 Online.exe**.
    Windows may say "Windows protected your PC" the first time, because the program isn't signed by a paid
    certificate: click **More info**, then **Run anyway**.
-2. The first time, click **Start** (or **Game settings**): the launcher makes the online copy of your game. If it
-   can't find your game by itself, it asks you to pick `MarioParty3Recompiled.exe`. Click **Game settings** once to
-   check your controller in the game's own menu, then close the game.
+2. The first time, click **Start** (or **Game settings**): the launcher makes the online copy of your game (your
+   ROM copy, settings, save and mods from your normal game; the game program, 27 MB, from the recomp's GitHub
+   release). If it can't find your game by itself, it asks you to pick `MarioParty3Recompiled.exe`. Click **Game
+   settings** once to check your controller in the game's own menu, then close the game.
 3. **Host:** pick *Host a game*, the number of players, and click **Start**. A window with your **invite code**
    opens over the game: click **Copy** and send it to the others. The match starts on every PC once everyone is in.
 4. **Join:** copy the host's invite code, pick *Join a game*, click **Paste** and **Start**. The host's game gives
@@ -50,6 +55,8 @@ If Windows asks whether to let the game use networks, allow it (Private networks
 - If a player's network can't be reached (rare: some phone hotspots and strict work or school networks), they
   can't join that host yet.
 - Joining with the short code needs [ntfy.sh](https://ntfy.sh) to be up (see below); if it isn't, use Manual codes.
+- Online play is in 4:3 (Aspect Ratio "Original"): the game's widescreen lays out part of its memory by each window's
+  shape, so players with differently shaped windows would drift apart.
 
 ## Reporting a problem
 

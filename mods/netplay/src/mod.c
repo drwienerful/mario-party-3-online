@@ -892,11 +892,9 @@ static void np_nap(void) {  // about 1 ms, letting lower-priority game threads r
     osSetTimer(sNapTimer, 46875, 0, &sNapQueue, (void*)1);  // the N64's count runs at 46.875 MHz
     osRecvMesg(&sNapQueue, 0, 1);
 }
-RECOMP_HOOK("func_800E86CC_shared_board_000FC2EC") void netplay_board_tiles_settle(void) {
-    NpMesgQueue* sent = (NpMesgQueue*)0x80103468;  // the loader thread's queue: every tile sent
-    NpMesgQueue* done = (NpMesgQueue*)0x80104928;  // the decoder's: every tile finished
+static void np_tiles_settle(s32 loader, NpMesgQueue* sent, NpMesgQueue* done) {
     s32 naps = 0, same = 0;
-    if (!sPicAlive[0] || sent->msgCount <= 0 || sent->msgCount != done->msgCount) {
+    if (!sPicAlive[loader] || sent->msgCount <= 0 || sent->msgCount != done->msgCount) {
         return;
     }
     while (same < 2) {  // twice in a row, to be sure
@@ -915,7 +913,18 @@ RECOMP_HOOK("func_800E86CC_shared_board_000FC2EC") void netplay_board_tiles_sett
         NetDebug(6, sFrame, naps, 0);
     }
 }
+RECOMP_HOOK("func_800E86CC_shared_board_000FC2EC") void netplay_board_tiles_settle(void) {
+    // the loader thread's queue (every tile sent), the decoder's (every tile finished)
+    np_tiles_settle(0, (NpMesgQueue*)0x80103468, (NpMesgQueue*)0x80104928);
+}
 RECOMP_FORCE_PATCH void func_800E59B0_name_81_000CD780(void) { pic_drain((NpMesgQueue*)0x80104740); }
+// Duel boards (name_81), since game v0.2.59: the recomp's widescreen duel background (its patches/duel_background.c)
+// draws them with its own func_800E77D8, which calls its own func_800E59B0 directly, as boards' do above (so the
+// patch just above only runs on older game versions). The same settle before that draw: queue 0x80103210 gets every
+// tile sent, 0x80104740 every tile finished.
+RECOMP_HOOK("func_800E77D8_name_81") void netplay_duel_tiles_settle(void) {
+    np_tiles_settle(1, (NpMesgQueue*)0x80103210, (NpMesgQueue*)0x80104740);
+}
 // The loaders' threads start (and run) before the first drain: their memory counts as "loader running" from here.
 // A (re)started loader has a fresh done queue: reports from before it are about the old one (new epoch).
 RECOMP_HOOK("func_800E6EC8_shared_board_000FAAE8") void netplay_board_loader_start(void) {
@@ -1128,6 +1137,46 @@ RECOMP_FORCE_PATCH u16 MBBackPosClamp_000FA6E4(NpVec2f* pos, float scale) {
     }
     extra = extra / zoom / scale;  // in the camera's units
     // The game's bounds (decomp FA250.c), the x ones moved in by `extra`.
+    lo_x = ((-w + 160.0f) / scale) + 160.0f + extra;
+    hi_x = ((w - 160.0f) / scale) + 160.0f + ((320.0f / scale) - (320.0f / (scale * zoom))) - extra;
+    lo_y = ((-h + 120.0f) / scale) + 120.0f;
+    hi_y = ((h - 120.0f) / scale) + 120.0f + ((240.0f / scale) - (240.0f / (scale * zoom)));
+    if (pos->x <= lo_x) {
+        pos->x = lo_x;
+        hit = 1;
+    }
+    if (hi_x <= pos->x) {
+        pos->x = hi_x;
+        hit |= 2;
+    }
+    if (pos->y <= lo_y) {
+        pos->y = lo_y;
+        hit |= 4;
+    }
+    if (hi_y <= pos->y) {
+        pos->y = hi_y;
+        hit |= 8;
+    }
+    return hit;
+}
+// Duel boards the same (game v0.2.59+: its patches/duel_background.c lets the duel camera nearer the edges by the
+// window's shape too): kept as for a 16:9 window on every PC. Map size D_80102D36 x D_80102D38_name_81, zoom
+// D_80101000_name_81. On older game versions this replaces the game's own 4:3 limits (duels only).
+extern s16 D_80102D36_name_81;
+extern s16 D_80102D38_name_81;
+extern float D_80101000_name_81;
+RECOMP_FORCE_PATCH u16 MBDBackPosClamp_000CD22C(NpVec2f* pos, float scale) {
+    float w = D_80102D36_name_81, h = D_80102D38_name_81, zoom = D_80101000_name_81;
+    float extra = 120.0f * NP_BOARD_ASPECT - 160.0f;
+    float lo_x, hi_x, lo_y, hi_y;
+    u16 hit = 0;
+    if (extra > w * zoom - 160.0f) {
+        extra = w * zoom - 160.0f;
+    }
+    if (extra < 0.0f) {
+        extra = 0.0f;
+    }
+    extra = extra / zoom / scale;
     lo_x = ((-w + 160.0f) / scale) + 160.0f + extra;
     hi_x = ((w - 160.0f) / scale) + 160.0f + ((320.0f / scale) - (320.0f / (scale * zoom))) - extra;
     lo_y = ((-h + 120.0f) / scale) + 120.0f;
