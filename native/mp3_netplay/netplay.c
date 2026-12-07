@@ -762,7 +762,7 @@ static void net_handshake(void) {
     // was last heard, when the room was last sent / shown
     int rm_start_now = 0, rm_can_start = 0, rm_k = 0;
     uint32_t final_seats = 0;
-    DWORD rm_host_heard = 0, rm_sent = 0, rm_shown = 0;
+    DWORD rm_host_heard = 0, rm_sent = 0, rm_shown = 0, rm_no_connect_at = 0;
     char rm_why[400] = "";
     // a player's place in the room given up (left, removed, silent): everything about that seat starts over
 #define RM_FREE(s)                                                                                                    \
@@ -771,7 +771,7 @@ static void net_handshake(void) {
         memset(g_seat_gid[s], 0, 8);                                                                                  \
         got[s] = 0, acked[s] = 0, set_state[s] = 0, set_hash[s] = 0, save_ok[s] = 0, guest_fix[s] = 0;               \
         fetch_at[s] = 0, sent_bytes[s] = 0, set_problem[s][0] = 0;                                                    \
-        g_rm_ready[s] = 0, g_rm_name[s][0] = 0, g_rm_heard[s] = 0, g_ping[s] = 0;                                      \
+        g_rm_ready[s] = 0, g_rm_name[s][0] = 0, g_rm_heard[s] = 0, g_ping[s] = 0, g_rm_hello_t[s] = 0;                                      \
     } while (0)
     memset(set_problem, 0, sizeof set_problem);
     gs_build();
@@ -1025,8 +1025,12 @@ static void net_handshake(void) {
                 }
                 g_ping[s] = h.rtt;
                 got[s] = h.count;
-                if (n >= (int)(sizeof h + sizeof(RoomHello))) {  // its name and Ready (the room)
+                // its name and Ready (the room); not from a HELLO older than the last one read (packets can come out
+                // of order: the Ready mark would flicker)
+                if (n >= (int)(sizeof h + sizeof(RoomHello)) &&
+                    (!g_rm_hello_t[s] || (int32_t)(h.ack_a - g_rm_hello_t[s]) >= 0)) {
                     RoomHello b;
+                    g_rm_hello_t[s] = h.ack_a ? h.ack_a : 1;
                     memcpy(&b, pkt + sizeof h, sizeof b);
                     b.name[sizeof b.name - 1] = 0;
                     for (char* c = b.name; *c; c++) {
@@ -1068,6 +1072,7 @@ static void net_handshake(void) {
                 if ((g_seat_taken[s] || g_peer_known[s]) && g_rm_heard[s] && now - g_rm_heard[s] > limit) {
                     say("network: player %d (%s) stopped answering: their place in the room is free again\n", s + 1,
                         g_rm_name[s][0] ? g_rm_name[s] : "not named yet");
+                    if (!got[s]) rm_no_connect_at = now;  // never got through: their network and ours (the room says so)
                     RM_FREE(s);
                 }
             }
@@ -1098,6 +1103,7 @@ static void net_handshake(void) {
                     for (int k = 0; k < 3; k++) net_send(s, &r, NULL, 0);
                 }
                 room_end_say("You closed the room.");
+                note_room_closed();
                 room_quit("the host closed the room");
             }
             if (InterlockedExchange(&g_room->cmd_manual, 0)) g_cw_manual = 1;  // (punch_tick then opens the window)
@@ -1167,6 +1173,15 @@ static void net_handshake(void) {
             }
             if (problem[0]) snprintf(rm_why + strlen(rm_why), sizeof rm_why - strlen(rm_why), " (Someone else couldn't "
                                      "join: %s.)", problem);
+            if (g_short && g_mb_failures >= 2 && !g_mb_connected && !guests && !joining)  // the code can't work now
+                snprintf(rm_why, sizeof rm_why, "Friends can't join right now: this PC can't reach the room service "
+                                                "(ntfy.sh). Check your internet; the room keeps trying.");
+            if (rm_no_connect_at && now - rm_no_connect_at < 60000)
+                snprintf(rm_why + strlen(rm_why), sizeof rm_why - strlen(rm_why), " (Someone found your room but "
+                         "couldn't connect: their network and yours can't reach each other. They can try again.)");
+            if (g_other_ver_at && now - g_other_ver_at < 60000)
+                snprintf(rm_why + strlen(rm_why), sizeof rm_why - strlen(rm_why), " (Someone with another version of "
+                         "Mario Party 3 Online tried to join. You have %s: both need the same.)", NETPLAY_VERSION);
             rm_start_now = InterlockedExchange(&g_room->cmd_start, 0) && rm_can_start && !start;
             if (now - rm_sent >= 300) {  // the room to everyone in it
                 for (int s = 1; s < MAX_SEATS; s++) {
@@ -1206,8 +1221,35 @@ static void net_handshake(void) {
                 room_quit("removed from the room");
             }
             if (g_mb_full) {
-                room_end_say("That room is full (4 players).");
+                room_end_say("That room is full (4 players). Ask your host whether someone can leave.");
                 room_quit("the room is full");
+            }
+            if (!g_rm_have_wire) {  // not in the room yet: give up soon, with one plain sentence (the log has details)
+                const char* why = NULL;
+                char t[300];
+                if (g_host_ver[0]) {
+                    snprintf(t, sizeof t, "The host has a different version of Mario Party 3 Online (%s; yours is %s). "
+                             "Both of you need the same version: update the older one.",
+                             strcmp(g_host_ver, "?") ? g_host_ver : "an older one", NETPLAY_VERSION);
+                    why = t;
+                } else if (g_room_closed && g_seat_given < 0) {
+                    why = "That room has closed. Ask your host for a new code.";
+                } else if (!g_mb_ever && g_mb_failures >= 2 && now - t0 > 15000) {
+                    why = "Can't reach the room service (ntfy.sh). Check your internet and try again. If your internet "
+                          "works, ask your host for a manual code (Manual codes, in their room).";
+                } else if (g_mb_ever && !g_have_host_note && now - t0 > ROOM_FIND_MS) {
+                    why = "Couldn't find that room. Check the code with your host, and that their room is still open.";
+                } else if (g_have_host_note && g_seat_given < 0 && g_join_first_at && now - g_join_first_at > ROOM_FIND_MS) {
+                    why = "The host's room isn't answering: it may have closed. Ask your host for a new code.";
+                } else if (g_seat_given_at && !rm_host_heard && now - g_seat_given_at > ROOM_REACH_MS) {
+                    why = "Found the room, but your network and the host's can't connect to each other. Try again; if "
+                          "it keeps failing, one of you try another internet connection (not a phone hotspot or school "
+                          "or work Wi-Fi), or ask the host to turn on UPnP in their router.";
+                }
+                if (why) {
+                    room_end_say(why);
+                    room_quit("couldn't join the room");
+                }
             }
             if (InterlockedExchange(&g_room->cmd_leave, 0)) {
                 if (g_seat_ready) {
@@ -1475,6 +1517,7 @@ static void net_handshake(void) {
     punch_stop();
     if (g_room) {  // the room is over: the match starts, or this game closes and the launcher says why
         if (g_net_dead) {
+            if (g_net == 1) note_room_closed();
             room_end_say(g_net == 1                ? "Nobody joined for 30 minutes, so the room closed."
                          : g_ended == 9            ? "Your game differs from the host's, so you can't play together."
                          : g_have_host_note || heard_any ? "Lost the connection to the host."
@@ -1595,6 +1638,7 @@ static uint64_t digest_sum(const DigestRecord* r) {
 static void net_send(int to, const NetHead* h, const void* body, size_t len) {
     char pkt[2048];  // the biggest: a FRAME/INPUT batch (~1.3 KB) or a GameSet (~1.3 KB)
     if (len > sizeof pkt - sizeof *h) return;
+    if (g_test_deaf) return;  // (tests, MP3NET_TEST_DEAF: no way through in either direction)
     memcpy(pkt, h, sizeof *h);
     memcpy(pkt + sizeof *h, body, len);
     sendto(g_sock, pkt, (int)(sizeof *h + len), 0, (struct sockaddr*)&g_peer[to], sizeof g_peer[to]);

@@ -189,8 +189,8 @@ try:
     ok &= wait_for(lambda: os.path.exists(invite), 60, 'host made its invite code')
     code = open(invite).read().strip()
     log('host launcher says:', launcher_status(H).replace('\n', ' / '))
-    ok &= len(code) == 23
-    log('invite code is short:', len(code) == 23, code)
+    ok &= len(code) == 14
+    log('invite code is short:', len(code) == 14, code)
     shot(H, 'host')
     start(G, ['--join', code, '--name', 'Luigi', '--ready'], {'MP3NET_AUTO_ACCEPT': '1'})
     shot(G, 'guest')

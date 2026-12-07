@@ -280,3 +280,39 @@ today. The approved plan "room inside the game window" therefore needs a change;
   messages, screenshots in D:\Projects\mp3-online-test\room-shots); launcher test switches `--name`, `--ready`,
   `--host N` (with --start: Start match once N are in). Test games are muted (`MP3ONLINE_TEST_MUTE=1`) and ignore the
   user's controller (`SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=0`).
+
+## 8. Step 2 built: room codes, connecting, failure messages (2026-12-07; launcher 0.5.0, netplay mod 0.5.0)
+
+- **Room codes are 12 characters in 3 groups of 4** (e.g. `K7PM-4XQ2-HT9C`), from `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`
+  (no 0, O, 1 or I). 56 random bits (the room's secret) + a 4-bit check: about 94% of single typos are refused by the
+  launcher at once; the rest find no room. Lower case, spaces and missing dashes are fine. Shared code:
+  `native/mp3_netplay/roomcode.h` (DLL + launcher). The old 20-character codes are recognised only to say "another
+  version". Long manual codes (Manual codes) are unchanged.
+- **Connection method:** as chosen in step 0: the room code -> the ntfy mailbox -> UPnP forward if the router allows
+  it, else hole punching; manual codes as the fallback. No relay.
+- **Notes carry a format version** (2 now; the host's note ends with its netplay version), so another version is
+  named instead of a silent wait. A host that closes its room (or whose room closes after 30 min) posts a CLOSED
+  note (waits up to 3 s for it before the game closes).
+- **A player gives up in about 25 s, not 3 min**, with one sentence in the launcher (details stay in the log):
+
+| What happened | When | What the player sees |
+|---|---|---|
+| Code with a typo | at once (launcher) | That room code has a typo: check it with your host (codes never have 0, O, 1 or I). |
+| Old 20-character code | at once | That code is from an older version of Mario Party 3 Online. Your host needs the same version as you (0.5.0): ask them to update. |
+| Not a code / empty | at once | That isn't a room code. Paste the whole code your host sent, like K7PM-4XQ2-HT9C. / Paste the room code from your host first ... |
+| No such room | 25 s | Couldn't find that room. Check the code with your host, and that their room is still open. |
+| Room closed | ~5 s | That room has closed. Ask your host for a new code. |
+| Host's game gone without closing | 25 s | The host's room isn't answering: it may have closed. Ask your host for a new code. |
+| Room service (ntfy.sh) unreachable | 15 s | Can't reach the room service (ntfy.sh). Check your internet and try again. If your internet works, ask your host for a manual code ... |
+| Found the room, no connection | 25 s after getting a number | Found the room, but your network and the host's can't connect to each other. Try again; if it keeps failing, one of you try another internet connection (not a phone hotspot or school or work Wi-Fi), or ask the host to turn on UPnP in their router. |
+| Different version | ~5 s | The host has a different version of Mario Party 3 Online (X; yours is Y). Both of you need the same version: update the older one. |
+| Room full | ~5 s | That room is full (4 players). Ask your host whether someone can leave. |
+| Game crashed before the match | when it closes | The game closed unexpectedly before the match started. Try again; if it keeps happening, send us the logs ... |
+
+  The host's room adds, for a minute: "Someone found your room but couldn't connect ..." / "Someone with another
+  version ... tried to join"; and "Friends can't join right now: this PC can't reach the room service" while the
+  mailbox is down and nobody is in.
+- **Test switches** (np_room_test only): `MP3NET_TEST_VIA=ip:port` (player reaches the host only through that address:
+  the chaos relay), `MP3NET_TEST_DEAF=1` (nothing to or from the host), `MP3NET_TEST_NOTE_VER=n` (host).
+- **Tests:** `tools/np_room_test.py ... --round 3` (every failure above, launcher screenshots `fail-*.png`),
+  `--round 4` (match through the chaos relay, bad_wifi + a 3 s cut), `--round 5` (the "hell" profile).

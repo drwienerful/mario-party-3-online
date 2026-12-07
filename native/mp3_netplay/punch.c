@@ -27,16 +27,26 @@
 // punches to the host's addresses once it has its number. The long invite and reply codes still work (the host's
 // window shows the long one under "Manual codes"), for when the mailbox can't be reached.
 //
-// Codes: bytes in Crockford base 32 (no I, L, O, U; those typed by mistake are read as 1, 1, 0, V), in groups of 5
-// with dashes; the last byte is a check, so a mistyped code is caught. Nothing from the game is in them.
+// Long codes: bytes in Crockford base 32 (no I, L, O, U; those typed by mistake are read as 1, 1, 0, V), in groups of
+// 5 with dashes; the last byte is a check, so a mistyped code is caught. Nothing from the game is in them. The short
+// room code (12 characters, no 0/O/1/I) is in roomcode.h.
+//
+// Step 2 of the UI milestone (netplay 0.5.0): notes carry a format version (NOTE_VER; a HOST note ends with the
+// host's netplay version, so a player with another version is told which); a host closing its room posts a CLOSED
+// note; a player gives up with one plain sentence instead of waiting minutes (room mode: netplay.c, "the room,
+// player"). Test switches: MP3NET_TEST_VIA=ip:port (player: reach the host only through that address, e.g. the chaos
+// relay), MP3NET_TEST_DEAF=1 (player: nothing to or from the host: "can't connect"), MP3NET_TEST_NOTE_VER=n (host).
+#include "roomcode.h"
+#define NETPLAY_VERSION "0.5.0"  // (mods/netplay/mod.toml; shown to a player whose version differs)
 #define PK_PUNCH 10
 static HWND g_game_win;  // netplay.c's "waiting" box finds the game window; the codes window sits on it too
 static BOOL CALLBACK find_game_window(HWND w, LPARAM lp);
 #define CODE_INVITE 0xA1
 #define CODE_REPLY  0xB1
 #define CODE_MAX_LAN 3
-#define CODE_SHORT  0xC1
-#define SECRET_N 10
+#define SECRET_N RC_SECRET  // (roomcode.h: 12-character room codes since step 2 of the UI milestone)
+#define NOTE_VER 2       // the notes' format: 1 = netplay 0.3.0/0.4.0; 2 = 0.5.0 (HOST notes end with the mod's version)
+#define NOTE_CLOSED 'X'  // host: the room closed (a player who finds it is told at once)
 #define NOTE_HOST 'H'
 #define NOTE_JOIN 'J'
 #define NOTE_SEAT 'A'
@@ -75,6 +85,14 @@ static uint8_t g_seat_gid[MAX_SEATS][8];
 static int g_seat_taken[MAX_SEATS];
 static DWORD g_seat_note_at[MAX_SEATS];
 static int rm_is_kicked(const uint8_t* gid);  // (room.c) host: a player removed from the room
+static char g_host_ver[16];           // player: the host's netplay version, when its notes are another format ("" = same)
+static int g_room_closed;             // player: the host's CLOSED note came
+static DWORD g_join_first_at;         // player: our first JOIN note
+static DWORD g_seat_given_at;         // player: when the host gave us a number
+static int g_mb_ever;                 // the mailbox answered at least once
+static DWORD g_other_ver_at;          // host: a JOIN note of another format came (the room says so for a while)
+static struct sockaddr_in g_test_via; // player (tests): the only address the host is reached through
+static int g_test_deaf;               // player (tests): drop everything from the host
 static int g_rm_removed;                      // player: the host removed us from the room
 
 // ---- codes ----
@@ -221,19 +239,13 @@ static struct sockaddr_in ep_addr(uint32_t ip, uint16_t port) {
 static DWORD g_upnp_t0;
 static int g_upnp_used;  // 1 = the forward is in our code (players reach us straight)
 
-static void make_short(char* out, size_t cap) {
-    uint8_t b[16];
-    b[0] = CODE_SHORT;
-    memcpy(b + 1, g_secret, SECRET_N);
-    b[1 + SECRET_N] = code_check(b, 1 + SECRET_N);
-    code_enc(b, 2 + SECRET_N, out, cap);
+static void make_short(char* out, size_t cap) {  // the room code (roomcode.h)
+    char c[16];
+    rc_make(g_secret, c);
+    snprintf(out, cap, "%s", c);
 }
-static int read_short(const char* s, uint8_t* secret) {  // 1 = a short invite code
-    uint8_t b[64];
-    int n = code_dec(s, b, sizeof b);
-    if (n != 2 + SECRET_N || b[0] != CODE_SHORT || code_check(b, n - 1) != b[n - 1]) return 0;
-    memcpy(secret, b + 1, SECRET_N);
-    return 1;
+static int read_short(const char* s, uint8_t* secret) {  // 1 = a room code
+    return rc_read(s, secret) == RC_OK;
 }
 static uint64_t secret_key(void) {  // the match key (in every game packet), from the secret
     uint8_t buf[32], h[32];
@@ -244,11 +256,18 @@ static uint64_t secret_key(void) {  // the match key (in every game packet), fro
     memcpy(&k, h, 8);
     return k;
 }
-static void note_post(uint8_t type, const uint8_t* body, int n) {
+static int g_note_ver = NOTE_VER;  // (MP3NET_TEST_NOTE_VER: pretend to be another version, tests)
+static void note_post_ex(uint8_t type, const uint8_t* body, int n, DWORD wait_ms) {
     uint8_t b[MB_NOTE_MAX];
-    b[0] = 'M', b[1] = '3', b[2] = 1, b[3] = type;
+    b[0] = 'M', b[1] = '3', b[2] = (uint8_t)g_note_ver, b[3] = type;
     memcpy(b + 4, body, (size_t)n);
-    mb_post(b, 4 + n);
+    mb_post_ex(b, 4 + n, wait_ms);
+}
+static void note_post(uint8_t type, const uint8_t* body, int n) { note_post_ex(type, body, n, 0); }
+// Host: the room is closing (the game closes next): tell players who come later, waiting at most 3 s for the post.
+static void note_room_closed(void) {
+    uint8_t z = 0;
+    if (g_short && g_net == 1 && g_mb_on) note_post_ex(NOTE_CLOSED, &z, 1, 3000);
 }
 // The log was opened under the number the player started with; the host gave another: rename it.
 static void report_reseat(int old) {
@@ -620,8 +639,21 @@ static int punch_guest_setup(const char* join) {
 }
 // Start of the handshake (the socket is bound): our addresses, and ask a STUN server for the internet one.
 static void punch_start(void) {
+    char tv[64];
     cw_lock_init();
     if (!g_codes) return;
+    if (GetEnvironmentVariableA("MP3NET_TEST_NOTE_VER", tv, sizeof tv) && atoi(tv) > 0) g_note_ver = atoi(tv);
+    if (g_net == 2 && GetEnvironmentVariableA("MP3NET_TEST_DEAF", tv, sizeof tv) && atoi(tv)) {
+        g_test_deaf = 1;
+        say("network: MP3NET_TEST_DEAF: nothing goes to or comes from the host (test)\n");
+    }
+    if (g_net == 2 && GetEnvironmentVariableA("MP3NET_TEST_VIA", tv, sizeof tv) && strchr(tv, ':')) {
+        uint32_t ip = 0;
+        *strchr(tv, ':') = 0;
+        inet_pton(AF_INET, tv, &ip);
+        g_test_via = ep_addr(ip, htons((u_short)atoi(tv + strlen(tv) + 1)));
+        say("network: MP3NET_TEST_VIA: the host only through %s:%u (test)\n", tv, ntohs(g_test_via.sin_port));
+    }
     find_lan();
     stun_begin();
     if (g_net == 1) {  // the router forward (own thread); its details kept in saves\mp3_netplay for a later cleanup
@@ -657,10 +689,9 @@ static void punch_stop(void) {
 static const char* punch_guest_status(void) {
     if (g_mb_full) return "The host's game is full (all player numbers are taken).";
     if (!g_mb_connected && g_mb_failures >= 3)
-        return "Can't reach the mailbox (check your internet). If it keeps failing, ask the host for the manual "
-               "codes (Manual codes in their codes window).";
-    if (!g_have_host_note) return "Joining the host's game: looking for it ...";
-    return "Joining the host's game: waiting for a player number from the host ...";
+        return "Joining: can't reach the room service (ntfy.sh) yet. Check your internet ...";
+    if (!g_have_host_note) return "Joining: looking for the room ...";
+    return "Joining: waiting for the host's game to let you in ...";
 }
 
 // A packet that isn't a normal game packet (STUN), or a PK_PUNCH: handled here. 1 = done with it.
@@ -671,6 +702,9 @@ static int punch_packet(const char* pkt, int n, const struct sockaddr_in* from) 
     if (n < (int)sizeof h) return 1;
     memcpy(&h, pkt, sizeof h);
     if (h.magic != NET_MAGIC || h.key_lo != (uint32_t)g_key || h.key_hi != (uint32_t)(g_key >> 32)) return 0;
+    if (g_net == 2 && (g_test_deaf || (g_test_via.sin_port && (from->sin_addr.s_addr != g_test_via.sin_addr.s_addr ||
+                                                                from->sin_port != g_test_via.sin_port))))
+        return 1;  // (tests: not from the host's only address, or nothing from the host at all)
     if (g_net == 2 && !g_peer_locked) {  // the first host address that answers is the one to use
         char t[32];
         Ep e = {from->sin_addr.s_addr, from->sin_port};
@@ -691,7 +725,7 @@ static int punch_packet(const char* pkt, int n, const struct sockaddr_in* from) 
 static void punch_send(uint32_t ip, uint16_t port, uint32_t seat) {
     NetHead h;
     struct sockaddr_in a = ep_addr(ip, port);
-    if (!ip || !port) return;
+    if (!ip || !port || g_test_deaf) return;
     head_init(&h, PK_PUNCH, seat);
     sendto(g_sock, (const char*)&h, sizeof h, 0, (struct sockaddr*)&a, sizeof a);
 }
@@ -762,12 +796,19 @@ static void punch_tick(DWORD now, const uint32_t* got) {
         if (!g_note_at || now - g_note_at >= 60000) {  // our HOST note (again now and then: a lost post)
             body[0] = (uint8_t)g_seats;
             n = 1 + eps_put(body + 1, &g_me);
+            memcpy(body + n, NETPLAY_VERSION, strlen(NETPLAY_VERSION));  // (format 2: the version ends the note)
+            n += (int)strlen(NETPLAY_VERSION);
             note_post(NOTE_HOST, body, n);
             g_note_at = now;
         }
         while ((n = mb_take(b)) > 0) {
             Eps e;
             int s = -1;
+            if (n >= 4 && b[0] == 'M' && b[1] == '3' && b[3] == NOTE_JOIN && b[2] != NOTE_VER) {
+                if (!g_other_ver_at) say("network: a player with another netplay version (notes format %u) tried to join\n", b[2]);
+                g_other_ver_at = now;
+                continue;
+            }
             if (n < 13 || b[0] != 'M' || b[1] != '3' || b[3] != NOTE_JOIN || eps_get(b + 13, n - 13, &e) < 0) continue;
             if (rm_is_kicked(b + 4)) {  // removed from the room: it can't take a number again
                 memcpy(body, b + 4, 8);
@@ -800,18 +841,43 @@ static void punch_tick(DWORD now, const uint32_t* got) {
     if (g_short && g_net == 2) {  // ---- mailbox, player ----
         uint8_t b[MB_NOTE_MAX], body[64];
         int n;
-        if (g_stun_done && g_seat_given < 0 && !g_mb_full && (!g_note_at || now - g_note_at >= 8000)) {
+        if (g_stun_done && g_seat_given < 0 && !g_mb_full && !g_host_ver[0] && (!g_note_at || now - g_note_at >= 8000)) {
             memcpy(body, g_gid, 8);
             body[8] = (uint8_t)g_want_seat;
             n = 9 + eps_put(body + 9, &g_me);
             note_post(NOTE_JOIN, body, n);
             g_note_at = now;
+            if (!g_join_first_at) g_join_first_at = now;
         }
         while ((n = mb_take(b)) > 0) {
             if (n < 4 || b[0] != 'M' || b[1] != '3') continue;
+            if (b[2] != NOTE_VER) {  // the host's game is another version: say which (format 2+: it is in the HOST note)
+                if (!g_host_ver[0]) {
+                    Eps e;
+                    int k = b[3] == NOTE_HOST && n >= 5 && b[2] >= 2 ? eps_get(b + 5, n - 5, &e) : -1;
+                    if (k >= 0 && n - 5 - k > 0 && n - 5 - k < (int)sizeof g_host_ver)
+                        memcpy(g_host_ver, b + 5 + k, (size_t)(n - 5 - k));
+                    else
+                        snprintf(g_host_ver, sizeof g_host_ver, "?");
+                    say("network: the host's notes are format %u (ours %u): netplay %s, ours %s\n", b[2], NOTE_VER,
+                        g_host_ver, NETPLAY_VERSION);
+                }
+                continue;
+            }
+            if (b[3] == NOTE_CLOSED) {
+                if (!g_room_closed) say("network: the host's note: the room closed\n");
+                g_room_closed = 1;
+                continue;
+            }
             if (b[3] == NOTE_HOST && n >= 5 && !g_have_host_note) {
                 Eps e;
                 if (eps_get(b + 5, n - 5, &e) < 0 || b[4] < 2 || b[4] > MAX_SEATS) continue;
+                if (g_test_via.sin_port) {  // (tests: the host only through this address)
+                    memset(&e, 0, sizeof e);
+                    e.pub.ip = g_test_via.sin_addr.s_addr;
+                    e.pub.port = g_test_via.sin_port;
+                    g_peer_locked = 0;
+                }
                 g_host_eps = e;
                 g_seats = b[4];
                 // (not when the host already answered from an address: e.g. a restart, where the host's punches
@@ -846,6 +912,7 @@ static void punch_tick(DWORD now, const uint32_t* got) {
                     continue;
                 }
                 g_seat_given = b[12];
+                g_seat_given_at = now;
             }
         }
         if (!g_seat_ready && g_have_host_note && g_seat_given >= 1 && g_seat_given < g_seats) {

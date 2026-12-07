@@ -138,6 +138,7 @@ static DWORD WINAPI mb_read_thread(LPVOID arg) {
                                 &code, &len, WINHTTP_NO_HEADER_INDEX) &&
             code == 200) {
             InterlockedExchange(&g_mb_connected, 1);
+            g_mb_ever = 1;
             for (;;) {  // one JSON object per line
                 char buf[1024];
                 DWORD avail = 0;
@@ -219,14 +220,18 @@ static int mb_start(const uint8_t* secret, int n) {
     return 1;
 }
 
-static void mb_post(const void* plain, int n) {  // sealed and sent in the background
+// Sealed and sent in the background. wait_ms > 0: wait up to that long for it to be sent (a game about to close).
+static void mb_post_ex(const void* plain, int n, DWORD wait_ms) {
     uint8_t sealed[MB_NOTE_MAX + 64];
     char* body;
+    HANDLE t;
     int m;
     if (!g_mb_on || n > MB_NOTE_MAX || (m = mb_seal((const uint8_t*)plain, n, sealed, sizeof sealed)) < 0) return;
     if (!(body = malloc((size_t)m * 2 + 8))) return;
     b64u_enc(sealed, m, body, m * 2 + 8);
-    CloseHandle(CreateThread(NULL, 0, mb_post_thread, body, 0, NULL));
+    if (!(t = CreateThread(NULL, 0, mb_post_thread, body, 0, NULL))) return;
+    if (wait_ms) WaitForSingleObject(t, wait_ms);
+    CloseHandle(t);
 }
 
 static int mb_take(uint8_t* out) {  // the next note that came (its length), or 0

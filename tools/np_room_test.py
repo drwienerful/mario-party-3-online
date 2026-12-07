@@ -6,14 +6,18 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            Start match: 2 players play for a while (the host's checker must find no difference)
   round 2: a player lacks a mod the host has: the room asks, Yes, the player's game closes, the launcher puts the mod
            in place and joins the same room again by itself, Ready, Start match
+  round 3 (step 2): every way joining can fail, and the one sentence each shows: a typo, an old code, a room that
+           never existed, a closed room, a host the player can't reach, another version, no room service
+  round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
+           difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2]"""
-import ctypes, glob, os, shutil, subprocess, sys, time, struct, zlib
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5]   (default 1 and 2)"""
+import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
 TOOLS, EXE = sys.argv[1], sys.argv[2]
-ROUNDS = [int(sys.argv[sys.argv.index('--round') + 1])] if '--round' in sys.argv else [1, 2]
+ROUNDS = [int(sys.argv[i + 1]) for i, a in enumerate(sys.argv) if a == '--round'] or [1, 2]  # (--round may repeat)
 sys.path.insert(0, TOOLS)
 import watch  # our own tool: to_side_monitor
 
@@ -27,6 +31,28 @@ MB_PORT, IGD_PORT, ZIP_PORT = 8890, 19400, 8891
 GAME_ZIPS, GAME_ZIP = r'D:\Projects\mp3-recomp-releases\v0.2.59-dl', 'MarioParty3Recompiled-v0.2.59-windows-x64.zip'
 ROUTER = os.path.join(ROOT, 'router.json')
 ID_START, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_LEAVE, ID_ROOM_READY = 15, 42, 43, 44, 45
+CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'  # (MIT; used where it is)
+HOST_PORT = 27016  # the launcher's host port (launcher.c PORT)
+RC_ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
+
+
+def room_code(secret):  # native/mp3_netplay/roomcode.h rc_make, for codes of rooms that don't exist
+    h = 2166136261
+    for b in secret:
+        h = ((h ^ b) * 16777619) & 0xffffffff
+    h ^= h >> 16
+    h ^= h >> 8
+    v = int.from_bytes(secret, 'big') << 4 | ((h ^ (h >> 4)) & 15)
+    c = ''.join(RC_ALPHA[(v >> (5 * (11 - i))) & 31] for i in range(12))
+    return c[:4] + '-' + c[4:8] + '-' + c[8:]
+
+
+def rc_valid(code):  # roomcode.h rc_read == RC_OK
+    c = code.replace('-', '')
+    v = 0
+    for ch in c:
+        v = v << 5 | RC_ALPHA.index(ch)
+    return room_code((v >> 4).to_bytes(7, 'big')) == code
 u32 = ctypes.windll.user32
 u32.SetProcessDPIAware()
 
@@ -122,12 +148,13 @@ def pick_row(folder, seat):  # host: click a player's row in the list
     u32.PostMessageW(lst, 0x0201, 1, (y << 16) | 40)  # WM_LBUTTONDOWN
 
 
-def start(folder, args, env=None):
+def start(folder, args, env=None, game=True):
     e = dict(os.environ, MP3_EXTRA='--boot --window 640x480', MP3NET_GIVE_UP='60', MP3NET_FAKE_PAD='1',
              MP3NET_CODE_DIR=CODES, MP3NET_MAILBOX='http://127.0.0.1:%d' % MB_PORT,
              MP3NET_UPNP_SSDP='127.0.0.1:%d' % IGD_PORT,
              MP3ONLINE_GAME_URL='http://127.0.0.1:%d/%s' % (ZIP_PORT, GAME_ZIP),
-             MP3ONLINE_TEST_MUTE='1', SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS='0', **(env or {}))
+             MP3ONLINE_TEST_MUTE='1', SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS='0')
+    e.update(env or {})  # (a case's own settings win)
     for k in ('MP3NET_HOST', 'MP3NET_JOIN', 'MP3NET_KEY', 'MP3NET_SEATS', 'MP3NET_ROOM', 'MP3NET_NAME'):
         e.pop(k, None)
     subprocess.Popen([os.path.join(folder, os.path.basename(EXE)), '--game', GAME, '--yes', '--start'] + args, env=e)
@@ -136,6 +163,9 @@ def start(folder, args, env=None):
         if launcher_win(folder):
             watch.to_side_monitor(launcher_win(folder))
             break
+    if not game:  # (the launcher refuses the code: no game)
+        time.sleep(3)
+        return game_pids(folder)
     for _ in range(240):
         p = game_pids(folder)
         if p:
@@ -226,7 +256,8 @@ try:
         clear_invite()
         start(H, ['--host', '0', '--name', NAMES[0]])
         good, code = fresh_invite()
-        ok &= good and len(code) == 23
+        ok &= good and len(code) == 14
+        log('room code:', code)
         time.sleep(1)
         shot(H, '1-host-empty-room')
         for d, nm in ((P2, NAMES[1]), (P3, NAMES[2]), (P4, NAMES[3])):
@@ -291,6 +322,106 @@ try:
         log('host DIFFERENT lines:', diffs)
         ok &= diffs == 0
         shot(H, '11-host-playing-after-mods')
+    if 3 in ROUNDS:
+        log('--- round 3: joining fails: one plain sentence each')
+
+        def fails(name, args, expect, secs, env=None, game=True):
+            global ok
+            log('case:', name)
+            t = time.time()
+            start(P2, ['--name', NAMES[1]] + args, env, game)
+            good = wait_for(lambda: expect in texts(P2) and not game_pids(P2), secs, name)
+            said = [x for x in texts(P2).split(' | ') if expect in x] or [x for x in texts(P2).split(' | ') if len(x) > 40]
+            log('  launcher says (%.0f s):' % (time.time() - t), said[-1] if said else texts(P2)[:300])
+            ok &= good
+            shot(P2, 'fail-' + name)
+            for p in game_pids(P2) + pids_of(os.path.join(P2, os.path.basename(EXE))):
+                subprocess.run(['taskkill', '/PID', str(p), '/F'], capture_output=True)
+            time.sleep(2)
+
+        good_code = room_code(random.randbytes(7))
+        typo = next(t for t in (good_code[:-1] + ch for ch in RC_ALPHA) if not rc_valid(t))  # one letter wrong
+        fails('typo', ['--join', typo], 'has a typo', 15, game=False)
+        fails('old-code', ['--join', 'R5ACH-R87RX-3EC1Z-YRYB0'], 'older version', 15, game=False)
+        fails('no-such-room', ['--join', room_code(random.randbytes(7))], "Couldn't find that room", 60)
+        fails('no-room-service', ['--join', room_code(random.randbytes(7))], "Can't reach the room service", 60,
+              {'MP3NET_MAILBOX': 'http://127.0.0.1:9'})
+        # a closed room
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        press(H, ID_ROOM_LEAVE)
+        ok &= wait_for(lambda: not game_pids(H), 20, 'host closed the room')
+        fails('closed-room', ['--join', code], 'That room has closed', 60)
+        # a host the player can't reach (the player drops everything from the host)
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        fails('cant-connect', ['--join', code], "can't connect to each other", 60, {'MP3NET_TEST_DEAF': '1'})
+        ok &= wait_for(lambda: "couldn't connect" in texts(H), 40, "host's room: someone couldn't connect")
+        shot(H, 'fail-host-sees-cant-connect')
+        kill_all()
+        time.sleep(2)
+        # another version (the host's notes in the old format)
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]], {'MP3NET_TEST_NOTE_VER': '1'})
+        good, code = fresh_invite()
+        ok &= good
+        fails('other-version', ['--join', code], 'different version', 60)
+        kill_all()
+        time.sleep(2)
+        # the host can't reach the room service
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]], {'MP3NET_MAILBOX': 'http://127.0.0.1:9'})
+        ok &= wait_for(lambda: "can't join right now" in texts(H), 60, "host's room: friends can't join right now")
+        shot(H, 'fail-host-no-room-service')
+        kill_all()
+        time.sleep(2)
+    for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
+        if rnd not in ROUNDS:
+            continue
+        log('--- round %d: a match through the chaos relay (%s)' % (rnd, profile))
+        info = os.path.join(ROOT, 'chaos-%d.json' % rnd)
+        relay = subprocess.Popen([sys.executable, '-I', CHAOS, 'relay', '--target', '127.0.0.1:%d' % HOST_PORT,
+                                  '--profile', profile, '--info-file', info,
+                                  '--log', os.path.join(ROOT, 'chaos-%d.jsonl' % rnd)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        helpers.append(relay)
+        wait_for(lambda: os.path.exists(info), 20, 'chaos relay up')
+        ci = json.load(open(info))
+        starts_before = logs(H).count('pressed Start match')
+        diffs_before = logs(H).count('DIFFERENT')
+        clear_invite()
+        start(H, ['--host', '2', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        t = time.time()
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'], {'MP3NET_TEST_VIA': '127.0.0.1:%d' % ci['listen']})
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 120, 'joined and started through ' + profile)
+        log('  joining took %.0f s' % (time.time() - t))
+        shot(H, 'chaos-%s-host' % profile)
+        if rnd == 4:
+            time.sleep(25)
+            log('  cutting the connection for 3 s')
+            subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(ci['rpc']), 'disconnect',
+                            '{"duration_ms": 3000}'], capture_output=True)
+            time.sleep(25)
+        else:
+            time.sleep(40)
+        r = subprocess.run([sys.executable, '-I', CHAOS, 'call', '--rpc-port', str(ci['rpc']), 'stats'],
+                           capture_output=True, text=True)
+        log('  relay stats:', ' '.join(r.stdout.split())[:400])
+        frames = [l for l in logs(H).splitlines() if 'fingerprints compared' in l]
+        diffs = logs(H).count('DIFFERENT') - diffs_before
+        alive = bool(game_pids(H)) and bool(game_pids(P2))
+        log('  host:', frames[-1].strip() if frames else 'no compare line', '| new DIFFERENT lines:', diffs,
+            '| both games still running:', alive)
+        ok &= diffs == 0 and bool(frames) and alive
+        kill_all()
+        relay.kill()
+        time.sleep(3)
 finally:
     kill_all()
     for p in helpers:

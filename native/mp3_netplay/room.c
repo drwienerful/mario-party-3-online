@@ -14,6 +14,8 @@
 #define ROOM_RESTART_MS 120000    // ... unless it said it is restarting with our mods
 #define ROOM_JOINING_MS 30000     // a player number given through the mailbox, but no HELLO this long: gone
 #define ROOM_IDLE_MS (30 * 60000) // host: nobody in the room for 30 min: close it (never wait forever)
+#define ROOM_FIND_MS 25000        // player: the mailbox works but the room's note (or the host's answer) isn't there: gone
+#define ROOM_REACH_MS 25000       // player: given a number, but nothing from the host's game this long: can't connect
 
 typedef struct {
     char name[48];  // UTF-8
@@ -33,6 +35,7 @@ static int g_rm_playing;                  // the match started: pop_say shows th
 static char g_rm_name[MAX_SEATS][48];     // host: every player's name (UTF-8); [our seat] = ours
 static uint32_t g_rm_ready[MAX_SEATS];    // host: each player's Ready
 static DWORD g_rm_heard[MAX_SEATS];       // host: when each seat was last heard from (or given out)
+static DWORD g_rm_hello_t[MAX_SEATS];     // host: the send time (HELLO.ack_a) of the newest HELLO read from each seat
 static RoomWire g_rm_wire;                // player: the room as the host last sent it
 static int g_rm_have_wire;
 static uint8_t g_rm_kicked[8][8];         // host: mailbox ids of players removed from the room

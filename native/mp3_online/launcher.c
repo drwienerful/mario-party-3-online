@@ -65,6 +65,7 @@ static int is_host(void);
 static void show_player_row(void);
 static wchar_t g_status_text[1024];
 #include "../mp3_netplay/room_shared.h"
+#include "../mp3_netplay/roomcode.h"
 // the room page (room_ui.c, included further down)
 static RoomShm* g_room;
 static RoomShm g_rs;
@@ -518,11 +519,13 @@ static void show_where(void) {
     SetWindowTextW(g_where, t);
 }
 
-// The invite code as typed: spaces and line breaks dropped. 1 = a short invite code (Phase 5: 4 groups of 5), 2 = a
-// long manual one (Phase 4, with addresses), 0 = neither.
+// The code as typed or pasted. 1 = a room code (written back as XXXX-XXXX-XXXX), 2 = a long manual invite code (spaces
+// and line breaks dropped), 0 = not a code, -1 = a room code with a typo, -2 = a room code from launcher 0.3.0/0.4.0.
 static int clean_code(wchar_t* code) {
     wchar_t* o = code;
-    int dashes = 0, n = 0;
+    char a[256];
+    uint8_t secret[RC_SECRET];
+    int dashes = 0, n = 0, r;
     for (wchar_t* c = code; *c; c++) {
         if (*c == L' ' || *c == L'\t' || *c == L'\r' || *c == L'\n') continue;
         if (*c == L'-') dashes++;
@@ -531,7 +534,16 @@ static int clean_code(wchar_t* code) {
         n++;
     }
     *o = 0;
-    return n == 23 && dashes == 3 ? 1 : dashes >= 4 && n >= 25 ? 2 : 0;
+    if (dashes >= 4 && n >= 25) return 2;
+    for (n = 0; code[n] && n < 255; n++) a[n] = (char)code[n];
+    a[n] = 0;
+    r = rc_read(a, secret);
+    if (r == RC_OK) {
+        char c[16];
+        rc_make(secret, c);
+        swprintf(code, 16, L"%hs", c);
+    }
+    return r == RC_OK ? 1 : r;
 }
 
 // The player-number box: only for a long manual code.
@@ -568,8 +580,13 @@ static void do_start(void) {
     }
     GetWindowTextW(g_code, code, 256);
     kind = clean_code(code);
-    if (!host && !kind) {
-        status(L"Paste the host's invite code first: the whole code, like R5ACH-R87RX-3EC1Z-YRYB0.");
+    if (!host && kind <= 0) {
+        status(kind == RC_TYPO ? L"That room code has a typo: check it with your host (codes never have 0, O, 1 or I)."
+               : kind == RC_OLD ? L"That code is from an older version of Mario Party 3 Online. Your host needs the "
+                                  L"same version as you (%hs): ask them to update."
+               : code[0]        ? L"That isn't a room code. Paste the whole code your host sent, like K7PM-4XQ2-HT9C."
+                                : L"Paste the room code from your host first, like K7PM-4XQ2-HT9C.",
+               LAUNCHER_VERSION);
         SetFocus(g_code);
         return;
     }
@@ -631,10 +648,12 @@ static DWORD WINAPI unforward_thread(void* arg) {
     return 0;
 }
 
+static DWORD g_game_exit;  // the game's exit code (0 = closed itself or normally; else a crash)
 static void game_ended(void) {
     int online = g_game_online, phase = -1;
     wchar_t why[400] = L"";
     if (online) CloseHandle(CreateThread(NULL, 0, unforward_thread, NULL, 0, NULL));
+    if (!GetExitCodeProcess(g_game, &g_game_exit)) g_game_exit = 0;
     CloseHandle(g_game);
     g_game = NULL;
     if (online && room_read()) {
@@ -659,6 +678,9 @@ static void game_ended(void) {
     if (online) room_show(0);
     if (online && phase == RP_ENDED && why[0]) {
         status(L"%ls", why);
+    } else if (online && phase >= 0 && phase < RP_PLAYING && g_game_exit != 0) {
+        status(L"The game closed unexpectedly before the match started. Try again; if it keeps happening, send us the "
+               L"logs (Open logs folder, the newest folder).");
     } else if (online && phase >= 0 && phase < RP_PLAYING) {
         status(L"The game closed before the match started.");
     } else if (install_pending()) {
@@ -837,7 +859,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             {
                 wchar_t c[256];
                 GetWindowTextW(g_code, c, 256);
-                if (clean_code(c)) SetWindowTextW(g_code, c);
+                if (clean_code(c) > 0) SetWindowTextW(g_code, c);
             }
             return 0;
         case ID_UPDATE:
