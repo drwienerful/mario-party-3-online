@@ -75,6 +75,10 @@ the Phase 4 way (long invite code with addresses, reply codes). Direct connect w
   (tools/np_launcher_test.py: short code, automatic number, pretend router, mod download + restart, forward
   removed): all ok. The player Read me and the GitHub README (not published yet) describe the one-code way and
   say plainly that ntfy.sh is used.
+- 2026-12-06: **a 4-player online game** (about 2 hours 20 minutes, on the GitHub 0.1.0) stayed identical in all
+  game data on every PC from start to end. The host's large "different" count came from one number only: how many
+  controllers each PC had plugged in when the game started (the host 2, the players 1), which the character select
+  looks at. Fixed: online, every PC now counts one controller per player. The 0.2.0 zip was remade with the fix.
 
 ## Steps (check in after each)
 

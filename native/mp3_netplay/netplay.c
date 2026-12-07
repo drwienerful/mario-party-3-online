@@ -79,6 +79,11 @@ EXPORT uint32_t recomp_api_version = 1;
 #define A_VI        0x800D2094u
 #define A_RND_SEED  0x80097650u
 #define A_OMOVL     0x800CE200u
+// gNumOfControllers (s16 at 0x800D1FA2: the low half of the word at 0x800D1FA0): how many controllers the game found
+// plugged in at boot. Each PC finds its own (2026-12-06 4-player test: host 2, players 1), and the character select
+// compares it with how many have picked; online every player has a controller, so all PCs set it to the number of
+// players (every frame, before the fingerprint).
+#define A_NUM_CONTROLLERS_WORD 0x800D1FA0u
 #define A_GWPLAYER  0x800D1108u
 #define A_GWSYSTEM  0x800CD058u
 #define A_GWCOMMON  0x800CC0C8u
@@ -1773,6 +1778,16 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         pads_in[PAD_ERR(0)] = 0;
     }
     if (g_frame == g_break_at) *(uint32_t*)(rdram + (A_RND_SEED - 0x80000000u)) ^= 0x5A5A5A5Au;
+    if (g_net || g_shared) {  // the same controller count on every PC (see A_NUM_CONTROLLERS_WORD)
+        static int said;
+        uint32_t* w = (uint32_t*)(rdram + (A_NUM_CONTROLLERS_WORD - 0x80000000u));
+        if ((*w & 0xFFFF) != (uint32_t)g_seats && !said) {  // the count the game found at boot
+            say("frame %u: the game found %u controller(s) on this PC; online every PC counts %d (one per player)\n",
+                g_frame, *w & 0xFFFF, g_seats);
+            said = 1;
+        }
+        *w = (*w & 0xFFFF0000u) | (uint32_t)(g_seats & 0xFFFF);
+    }
     DigestRecord* r = &g_rec;
     r->frame = g_frame++;
     r->vi = rd32(rdram, A_VI);
