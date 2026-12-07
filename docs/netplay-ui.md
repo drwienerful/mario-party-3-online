@@ -239,3 +239,12 @@ game, so a key is the cleaner choice.)
 4. **Leave the match.** Recommended: **F8.** Alternative: a button combo on the controller (e.g. L+R+Start held
    2 s), which can clash with minigames.
 5. **The look.** Approve or change the sketches above (wording, columns, what the host can do).
+
+## 6. Step 1 finding: the game window does not redraw while the game is held (2026-12-07)
+
+Probe (temporary, reverted): while seat 0 waited 30 s for a player who had dropped, the mod changed a recompui
+note's text every second ("PROBE held N s"). Screenshots one per second (`D:/Projects/mp3-crashes/probe-redraw`):
+the picture is frozen for the whole wait and the note never appears; it shows only once the game runs again.
+So the window is presented only when the game itself draws a new frame: recompui boxes (and the game's own
+windows) can't change while the game thread is held, which is how the room wait (`net_handshake` at frame 0) works
+today. The approved plan "room inside the game window" therefore needs a change; options went to the user.
