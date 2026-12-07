@@ -1,0 +1,455 @@
+# Netplay Lobby v2: Dolphin's netplay features (step 0, research and design, 2026-12-07)
+
+The brief: today's room only lets people join, and everything else is automatic. The host should get real control,
+like Dolphin's netplay window. A host who changes nothing must still get a working game, advanced options sit
+behind **Advanced**, and everything works with a controller as well as the mouse. **Nothing is built yet: the
+build order at the end is your choice.**
+
+Read from Dolphin's source (github.com/dolphin-emu/dolphin, commit `d15875a`, 2026-12-07): the window
+(`Source/Core/DolphinQt/NetPlay/NetPlayDialog.cpp`, `PadMappingDialog.cpp`, `GameDigestDialog.cpp`,
+`NetPlayBrowser.cpp`, `NetPlaySetupDialog.cpp`), the behaviour (`Source/Core/Core/NetPlayServer.cpp`,
+`NetPlayClient.cpp`, `NetPlayProto.h`), the in-game overlays (`Source/Core/VideoCommon/NetPlayChatUI.cpp`,
+`NetPlayGolfUI.cpp`) and the room list (`Source/Core/UICommon/NetPlayIndex.cpp`). Dolphin is GPL-2.0-or-later; where
+we borrow its ideas or code it gets credited in the source and in the README.
+
+## 1. The one big difference between Dolphin and us
+
+Both run every player's emulator in lockstep and send only controller inputs. They differ in how inputs are lined up:
+
+- **Dolphin: a queue per controller port, no frame numbers.** Every time the game reads port 2, it takes the next
+  entry from port 2's queue (waiting if it's empty). "Buffer 5" means each player keeps 5 entries of their own
+  inputs in the queue ahead of the game. The buffer can change at any moment without any agreement: to grow it, a
+  player puts extra copies of the current input in the queue; to shrink it, they skip adding some. Every PC takes
+  the same entries in the same order, so nobody needs to know *when* the change happened (`PollLocalPad`, the
+  comment "adjust the buffer either up or down").
+- **Us: one agreed packet per game frame, made by the host.** Each PC sends the host its "report" (its controllers
+  and local flags) for frame N + D. The host builds frame N's agreed packet once it has everyone's report and sends
+  it to everyone. Every PC plays frame N with exactly that packet (`netplay.c`, "Network link").
+
+Ours is stricter. Every frame is numbered, the host's packet is the only truth, and the host compares a fingerprint
+of the whole game memory every frame. That's why we catch a desync at once, while Dolphin only compares one timer
+value every 60 frames (`SendTimeBase`). It also means anything that changes how inputs flow (buffer, ports, modes)
+must take effect **from a numbered frame that travels inside the agreed packets**. Every PC then switches on the
+same frame, which is what you asked for.
+
+Our host is already the hub (a "star"): players' inputs already go through the host. That makes Host Input
+Authority and Golf Mode a smaller step for us than they were for Dolphin.
+
+## 2. Feature by feature
+
+Difficulty: **small** = about a day, **medium** = a few days, **large** = a week or more, with its own tests.
+Sync risk = the chance the change makes the PCs' games drift apart (a desync).
+
+### 1. Player list (name, ports, ping, game status, mod version; live)
+
+- **Dolphin:** a table with *Player, Game Status, Ping, Mapping, Revision* (`NetPlayDialog::UpdateGUI`). Game
+  status is OK / Wrong hash / Wrong disc number / Wrong revision / Wrong region / Not found. Mapping is a text such
+  as "1|2" (which ports the player has). Revision is their Dolphin version. It updates when players come and go,
+  and the pings every second.
+- **Us:** the launcher's room list already shows name, ping, mods (same / different / getting) and Ready, updated
+  live through the shared room block (`room_shared.h`). Add columns for **Ports** (e.g. "1, 2" or "watching"),
+  **Game** (OK / Different / Missing, with the reason on hover or on A, from the game set we already compare:
+  program, ROM, mods, options) and **Version** (the netplay version each PC sent in its join note). Make each row
+  selectable with the D-pad.
+- **Difficulty:** small. **Sync risk:** none (lobby only).
+
+### 2. Assign Controller Ports (ports to PCs, couch players, CPU, spectators)
+
+- **Dolphin:** a window with one drop-down per GameCube port: *None* or a player (`PadMappingDialog`). One player
+  can own several ports; that PC's 1st controller plays the 1st port it owns, its 2nd the 2nd, and so on
+  (`LocalPadToInGamePad`). New players get the first free port (`AssignNewUserAPad`). Anyone with no port is a
+  spectator: they still run the game, but nobody waits for their inputs because they send none. The server even
+  disconnects a player who sends inputs for a port they don't own. **Ports are locked while a game runs**
+  (`SetOptionsEnabled(!running)` disables the button).
+- **Us:** each PC's report already carries all 4 of its controller ports. Today the host uses only "seat N's
+  controller 1 = port N". Instead, the host keeps a **port map**: for each of the 4 ports, *a PC + which of that
+  PC's controllers*, or *CPU / empty*. The agreed packet is built from that map. Defaults: the host gets port 1,
+  each player who joins gets the next free port, and extra PCs become spectators.
+  - The game decides who is a computer at its character select: "how many controllers are plugged in" (we already
+    set `gNumOfControllers` on every PC) and each player's `GwPlayer.pad` (port) and `stat` (bit 1 = CPU). So
+    "CPU / empty" just means "no controller in that port" when the match starts. The game's own setup then fills
+    it with a computer player, as on a real N64.
+  - **Spectators:** today the host waits for every PC. A spectator has no port, so the host must never wait for
+    its report. It just receives the agreed packets and plays them, a little behind. If it falls far behind (the
+    host keeps 256 frames, about 8 seconds), it either catches up by waiting less (it can't run faster than real
+    time) or rejoins through "Resync" (feature 6). Its fingerprints are still checked, late. We allow at most 4
+    PCs today (`MAX_SEATS`); spectators need more connections, so I'd raise it to 8.
+- **Changing ports during a match: is it safe?**
+  - **PC to PC (e.g. hand port 3 from Sam's PC to Alex's, or to a second pad on the host's PC): safe for sync**,
+    as long as the change rides in the agreed packets ("from frame F, port 3 = Alex's controller 1"). Every PC
+    then switches on the same frame. Doing it mid-input is harmless for sync but may cost the player a button
+    press, so the UI offers it any time and suggests doing it between turns or minigames.
+  - **Human to CPU (or back) during a match: not safe as a simple switch.** It means changing the game's own
+    memory (`GwPlayer.stat`) mid-match, and screens that already read it might behave oddly. It could be done
+    deterministically (every PC writes the same byte on the same frame), but it needs its own investigation. So in
+    matches I recommend **PC-to-PC changes only**, and human/CPU only in the lobby.
+- **Difficulty:** large (the port map in the agreed packet, the lobby window, spectators who are never waited for,
+  more than 4 PCs, tests with 2-4 copies). **Sync risk:** low if changes only happen on agreed frames; tested with
+  the fake-lag relay.
+
+### 3. Buffer (input delay): Auto by default, changeable in the lobby and during the match
+
+- **Dolphin:** a number box (0-99, `MAX_TARGET_PAD_BUFFER_SIZE`) next to Start that **stays usable during the
+  game**. The host's change is sent to everyone (`AdjustPadBufferSize` → `PadBuffer`) and each PC grows or shrinks
+  its queue (above). Everyone sees "Buffer size changed to N". There's no Auto. In Host Input Authority it becomes
+  "Max Buffer", and each player sets their own (see feature 4).
+- **Us:** Auto stays the default (today's rule: the worst ping → frames, minimum 2, `delay_for_ping`). The lobby
+  shows **Buffer: Auto (suggested 3)** with − / + to set a number. The suggestion updates live from the pings.
+  - **During the match:** the host's change goes into the agreed packet for frame A as "new delay d2, from reports
+    made at frame A". Every PC switches when it plays frame A, so the change lands on the same frame everywhere.
+    Going up leaves a gap of d2 − d1 frames with no new reports: the host repeats each PC's last report for those
+    frames (what Dolphin does). Going down makes two reports land on the same frames: the host keeps the newer one.
+    Only the host applies these rules, and it builds the one packet everyone uses, so the PCs can't disagree.
+  - Shown to everyone: in the corner note ("Buffer 3") and as a system message ("Buffer changed to 3 by Mario").
+- **Difficulty:** medium. **Sync risk:** low, but this is exactly where a mistake would show up as a desync, so it
+  gets a fake-lag run that changes the buffer up and down every 10 seconds for 5 minutes.
+
+### 4. Network modes: Fair Input Delay, Host Input Authority, Golf Mode, and our Auto golf
+
+- **Dolphin:**
+  - **Fair Input Delay** (default): everyone has the same buffer.
+  - **Host Input Authority (HIA):** players send their inputs to the host. The host plays with no delay and puts
+    each player's *latest received* input into the game (`m_last_pad_status`, `SendPadHostPoll`), then sends the
+    result to everyone. Players see the game a ping late. If they fall behind they run faster to catch up (it sets
+    the emulation speed to unlimited until their queue is back near the target).
+  - **Golf Mode:** like HIA, but the zero-delay seat moves. Anyone with a port can press "Take Control" (overlay
+    or hotkey). The server sends the requested player *GolfPrepare*. That player stops before its next input read
+    and confirms, then the server tells everyone *GolfSwitch*. The old golfer releases, the new one acquires, and
+    play continues (`OnGolfSwitch`, `GolfRequest`/`Release`/`Acquire`).
+  - Modes are locked while a game runs.
+- **Us:**
+  - **Fair** = today.
+  - **Host authority:** the host builds frame N's packet at frame N from its own controller (zero delay) and each
+    player's newest report that has arrived. Players' inputs then land after "their ping to the host" instead of
+    after the worst ping. Players play the agreed packets as they come, a little behind the host. We can't run the
+    game faster than real time to catch up, so the host waits for a player only if they fall more than **Max
+    buffer** frames behind (the same number box, relabelled, as in Dolphin).
+  - **Golf:** the same, but the *authority* (whoever builds the packets) moves to the golfer's PC. Their PC
+    builds packets and sends them through the host to everyone. A switch must happen on an agreed frame: the old
+    golfer stops after frame F−1, the new golfer builds from F. There's a short hitch of about one ping at each
+    switch, the same as in Dolphin. Taking control: a key, a button in the lobby/overlay, or the host gives it.
+  - **Auto golf (ours):** the zero-delay player is **whoever's turn it is**. Found: the game keeps the turn
+    player in `GwSystem.current_player_index` (byte `0x800CD067`, decomp `gamework_data.h`), and that player's
+    controller port in `GwPlayer[i].pad` (`0x800D1108` + i × 0x38 + 2). Their CPU flag is `GwPlayer[i].stat` bit 1.
+    Because every PC's game memory is the same, **every PC can work out the switch by itself** with no extra
+    message: "if the board is running (overlays 0x48-0x4E = the boards, 0x5B-0x61 = the duel boards)
+    and the turn player is a human on port p, the authority from the next frame is p's PC; otherwise (minigames,
+    menus, results, Chance Time, CPU turns) it's the fallback mode the host picked (Fair or Host)". Every PC
+    reads the same memory at the same frame, so they all reach the same answer. During a turn, the other
+    players' presses still count, just a ping later, so pausing and Boo/duel choices keep working.
+- **Desync risk by mode** (more in section 3): the same in all of them *while nothing changes*, because one PC
+  makes each frame's packet and everyone plays that packet. The new risk is at **switches** (mode, golfer, Auto
+  golf at each turn). It's controlled by switching only on agreed frames. Auto golf switches 2-4 times per round,
+  so it gets the most testing: a fake-lag run through several full turns on two boards.
+- **Difficulty:** Host authority medium, Golf large, Auto golf medium on top of Golf. **Sync risk:** low by design;
+  the tests prove it.
+
+### 5. Chat (lobby, plus a fading overlay in the match; system messages)
+
+- **Dolphin:** a chat box and Send button in the window (`ChatMessage`). During the game, an on-screen chat window
+  (`NetPlayChatUI`, ImGui) and on-screen messages for joins, leaves, buffer changes and desyncs (colour-coded,
+  `DisplayMessage`, shown if "Show NetPlay Messages" is on).
+- **Us:**
+  - **Lobby:** a chat list and a text box in the launcher's room window. The controller gets 8 quick messages
+    ("Ready!", "One minute", "GG", ...) and an on-screen keyboard is possible but slow. System messages go in
+    the same list in another colour: "Sam joined", "Buffer changed to 3", "Desync at frame 12345: Sam differs".
+  - **Match:** the netplay mod draws the last few lines in a corner of the game window (recompui, as the corner
+    note already is). Each line fades after 8 s and the overlay can be turned off. **Typing during a match needs a
+    keyboard:** press **F6**, type, Enter (a small box over the game, like the "waiting" box). While it's open, the
+    mod sends "nothing pressed" for this PC's controllers so typing doesn't move your character. That's
+    deterministic: it only changes this PC's own report. Controller players use quick messages from the same box.
+  - Needs a **reliable message channel** first. Today's link resends only frame data, so chat, kicks with reasons,
+    settings and the port map need numbered messages that are resent until confirmed. Built once, used by most
+    features below.
+- **Difficulty:** medium (the channel + the lobby chat), small for the in-match overlay. **Sync risk:** none (chat
+  never touches the game), apart from the "nothing pressed while typing" rule, which is safe.
+
+### 6. Desync detection: report it, and "Resync from host"
+
+- **Dolphin:** every 60 frames each PC sends a timer value. If one differs, the server blames the odd one out and
+  shows "Possible desync detected: Sam might have desynced at frame N". It only reports the first one
+  (`m_desync_detected`), and there is **no resync**: you stop and restart.
+- **Us:**
+  - **Report:** we already compare the whole memory every frame. Add the message to chat and the overlay: "Desync
+    at frame 12345: Sam's game differs from the host's (area: players)". The named pieces we hash (players,
+    system, common, story) give a plain hint. Small.
+  - **Resync:** harder than it sounds, and you have a decision to make (section 6):
+    1. The recomp runs the game's threads as real Windows threads. Part of the game's state lives *outside* game
+       memory (each thread's place in the code, audio in flight), so copying the host's memory isn't a full
+       "savestate", and the recomp has no savestates.
+    2. What can work: at an agreed frame, the host sends the player **only the memory areas that differ** (we
+       know which 32 KB areas differ; a finer 256-byte comparison makes it smaller). The player copies them in on
+       that frame, and the fingerprints are compared again. That fixes data-only differences (a counter, a
+       random-number state), which is what our past desyncs were. If memory still differs a few frames later, the
+       match can't be repaired that way.
+    3. A stronger fallback for later: **"Restart from this turn"**. Mario Party saves the board at the start of
+       every turn (save mode "every turn") into the 2 KB save. Everyone restarts with the host's latest save and
+       continues the party. Large, but it can always recover.
+    4. **Your rule "never send the ROM over the network":** game memory holds things loaded from the ROM (code,
+       pictures). The PCs' ROM-loaded parts are identical (we check ROM hashes), so they never differ and are never
+       sent. Only areas that differ are sent, which in practice is game state. Even so, it's technically "bytes of
+       game memory over the network", so you decide whether that's acceptable (section 6).
+- **Difficulty:** report small; resync (differing areas) large; restart from this turn large. **Sync risk:** the
+  report has none; resync is a repair attempt and is re-checked right away.
+
+### 7. Save data: No save / host's save read-only (default) / host's save written back
+
+- **Dolphin:** the Data menu has *No Save Data*, *Load Host's Save Data Only* (the default) and *Load and Write
+  Host's Save Data*. The host sends its save before the game starts (`SyncSaveData`). With "write", only the
+  host's copy keeps what was saved during the session. Locked while a game runs.
+- **Us:** today is already "host's save, read-only" for players: a player's game switches to
+  `saves\mp3_netplay\online.bin`, and their own save is never touched. The host plays on the **online copy's** save
+  (the launcher copied the normal save there), so the host's normal save isn't touched either.
+  - **No save:** every PC starts from a blank 2 KB save (nothing unlocked); the host's file isn't changed.
+  - **Read-only (default):** today's behaviour, also for the host: its online save is put back as it was after
+    the match.
+  - **Write back:** after the match, the host's launcher asks "Keep what this match saved (unlocks, records) in
+    your normal game?" and copies it there after a backup. Players are offered the same question, never forced.
+  - Locked once the match starts (the game reads the save at frame 3).
+- **Difficulty:** small-medium. **Sync risk:** none if every PC starts from the same bytes, which we already check
+  (save code in the log).
+
+### 8. Mods and settings sync (Sync Codes + Strict Settings Sync)
+
+- **Dolphin:** *Sync AR/Gecko Codes* (on by default) sends the host's cheat codes to everyone. *Strict Settings
+  Sync* forces the host's extra graphics settings onto everyone (`SetupNetSettings`). A long list of settings
+  always goes from the host (`NetSettings`).
+- **Us:** mods are synced already (download from the host). The game set already compares the program, ROM, every
+  mod's files **including its settings file** (`mod_config\<id>.json`) and the gameplay options (Board Movement,
+  Map Scrolling, Character Models, Input Lag, Aspect Ratio). Left:
+  - show **per player, per item** what differs (a table, see feature 9) instead of one sentence;
+  - **apply the host's options automatically** in the online copy (like Strict Settings Sync, but for every
+    gameplay option, always on, because a different value would desync anyway);
+  - re-check the list against the newest game version for options that change gameplay (e.g. anything new in
+    v0.2.59's settings).
+- **Difficulty:** small. **Sync risk:** reduces it.
+
+### 9. Checksum / game check (a table)
+
+- **Dolphin:** *Checksum → Current game* makes every PC compute a SHA-1 of its game file, with progress bars, and
+  shows a table of the results (`GameDigestDialog`).
+- **Us:** a **Check games** button (also run automatically when someone joins). Rows are the players. Columns are
+  Game program, ROM, each mod, Settings and Save, each OK / Different / Missing, with A or a click to explain.
+  The hashes are already computed at join (SHA-256, only the codes travel). This button re-runs them and shows them
+  all.
+- **Difficulty:** small. **Sync risk:** none.
+
+### 10. Kick, Quit / End match, with a reason
+
+- **Dolphin:** *Kick Player* (lobby only, no reason: the player just sees "Lost connection"). *Quit* asks "Are
+  you sure?". If someone with a port leaves during the game, the game stops for everyone (`DisableGame`).
+- **Us:** the room has "Remove player" and the match has Leave / End match (step 3). Add:
+  - a **reason** (pick one: "Room is full", "Wrong version", "Connection too slow", or type one). The removed
+    player sees "The host removed you from the room: Connection too slow".
+  - **in the match:** removing a spectator is instant. Removing someone with a port asks "Give their port to:
+    (another PC) / End the match", since a port can't go empty mid-match (feature 2).
+- **Difficulty:** small (on top of the message channel). **Sync risk:** none.
+
+### 11. Record inputs + replays
+
+- **Dolphin:** *Record Inputs* (off by default) makes a movie file (.dtm) of the session that Dolphin can play
+  back.
+- **Us:** every match already records `inputs.rec` (each frame's agreed packet + the random seed), and the DLL can
+  play one back (`MP3NET_REPLAY`, which also checks the seed every frame). Add:
+  - a checkbox, **on by default**. When the match ends the replay is kept as
+    `Replays\2026-12-07 Chilly Waters - Mario, Sam.mp3replay`;
+  - the file also holds what it needs to play back: the starting save (players' own data, not from the ROM), the
+    game set (program, ROM and mod codes), the port map and the netplay version. No ROM;
+  - a **Replays** button in the launcher: pick one, and it opens the online copy and plays it. It refuses with a
+    plain sentence if the game version or mods differ.
+- **Difficulty:** medium. **Sync risk:** none for matches. A replay of a match that desynced plays back the host's
+  version.
+
+### 12. Room info (code + Copy; Advanced: addresses, port, UPnP)
+
+- **Dolphin:** a drop-down above the player list: *Room ID* (traversal code), *External* (public IP) or each local
+  network address, with *Copy*. In setup: the port box, "Forward port (UPnP)", and "Limit Chunked Upload Speed".
+- **Us:** the room code with Copy is done. **Advanced:**
+  - local address:port and external address:port (from STUN, which we already use), each with Copy;
+  - the port number box (default 27016, as now);
+  - UPnP on/off (default on);
+  - "manual codes" (already there) moved here.
+- **Difficulty:** small. **Sync risk:** none.
+
+### 13. On-screen options
+
+- **Dolphin:** *Show NetPlay Ping* and *Show NetPlay Messages* (graphics settings), and *Show Golf Mode Overlay*.
+- **Us:** four switches in the lobby (Advanced), saved for next time and changeable during the match from the F6
+  box: **ping**, **buffer**, **messages** (chat/system overlay), and **who's lagging** ("Waiting for Sam" when
+  someone holds the game up for more than a moment, which today shows only after 2 s). Each PC chooses its own;
+  none of them touch the game.
+- **Difficulty:** small. **Sync risk:** none.
+
+### 14. Server browser (design only, not built)
+
+- **Dolphin:** an index server run by the Dolphin project (`/v0/list`, `/v0/session/add|active|remove`). A
+  listing has a name, region (7 regions), game, player count, in-game, password yes/no, version and connection
+  method. A password only scrambles the room's host code with a simple XOR (`EncryptID`); it isn't real
+  protection. The list can be filtered by region, name, version, "hide in-game" and "hide password-protected".
+- **Us, designed:**
+  - **Where the list lives:** we have no server. ntfy.sh can carry it: a public topic per netplay version, where an
+    open public room posts a small note every 60 s (name, region, players 2/4, in game, password yes/no,
+    version). Browsers read the last 2 minutes of notes, so a room vanishes when it stops posting. Filters run on
+    the PC.
+  - **Joining:** a room without a password puts its room code in the note. A room with a password puts the code
+    **encrypted with the password** (a proper key from the password, AES-GCM, as our mailbox already does), so only
+    people who know the password can join. Better than Dolphin's XOR.
+  - **Before building, the security prompt:** strangers learn the host's internet address when they join (no
+    relay). Names and chat need a word filter or at least a mute. Kick needs a ban that lasts the session (by key,
+    not address). The list can be spammed with fake rooms (ntfy has rate limits; we'd add a check that a listed room
+    answers). Players under 13. The host must confirm "make this room public" each time, off by default.
+  - Not built until that's settled.
+- **Difficulty:** medium to build once decided. **Sync risk:** none.
+
+## 3. Desync risk by network mode (your question)
+
+| Mode | Who makes each frame's packet | Risk while nothing changes | Extra risk | How we contain it |
+|---|---|---|---|---|
+| Fair (today) | the host, once it has every report | baseline (well tested: hell round 1,793 frames clean) | none | (as now) |
+| Host authority | the host, at once, with each player's latest report | same as baseline: one packet per frame, everyone plays it | players run behind the host by up to Max buffer; the "sound still playing" flags they send are older | the flags are inside the agreed packet, so every PC still plays the same thing; at worst one PC's sound is cut short |
+| Golf | the golfer's PC | same | each switch: two PCs must hand over without both (or neither) making a frame | the handover is on an agreed frame: old golfer stops at F−1, new one starts at F; the host refuses packets for a frame from anyone but that frame's authority |
+| Auto golf | the turn player's PC on the board; Fair/Host elsewhere | same | the most switches (every turn, every minigame); the switch frame is computed from game memory | every PC reads the same memory at the same frame, so the switch needs no message; the fingerprint check catches any mistake within a frame or two; fake-lag tests run through full turns |
+
+In plain words: no mode makes the game itself less stable. Each frame still has one set of inputs that every PC
+uses. What can go wrong is our hand-over code, and the every-frame memory check catches that immediately.
+
+## 4. Sketches
+
+### Host's room (the launcher window; mouse, or D-pad + A/B; LB/RB switch tabs)
+
+```
++- Mario Party 3 Online -- Your room --------------------------------------------------------------+
+|  Room code:  7KQ2-MX4P-RT9C   [Copy]                                           [Advanced v]      |
+|                                                                                                  |
+|  Players                                                                                         |
+|  +--------------+---------+-------+-------------+---------+--------+                             |
+|  | Name         | Ports   | Ping  | Game        | Version | Ready  |                             |
+|  |>Mario (you)  | 1       |   -   | OK          | 0.6.0   | host   |                             |
+|  | Sam          | 2       | 48 ms | OK          | 0.6.0   | Ready  |                             |
+|  | Alex         | 3, 4    | 95 ms | Different > | 0.6.0   |  ...   |  <- A: "Board Movement: Fast |
+|  | Robin        | watch   | 60 ms | OK          | 0.6.0   |  -     |     (host: Normal)"          |
+|  +--------------+---------+-------+-------------+---------+--------+                             |
+|  [Assign ports]  [Remove player]  [Check games]                                                  |
+|                                                                                                  |
+|  Buffer: [Auto v] (suggested 3)  [-] 3 [+]     Mode: [Fair v]     Save: [Host's, read-only v]    |
+|  [x] Record replay                                                                               |
+|                                                                                                  |
+|  Chat ----------------------------------------------------------------------------------------   |
+|   Sam joined                                    (grey = system)                                  |
+|   Sam: hi!                                                                                       |
+|   Alex's game differs: Board Movement           (grey)                                           |
+|  [ type here...                                     ] [Send]   (controller: Y = quick messages)  |
+|                                                                                                  |
+|                                    [ Start match ]        [ Close room ]                          |
++--------------------------------------------------------------------------------------------------+
+ Advanced (folds open): local 192.168.1.20:27016 [Copy] - external 81.2.3.4:27016 [Copy] - Port [27016]
+                        [x] Open the port on my router (UPnP) - [Manual codes] - On screen: [x] ping
+                        [x] buffer [x] messages [x] who's lagging
+```
+
+*Assign ports* opens a small panel: four rows "Port 1: [Mario - controller 1 v]" with the choices *each PC's
+controller 1-4 / CPU / empty*. Start is greyed out until every port has a PC (or CPU) and nobody's game is
+"Different", with a sentence saying why. Defaults: Auto, Fair, host's save read-only, record on.
+
+### A player's room (same window, nothing to set)
+
+```
++- Mario Party 3 Online -- Mario's room ---------------------------------------------------------+
+|  Players                                                                                       |
+|   Mario (host)   port 1    -      OK     0.6.0                                                 |
+|  >Sam (you)      port 2  48 ms    OK     0.6.0                                                 |
+|   Alex           port 3, 4 95 ms  Different: Board Movement                                    |
+|   Robin          watching 60 ms   OK                                                           |
+|                                                                                                |
+|  Host's settings: Buffer Auto (3) - Mode Fair - Save: host's, read-only - Recording            |
+|                                                                                                |
+|  Chat ...                                                                                      |
+|  [ type here...                                     ] [Send]                                   |
+|                                                                                                |
+|                [ I'm ready ]        [ Leave room ]          (Advanced: on-screen switches)     |
++------------------------------------------------------------------------------------------------+
+```
+
+### In the match (drawn by the mod inside the game window)
+
+```
++---------------------------------------------------------------------------- game window ---+
+| Buffer 3  -  48 ms                                       (corner note, each part a switch) |
+|                                                                                            |
+|                                                                                            |
+|                          ... the game ...                                                  |
+|                                                                                            |
+|                                                                                            |
+| Sam: nice roll!                              (fades after 8 s)                             |
+| Buffer changed to 4 by Mario                 (system: grey)                                |
+| Waiting for Alex...                          (who's lagging, only while it lasts)          |
++--------------------------------------------------------------------------------------------+
+ F6: chat box (type + Enter; quick messages for controllers; on-screen switches; host: buffer -/+,
+     give a port, remove a player). F8: leave (as now).
+```
+
+## 5. Controllers in the launcher
+
+The room is a normal Windows window, which doesn't hear controllers by itself. Plan:
+
+- The launcher reads controllers with Windows' **XInput** (Xbox-style pads, and most others through Steam or their
+  drivers), with a **DirectInput** fallback for older pads.
+- D-pad / stick moves between controls (the window's own Tab order), **A** presses, **B** goes back or closes a
+  panel, **LB/RB** jump between the player list, settings and chat, **Y** opens quick messages, and **Start** is
+  Ready (or Start match for the host).
+- The highlighted control gets a thick yellow frame, as in the game's own menus.
+- During the match, the netplay DLL does the same for its boxes (waiting / leave / F6).
+
+**One exception to "everything with a controller":** typing free text in chat. Controllers get quick messages and
+an on-screen keyboard in the lobby, but in the match typing needs a keyboard. A controller-only player can still
+do everything else. Your call whether that's acceptable (section 6).
+
+## 6. Your decisions before building
+
+1. **Build order** (below).
+2. **Resync from host:** OK to send *only the differing* parts of game memory from the host to the player whose
+   game differs, given the ROM-loaded parts never differ and are never sent? Or skip it and go straight to
+   "Restart from this turn" (uses only the save)?
+3. **Human/CPU changes during a match:** leave them lobby-only (recommended) or investigate a mid-match switch?
+4. **Chat typing in the match:** keyboard only (plus quick messages for controllers), OK?
+
+## 7. Recommended build order
+
+| # | Group | Features | Size | Why this place |
+|---|---|---|---|---|
+| 1 | **Room window v2 + messages** | reliable message channel; new room layout with controller navigation; player list columns (1); chat + system messages (5, lobby part); kick with reason (10); room info + Advanced (12) | medium | the base everything else uses; no sync risk |
+| 2 | **Game check + desync report** | check-games table (9), per-item differences + host's options applied (8), desync messages in chat (6, report) | small | cheap, makes problems visible before the risky parts |
+| 3 | **Buffer** | Auto + manual, changeable in the match, on the same frame everywhere (3); in-match overlay with fading chat, F6 box and on-screen switches (5, 13) | medium | first in-match change; tests the "agreed frame" mechanism the later features reuse |
+| 4 | **Save + replays** | save data choices (7); named replays + Replays button (11) | medium | independent, players will want them |
+| 5 | **Ports + spectators** | port map, couch players, CPU/empty, spectators never waited for, up to 8 PCs (2) | large | needs 1 and 3's mechanisms |
+| 6 | **Network modes** | Host authority, Golf, Auto golf (4) | large | the riskiest; after ports, because the golfer is a port owner |
+| 7 | **Resync** | per your decision 2 (6) | large | last: it needs everything above to be stable |
+| - | Server browser | design above (14) | - | after the security prompt |
+
+Each group ends with tests and a check-in: 2-4 copies of the game on this PC (the room test tool, which drives
+the launcher, plus `watch.py`-style screenshots of the game windows). Buffer, modes, spectators and desync also get
+runs through the fake bad connection (`np_chaos`: bad Wi-Fi and the "hell" profile). Then screenshots, and exactly
+what to try with friends.
+
+## 8. Dolphin things that don't apply (and what might be worth borrowing)
+
+- **GBA ports, Wii Remotes, SD card, memory cards, "Sync All Wii Saves", Power button:** no N64 equivalent; skipped.
+  Our memory card is the 2 KB save, covered by feature 7.
+- **Worth borrowing:**
+  - **Upload speed limit** for mod downloads (Dolphin's "Limit Chunked Upload Speed"; Advanced), so a host on a
+    slow connection isn't swamped when 3 players download mods at once. Small.
+  - **Progress bars for downloads** in the player list (Dolphin's `ChunkedProgressDialog`): we show a sentence now.
+    Small.
+  - **"Not all players have the game. Start anyway?"**: we block instead, which is better for lockstep. Kept.
+- **Ours, not in Dolphin:**
+  - a **controller check** row in the lobby: each port lights up when its controller is pressed, so couch players
+    can see who's who before starting. Small, very useful with feature 2.
+  - **Back to the room after a match** (a rematch without re-joining). Medium.
+  - **Pause for everyone:** Mario Party already has its own pause menu, which works online since it's an input.
+    Nothing needed.
+
+## Credits
+
+The feature set and several behaviours (buffer growing/shrinking by repeating or skipping inputs, Host Input
+Authority's "latest input", the golf handover) come from Dolphin's netplay (dolphin-emu/dolphin,
+GPL-2.0-or-later). Code borrowed from it later will carry a comment naming the Dolphin file.
