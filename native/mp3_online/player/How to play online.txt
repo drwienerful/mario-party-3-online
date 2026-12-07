@@ -1,0 +1,22 @@
+How to play Mario Party 3 online
+================================
+
+You need: Mario Party 3: Recompiled working on this PC, with your own Mario Party 3 ROM (US version).
+
+1. Put "Mario Party 3 Online.exe" in a new folder (for example on your Desktop) and double-click it.
+   If Windows says "Windows protected your PC", click "More info", then "Run anyway".
+
+2. Type your name. The first time, click "Game settings": the launcher makes a separate copy of your game for
+   playing online (your normal game and save are never changed). Check that your controller works, then close
+   the game.
+
+3. To host: click "Host a game", then "Open my room". Click "Copy" next to the room code and send the code to your
+   friends in any chat. When everyone in the list is Ready, click "Start match".
+   If Windows asks whether to let the game use networks, click "Allow".
+
+4. To join: click "Join a game", click "Paste" to put in the room code your friend sent, then click "Join room".
+   Click "I'm ready". If the host has mods you don't, click "Yes, get them": the game restarts by itself and puts
+   you back in the room.
+
+5. Play in the game window. To leave a match, press F8. If something goes wrong, the launcher says what to try;
+   "More help.txt" has the rest.

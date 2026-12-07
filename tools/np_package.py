@@ -1,6 +1,14 @@
-"""Make the two-PC test package (netplay Phase 2 step 5): one folder to copy to every PC that plays.
+"""Make the zip for players, or the old two-PC test package.
+
+python -I np_package.py --online [ZIP]       THE PLAYERS' ZIP (netplay UI milestone step 4): one folder,
+    "Mario Party 3 Online", with "Mario Party 3 Online.exe" (the launcher: it carries the netplay mod and its noise
+    list inside), "How to play online.txt" (5 steps, for a friend who barely uses computers) and "More help.txt"
+    (native/mp3_online/player/). Default ZIP: D:\\Projects\\mp3-online-test\\Mario Party 3 Online <version>.zip.
+    Build the launcher first (native/mp3_online/build.ps1). No game files and no ROM inside: the launcher copies the
+    player's own game and downloads the tested game program (gamever.c) itself.
 
 python -I np_package.py [OUT=D:\\Projects\\mp3-online-test\\package] [--zip] [--scripts-only]
+    The old two-PC test package (netplay Phase 2 step 5): one folder to copy to every PC that plays.
 
 --scripts-only: rewrite just the .bat files and the guide (works while the package's game is running).
 
@@ -237,9 +245,43 @@ def write_scripts(out):
     open(os.path.join(out, 'How to test.txt'), 'w', newline='\r\n').write(GUIDE)
 
 
+LAUNCHER = os.path.join(REPO, 'native', 'mp3_online', 'build', 'Mario Party 3 Online.exe')
+PLAYER_NOTES = os.path.join(REPO, 'native', 'mp3_online', 'player')
+
+
+def launcher_version():
+    import re
+    src = open(os.path.join(REPO, 'native', 'mp3_online', 'update.c'), encoding='utf-8').read()
+    return re.search(r'#define LAUNCHER_VERSION "([^"]+)"', src).group(1)
+
+
+def online_zip(zpath=None):
+    """The players' zip. Returns its path."""
+    ver = launcher_version()
+    zpath = os.path.abspath(zpath or r'D:\Projects\mp3-online-test\Mario Party 3 Online %s.zip' % ver)
+    if not os.path.exists(LAUNCHER):
+        raise SystemExit('build the launcher first: native/mp3_online/build.ps1')
+    notes = sorted(f for f in os.listdir(PLAYER_NOTES) if f.endswith('.txt'))
+    with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.write(LAUNCHER, 'Mario Party 3 Online/Mario Party 3 Online.exe')
+        for f in notes:  # (Windows line ends, so Notepad shows them right everywhere)
+            text = open(os.path.join(PLAYER_NOTES, f), encoding='utf-8').read().replace('\r\n', '\n')
+            z.writestr('Mario Party 3 Online/' + f, text.replace('\n', '\r\n').encode('utf-8'))
+    with zipfile.ZipFile(zpath) as z:  # nothing from the game in it, ever
+        bad = [n for n in z.namelist() if n.lower().endswith(('.z64', '.n64', '.v64', '.dll', '.nrm'))]
+    if bad:
+        os.remove(zpath)
+        raise SystemExit('refused: game files in the zip: %s' % bad)
+    print('zip:', zpath, '(%.1f MB): launcher %s + %s' % (os.path.getsize(zpath) / 1e6, ver, ', '.join(notes)))
+    return zpath
+
+
 def main():
     args = sys.argv[1:]
     pos = [a for a in args if not a.startswith('--')]
+    if '--online' in args:
+        online_zip(pos[0] if pos else None)
+        return
     out = os.path.abspath(pos[0] if pos else r'D:\Projects\mp3-online-test\package')
     os.makedirs(os.path.join(out, 'mods'), exist_ok=True)
     if '--scripts-only' in args:  # just the .bat files and the guide (works while the package's game is running)

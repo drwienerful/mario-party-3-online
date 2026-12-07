@@ -345,3 +345,17 @@ old corner note.
   keeps playing offline). All pass. Box screenshots: room-shots\match-*.png. Test switches MP3NET_TEST_WAIT /
   MP3NET_TEST_ENDED (press that button 2 s after the box shows). F8 itself can't be pressed by the test (the game
   window would need focus): your test.
+
+## 10. Step 4 built: packaging (2026-12-07)
+
+- `python -I tools/np_package.py --online [ZIP]` makes the players' zip (default
+  `D:\Projects\mp3-online-test\Mario Party 3 Online <version>.zip`, 0.1 MB): one folder "Mario Party 3 Online" with
+  the launcher (the netplay mod and noise list are packed inside it), **How to play online.txt** (5 steps) and
+  **More help.txt** (what each failure means, manual codes, logs, privacy). The notes live in
+  `native/mp3_online/player/`. The tool refuses a zip with any game file (.z64/.n64/.v64/.dll/.nrm) in it.
+  `tools/np_launcher_pack.py` now just calls it. The old two-PC .bat package (`np_package.py [OUT] [--zip]`) is
+  unchanged.
+- No ROM and no game files: the launcher copies each player's own game and downloads the tested game program.
+- Rehearsed from scratch: the zip unzipped into an empty folder, then `np_room_test.py` rounds 1 and 6 with that
+  exe: both pass, 0 differences.
+- The public README (publish/mario-party-3-online/README.md) has the same steps now. Not published (user's go).

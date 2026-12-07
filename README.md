@@ -3,8 +3,12 @@
 Online play for [Mario Party 3: Recompiled](https://github.com/n64hub/mario-party-3-recomp) (Windows): up to four
 players on their own PCs, each with their own controller, as if they were sitting at one N64.
 
-- **One code, no accounts, no router settings.** The host sends one short code in any chat (Discord, a text
-  message...); the others paste it and click Start. Players connect directly to the host's PC.
+- **One code, no accounts, no router settings.** The host opens a room and sends its 12-character code in any chat
+  (Discord, a text message...); the others paste it and join. Everyone sees the room in the launcher (names, ping,
+  mods, Ready), and the host starts the match. Players connect directly to the host's PC.
+- **Plain messages.** If something goes wrong (a typo in the code, a closed room, networks that can't connect, a
+  different version, a player who drops), the launcher or a small box over the game says what happened and what to
+  try, in one sentence.
 - **The games stay identical.** Every PC runs the whole game; only the controller inputs travel over the internet,
   and every frame is checked, so a difference would be caught at once.
 - **Mods are matched for you.** If the host plays with mods you don't have, your game offers to download them from
@@ -28,32 +32,30 @@ Mods to play with: see [mario-party-3-mods](https://github.com/drwienerful/mario
 
 ## How to play
 
-1. Download **Mario Party 3 Online.zip** from the [latest release](../../releases/latest), unzip it anywhere (for
-   example a new folder on your Desktop) and double-click **Mario Party 3 Online.exe**.
+1. Download the **Mario Party 3 Online** zip from the [latest release](../../releases/latest), unzip it anywhere
+   (for example a new folder on your Desktop) and double-click **Mario Party 3 Online.exe**.
    Windows may say "Windows protected your PC" the first time, because the program isn't signed by a paid
    certificate: click **More info**, then **Run anyway**.
-2. The first time, click **Start** (or **Game settings**): the launcher makes the online copy of your game (your
+2. Type your name. The first time, click **Game settings**: the launcher makes the online copy of your game (your
    ROM copy, settings, save and mods from your normal game; the game program, 27 MB, from the recomp's GitHub
-   release). If it can't find your game by itself, it asks you to pick `MarioParty3Recompiled.exe`. Click **Game
-   settings** once to check your controller in the game's own menu, then close the game.
-3. **Host:** pick *Host a game*, the number of players, and click **Start**. A window with your **invite code**
-   opens over the game: click **Copy** and send it to the others. The match starts on every PC once everyone is in.
-4. **Join:** copy the host's invite code, pick *Join a game*, click **Paste** and **Start**. The host's game gives
-   you your player number.
-   If someone can't get in, the host clicks **Manual codes** in the invite window and sends that longer code
-   instead; the player pastes it, picks a player number (each player a different one) and sends back the **reply
-   code** their game shows, which the host pastes in and clicks **Add**.
-5. Play. The host (player 1) goes through the menus; on the character screen each player picks with their own
-   controller.
+   release). If it can't find your game by itself, it asks you to pick `MarioParty3Recompiled.exe`. Check your
+   controller in the game's own menu, then close the game.
+3. **Host:** click *Host a game*, then **Open my room**. Click **Copy** next to the room code and send it to your
+   friends. When everyone in the list is Ready, click **Start match**. If Windows asks whether to let the game use
+   networks, allow it.
+4. **Join:** click *Join a game*, **Paste** the room code, and click **Join room**, then **I'm ready**. If the host
+   has mods you don't, click **Yes, get them**: the game restarts by itself and puts you back in the room.
+5. Play in the game window. **F8** leaves the match (it ends for everyone).
 
-If Windows asks whether to let the game use networks, allow it (Private networks).
+The zip has the same steps in *How to play online.txt*, and *More help.txt* for when something goes wrong (including
+**Manual codes**, the fallback when the room service can't be reached).
 
 ## Known limits
 
 - Tested over the internet with **2 players**. 3 and 4 players are built in but not tested over the internet yet.
 - Mini-Game House: the screen after a minigame can freeze in online play (being looked into).
-- If a player's network can't be reached (rare: some phone hotspots and strict work or school networks), they
-  can't join that host yet.
+- If two players' networks can't reach each other (rare: some phone hotspots and strict work or school networks),
+  that player can't join that host: the launcher says so after about 25 seconds. There is no relay server.
 - Joining with the short code needs [ntfy.sh](https://ntfy.sh) to be up (see below); if it isn't, use Manual codes.
 - Online play is in 4:3 (Aspect Ratio "Original"): the game's widescreen lays out part of its memory by each window's
   shape, so players with differently shaped windows would drift apart.
@@ -90,7 +92,7 @@ Put this repo inside your Mario Party 3: Recompiled folder (the test tools find 
 
 ```powershell
 native\mp3_online\build.ps1        # builds the online mod, then the launcher with the mod inside it
-python -I tools\np_launcher_pack.py  # the player zip
+python -I tools\np_package.py --online  # the players' zip: the launcher + How to play online.txt + More help.txt
 ```
 
 Tool locations can be changed with `MP3_CLANG_BIN` and `RECOMP_MOD_TOOL`.

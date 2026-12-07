@@ -1,0 +1,42 @@
+Mario Party 3 online: more help
+===============================
+
+Everyone needs the same version
+  Everyone in a match needs the same version of "Mario Party 3 Online.exe". When a newer one is out, the launcher
+  shows an Update button: click it. The launcher also downloads the version of the game program that online play
+  was tested with (27 MB, from Mario Party 3: Recompiled's own GitHub page), so everyone plays the same one. No ROM
+  is downloaded or sent: each player uses their own.
+
+If you can't join
+  The launcher tells you why in one sentence. What to try:
+  - "That room code has a typo" / "isn't a room code": copy the whole code again. Codes never have 0, O, 1 or I.
+  - "Couldn't find that room" / "That room has closed": ask your host for a new code (a code works only while the
+    host's room is open).
+  - "Can't reach the room service": check your internet. If it works, the host can click "Manual codes" in their
+    room and send you that longer code instead: paste it, pick your player number, click Join room, then send the
+    reply code that appears back to the host.
+  - "Your network and the host's can't connect to each other": try again. If it keeps failing, one of you tries
+    another internet connection (phone hotspots and school or work Wi-Fi often block this), or the host turns on
+    "UPnP" in their router's settings.
+  - "Different version": update (see above).
+
+During a match
+  - If a player's connection drops, a box says who you're waiting for. "Keep waiting" gives them another minute;
+    "End match" ends it now.
+  - F8 (or "Leave match" in the launcher) leaves the match. It ends the match for everyone.
+  - When a match ends, you can close the game or keep playing on your own PC (offline).
+  - Online, the picture is 4:3 on every PC (with widescreen, players with differently shaped windows would see
+    different things).
+
+Sending us a problem
+  Click "Open logs folder" in the launcher and send the newest folder. It has no ROM and no personal files (it does
+  have internet addresses, so send it to us, don't post it publicly).
+
+Privacy
+  - Only give the room code to people you want to play with: anyone with it can join while the room is open (the
+    host can remove a player).
+  - Players in a match connect to each other directly, so they can see each other's internet address.
+  - The room code is passed through a free public service, ntfy.sh, encrypted: ntfy.sh only sees unreadable notes
+    and, like any website, the address of each PC that connects.
+  - When the host's router allows it, the game opens its network port while hosting and closes it again afterwards.
+    No router settings are needed.
