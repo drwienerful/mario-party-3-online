@@ -777,6 +777,7 @@ B = "restart from this turn" with the host's save, used when A doesn't work (gro
   topmost, hide them while the game is minimised (and drop topmost when another app is in front), and keep them
   moving with the game window. Check every one of them, with a test that minimises the game and looks for any of
   our windows still visible.
+  **DONE 2026-12-08: section 18.**
 
 ## 17. Group 7b built: restart from this turn (2026-12-08; launcher + netplay 0.12.0)
 
@@ -813,3 +814,26 @@ B of decision 2: when a repair can't fix a game, everyone goes back to the last 
   restart; Luigi got the host's new save; same ports; nothing differed in the next 40 s). Round 18 passed with it.
 - **Regression (2026-12-08):** rounds 1, 4, 8, 9, 10, 17 passed (round 1 first timed out only on its own check
   waiting for a fifth name, "Wario", since group 5's name list: fixed in the test).
+
+## 18. Built: the in-match windows stay with the game (2026-12-08; 0.12.0, from the list in section 16)
+
+User: "these messages should be attached to the game or chat so that the client doesn't feel like its leaving its
+boundaries."
+
+- **What changed:** the netplay DLL's windows (the chat lines and corner note of the overlay, the F6 box, the in-match
+  box, the "Waiting for ..." box) are no longer always on top of everything. Every time one is placed (the overlay
+  every 0.1 s, the boxes every 0.2 s) it follows the game window (`win_follow`, netplay.c):
+  - the game minimised (or hidden): ours are hidden too, and come back when the game does;
+  - the game (or one of our windows) in front: ours on top of it;
+  - another program in front: ours sit just above the game window, so that program covers them like it covers the
+    game;
+  - the game window moved or resized: ours move with it.
+- **Why not "owned by the game window":** our windows run on threads of their own, and the game thread stands still
+  while it waits for the network. A window owned by a window of another thread shares its input with that thread,
+  so the "Waiting for ..." box and its buttons could freeze exactly when they are needed. Following the game window
+  from our own threads never waits on the game.
+- **Not changed:** the launcher (its own program, a normal window) and the old "invite / codes" window of the
+  no-launcher test path (`punch.c`), which is only used before a match.
+- **Test:** round 21: 2 PCs, the host's overlay on, Luigi's F6 box open; the windows of the game not in front are
+  not always-on-top; both games minimised: none of our windows on screen; restored: the F6 box and the overlay are
+  back; the host's game window moved 60 x 40 px: its overlay line moved exactly as much; no difference.

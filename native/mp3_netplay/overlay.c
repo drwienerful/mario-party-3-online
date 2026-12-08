@@ -180,7 +180,7 @@ static void ov_place(HWND w, int i, const wchar_t* text, int kind, int x, int y,
         InvalidateRect(w, NULL, TRUE);
     }
     SetLayeredWindowAttributes(w, 0, (BYTE)alpha, LWA_ALPHA);
-    SetWindowPos(w, HWND_TOPMOST, x, y, sz.cx + 20, 30, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    win_follow(w, x, y, sz.cx + 20, 30);
 }
 
 static void ov_box_refresh(void) {
@@ -241,6 +241,12 @@ static void ov_refresh(void) {
     }
     for (; k < OV_LINES; k++) ov_place(g_ov_win[k], k, L"", 0, 0, 0, 0);
     if (g_ov_open && IsWindowVisible(g_ov_box)) ov_box_refresh();
+    if (g_ov_open) {  // the F6 box stays with the game window (hidden while it is minimised, back after)
+        RECT br;
+        GetWindowRect(g_ov_box, &br);
+        win_follow(g_ov_box, p.x + (gr.right - 480) / 2, p.y + (gr.bottom - 360) / 2, br.right - br.left,
+                   br.bottom - br.top);
+    }
 }
 
 static void ov_box_show(int on) {
@@ -255,8 +261,7 @@ static void ov_box_show(int on) {
         say("frame %u: F6 box: opening\n", g_rec.frame);
         InterlockedExchange(&g_ov_open, 1);
         ov_box_refresh();
-        SetWindowPos(g_ov_box, HWND_TOPMOST, p.x + (gr.right - 480) / 2, p.y + (gr.bottom - 360) / 2, 480, 360,
-                     SWP_SHOWWINDOW | (g_test_f6 ? SWP_NOACTIVATE : 0));
+        win_follow(g_ov_box, p.x + (gr.right - 480) / 2, p.y + (gr.bottom - 360) / 2, 480, 360);
         say("frame %u: F6 box: shown\n", g_rec.frame);
         if (!g_test_f6) SetForegroundWindow(g_ov_box);  // (tests: never take the focus from the person at the PC)
         SetFocus(g_ob_edit);
@@ -427,13 +432,13 @@ static DWORD WINAPI ov_thread(LPVOID arg) {
     wc.lpszClassName = L"mp3net_ovbox";
     RegisterClassW(&wc);
     for (int i = 0; i <= OV_LINES; i++) {
-        HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                                  L"mp3net_ovline", L"", WS_POPUP, 0, 0, 10, 30, NULL, NULL, hi, NULL);
         SetWindowLongPtrW(w, GWLP_USERDATA, i);
         if (i < OV_LINES) g_ov_win[i] = w;
         else g_ov_corner = w;
     }
-    g_ov_box = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"mp3net_ovbox", L"Mario Party 3 online: chat",
+    g_ov_box = CreateWindowExW(WS_EX_TOOLWINDOW, L"mp3net_ovbox", L"Mario Party 3 online: chat",
                                WS_POPUP | WS_BORDER, 0, 0, 480, 360, NULL, NULL, hi, NULL);
     SetTimer(g_ov_corner, 1, 100, NULL);
     while (GetMessageW(&m, NULL, 0, 0) > 0) {

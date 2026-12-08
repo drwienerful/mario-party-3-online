@@ -56,6 +56,10 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            a turn save, the host presses Restart from this turn: both games close, the room opens again with
            the same code, Luigi comes back by himself, the match starts again with the same ports and the match's
            save; no difference after. (Run after a round that made the online copies.)
+  round 21 (in-match windows stay with the game): 2 PCs, the host's overlay on (MP3NET_TEST_OV_SHOW) and Luigi's
+           F6 box open: none of our windows is always-on-top while another program is in front; both games
+           minimised: none of our windows stays visible; restored: Luigi's F6 box and the host's overlay are back;
+           the host's game window moved: its overlay moves with it; no difference.
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
@@ -302,6 +306,28 @@ def game_wins_of_class(folder, cls):  # the netplay DLL's own windows of that cl
         return True
     u32.EnumWindows(cb, 0)
     return found
+
+
+OUR_CLASSES = ('mp3net_ovline', 'mp3net_ovbox', 'mp3net_matchbox', 'mp3net_waiting')
+
+
+def our_visible(folder):  # the netplay DLL's windows of this game that are on screen now: [(class, hwnd)]
+    return [(c, h) for c in OUR_CLASSES for h in game_wins_of_class(folder, c) if u32.IsWindowVisible(h)]
+
+
+def game_main_win(folder):  # the game's own window (not one of ours)
+    for h in windows_of(game_pids(folder)):
+        buf = ctypes.create_unicode_buffer(64)
+        u32.GetClassNameW(h, buf, 64)
+        if not buf.value.startswith('mp3net'):
+            return h
+    return None
+
+
+def win_rect(h):
+    r = wt.RECT()
+    u32.GetWindowRect(h, ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
 
 
 def ini_text(path):  # launcher.ini as text (ANSI or UTF-16, as Windows wrote it)
@@ -1412,6 +1438,65 @@ try:
         time.sleep(3)
         for q in qs:
             shutil.move(q + '.normal', q)
+    if 21 in ROUNDS:
+        log('--- round 21: the in-match windows stay with the game window (minimise, restore, move)')
+        starts_before = logs(H).count('pressed Start match')
+        diffs_at_start = logs(H).count('DIFFERENT')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]], {'MP3NET_TEST_OV_SHOW': '1'})
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'], {'MP3NET_TEST_F6': '8'})
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 90, 'host: everyone ready (2 PCs)')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: any(c == 'mp3net_ovbox' for c, _ in our_visible(P2)), 40, "Luigi's F6 box is open")
+
+        def f6_line(text):
+            box = game_wins_of_class(P2, 'mp3net_ovbox')[0]
+            u32.SendMessageW(u32.GetDlgItem(box, OB_EDIT), 0x000C, 0, ctypes.c_wchar_p(text))
+            u32.PostMessageW(box, 0x0111, OB_SEND, 0)
+        f6_line('line one')
+        ok &= wait_for(lambda: 'Luigi: line one' in overlay_texts(H), 15, "the host's overlay shows Luigi's line")
+        fg = u32.GetForegroundWindow()
+        pid = wt.DWORD()
+        u32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        # every game whose program isn't the one in front (another program, or the other test game): its windows
+        # must not be always-on-top
+        behind = [d for d in (H, P2) if pid.value not in game_pids(d)]
+        tops = [(d[-2:], c) for d in behind for c, h in our_visible(d)
+                if u32.GetWindowLongW(h, -20) & 0x8]  # GWL_EXSTYLE, WS_EX_TOPMOST
+        log('  games not in front:', [d[-2:] for d in behind], '| their always-on-top windows:', tops)
+        ok &= bool(behind) and not tops
+        log('  visible before:', [(d[-2:], c) for d in (H, P2) for c, _ in our_visible(d)])
+        gh, gp = game_main_win(H), game_main_win(P2)
+        for g in (gh, gp):
+            u32.ShowWindow(g, 7)  # SW_SHOWMINNOACTIVE
+        ok &= wait_for(lambda: not our_visible(H) and not our_visible(P2), 5, 'both games minimised: none of our '
+                       'windows on screen')
+        log('  visible while minimised:', [(d[-2:], c) for d in (H, P2) for c, _ in our_visible(d)])
+        time.sleep(2)
+        for g in (gh, gp):
+            u32.ShowWindow(g, 4)  # SW_SHOWNOACTIVATE
+        ok &= wait_for(lambda: any(c == 'mp3net_ovbox' for c, _ in our_visible(P2)), 5, "restored: Luigi's F6 box is "
+                       'back')
+        f6_line('line two')
+        ok &= wait_for(lambda: 'Luigi: line two' in overlay_texts(H), 15, "restored: the host's overlay shows lines")
+        line = [h for c, h in our_visible(H) if c == 'mp3net_ovline' and 'line two' in wtext(h)][0]
+        before = win_rect(line)
+        gx = win_rect(gh)
+        u32.SetWindowPos(gh, 0, gx[0] + 60, gx[1] + 40, 0, 0, 0x0001 | 0x0004 | 0x0010)  # NOSIZE NOZORDER NOACTIVATE
+        ok &= wait_for(lambda: win_rect(line)[:2] == (before[0] + 60, before[1] + 40), 5, "the host's overlay line "
+                       'moved with the game window')
+        log('  overlay line', before[:2], '->', win_rect(line)[:2])
+        shot(H, 'w1-host-game-with-overlay', gh)
+        time.sleep(5)
+        diffs = logs(H).count('DIFFERENT') - diffs_at_start
+        alive = all(game_pids(d) for d in (H, P2))
+        log('  DIFFERENT lines on the host:', diffs, '| both running:', alive)
+        ok &= diffs == 0 and alive
+        kill_all()
+        time.sleep(3)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
         if rnd not in ROUNDS:
             continue

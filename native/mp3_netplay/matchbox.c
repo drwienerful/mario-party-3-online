@@ -70,7 +70,7 @@ static LRESULT CALLBACK ask_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;  // (clicks work; the game keeps the keyboard)
-    if (msg == WM_ASK_UPDATE) {
+    if (msg == WM_ASK_UPDATE || msg == WM_TIMER) {  // (the timer: keep with the game window)
         char text[400], t1[48], t2[48];
         int kind;
         EnterCriticalSection(&g_ask_lock);
@@ -80,12 +80,14 @@ static LRESULT CALLBACK ask_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         memcpy(t2, g_ask_t2, sizeof t2);
         LeaveCriticalSection(&g_ask_lock);
         if (kind == ASK_NONE) {
-            ShowWindow(w, SW_HIDE);
+            if (IsWindowVisible(w)) ShowWindow(w, SW_HIDE);
             return 0;
         }
-        ask_set_text(g_ask_label, text);
-        ask_set_text(g_ask_b1, t1);
-        ask_set_text(g_ask_b2, t2);
+        if (msg == WM_ASK_UPDATE) {
+            ask_set_text(g_ask_label, text);
+            ask_set_text(g_ask_b1, t1);
+            ask_set_text(g_ask_b2, t2);
+        }
         {  // centred over the game window
             RECT gr = {0, 0, 640, 480};
             POINT p = {0, 0};
@@ -94,10 +96,9 @@ static LRESULT CALLBACK ask_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
                 GetClientRect(g_game_win, &gr);
                 ClientToScreen(g_game_win, &p);
             }
-            SetWindowPos(w, HWND_TOPMOST, p.x + (gr.right - 440) / 2, p.y + (gr.bottom - 150) / 2, 440, 150,
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if (!win_follow(w, p.x + (gr.right - 440) / 2, p.y + (gr.bottom - 150) / 2, 440, 150)) return 0;
         }
-        InvalidateRect(w, NULL, TRUE);
+        if (msg == WM_ASK_UPDATE) InvalidateRect(w, NULL, TRUE);
         return 0;
     }
     return DefWindowProcW(w, msg, wp, lp);
@@ -113,10 +114,11 @@ static DWORD WINAPI ask_thread(LPVOID arg) {
     wc.lpszClassName = L"mp3net_matchbox";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassW(&wc);
-    g_ask = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
+    g_ask = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
                             L"Mario Party 3 online", WS_POPUP | WS_BORDER, 0, 0, 440, 150, NULL, NULL, wc.hInstance,
                             NULL);
     if (!g_ask) return 0;
+    SetTimer(g_ask, 1, 200, NULL);
     PostMessageW(g_ask, WM_ASK_UPDATE, 0, 0);
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         TranslateMessage(&m);

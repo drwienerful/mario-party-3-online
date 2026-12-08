@@ -3474,6 +3474,42 @@ static BOOL CALLBACK find_game_window(HWND w, LPARAM lp) {
     return TRUE;
 }
 
+// The in-match windows stay with the game window (Lobby v2 section 18; user, 2026-12-08: "these messages should be
+// attached to the game"). They are separate windows of our own threads (the game thread may stand still in a network
+// wait, so they are never owned by the game window: an owner on another thread would tie their input to it). Instead
+// every placing goes through win_follow: the game window minimised or hidden = our window hidden; this program in
+// front = on top; another program in front = just above the game window, so that program covers it like the game.
+static int win_game_gone(void) {
+    if (!g_game_win || !IsWindow(g_game_win)) EnumWindows(find_game_window, 0);
+    return g_game_win && (IsIconic(g_game_win) || !IsWindowVisible(g_game_win));
+}
+static HWND win_above_game(void) {  // the window to go right after (under) so ours sits just above the game
+    DWORD pid = 0;
+    HWND f = GetForegroundWindow(), prev;
+    if (f) GetWindowThreadProcessId(f, &pid);
+    if (!g_game_win || pid == GetCurrentProcessId()) return HWND_TOPMOST;
+    prev = GetWindow(g_game_win, GW_HWNDPREV);
+    while (prev) {  // (past our own windows)
+        pid = 0;
+        GetWindowThreadProcessId(prev, &pid);
+        if (pid != GetCurrentProcessId()) break;
+        prev = GetWindow(prev, GW_HWNDPREV);
+    }
+    if (!prev || (GetWindowLongW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST)) return HWND_NOTOPMOST;
+    return prev;
+}
+// Show w at x, y (cx, cy) with the game; returns 0 when it was hidden instead (the game minimised).
+static int win_follow(HWND w, int x, int y, int cx, int cy) {
+    if (win_game_gone()) {
+        if (IsWindowVisible(w)) {
+            ShowWindow(w, SW_HIDE);
+        }
+        return 0;
+    }
+    SetWindowPos(w, win_above_game(), x, y, cx, cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    return 1;
+}
+
 static LRESULT CALLBACK pop_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PAINT) {
         PAINTSTRUCT ps;
@@ -3497,7 +3533,7 @@ static LRESULT CALLBACK pop_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         EndPaint(w, &ps);
         return 0;
     }
-    if (msg == WM_POP_UPDATE) {
+    if (msg == WM_POP_UPDATE || msg == WM_TIMER) {  // (the timer: keep with the game window)
         int show;
         EnterCriticalSection(&g_pop_lock);
         show = g_pop_text[0] != 0;
@@ -3524,8 +3560,7 @@ static LRESULT CALLBACK pop_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
             DeleteObject(font);
             ReleaseDC(w, dc);
             if (g_game_win) ClientToScreen(g_game_win, &p);
-            SetWindowPos(w, HWND_TOPMOST, p.x, p.y, sz.cx + 28, sz.cy + 16, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            InvalidateRect(w, NULL, TRUE);
+            if (win_follow(w, p.x, p.y, sz.cx + 28, sz.cy + 16) && msg == WM_POP_UPDATE) InvalidateRect(w, NULL, TRUE);
         } else {
             ShowWindow(w, SW_HIDE);
         }
@@ -3545,10 +3580,11 @@ static DWORD WINAPI pop_thread(LPVOID arg) {
     wc.lpszClassName = "mp3net_waiting";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassA(&wc);
-    g_pop = CreateWindowExA(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+    g_pop = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                             wc.lpszClassName, "", WS_POPUP, 0, 0, 520, 40, NULL, NULL, wc.hInstance, NULL);
     if (!g_pop) return 0;
     SetLayeredWindowAttributes(g_pop, 0, 215, LWA_ALPHA);
+    SetTimer(g_pop, 1, 200, NULL);
     PostMessageA(g_pop, WM_POP_UPDATE, 0, 0);
     while (GetMessageA(&m, NULL, 0, 0) > 0) {
         TranslateMessage(&m);
