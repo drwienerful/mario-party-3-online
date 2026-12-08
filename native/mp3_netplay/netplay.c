@@ -788,6 +788,29 @@ static uint32_t g_rs_need_n, g_rs_got_n, g_rs_ask_goal;
 static DWORD g_rs_sent;
 static uint32_t g_played;              // frames whose agreed packet this PC has used (frame g_played is next)
 
+// ---- Restart from this turn (Lobby v2 group 7b, docs/netplay-lobby-v2.md section 17) ----
+// When a repair can't fix a game (or the host presses "Restart from this turn"), every game closes and opens again with
+// the host's save as it was at the start of the last turn (Mario Party saves the board then, if the party's save
+// setting allows), everyone comes back to the same room by itself, the match starts again with the same ports, and
+// the players pick "continue" in the game's own menu.
+#define ENDED_RESTART 12      // g_ended / FRAME ended: the host restarts the match (not a player leaving)
+static volatile LONG g_restart_req;     // host: restart now (1 = the launcher's button, 2 = the repair gave up)
+static int g_restart_said_no;           // host: said why it can't (once per match)
+static uint32_t g_turn_saves;           // WriteEeprom calls while a board is on (the party's turn saves)
+static FILETIME g_turn_saved_ft;        // when the last one happened (the file must be at least this new)
+static wchar_t g_restart_save[MAX_PATH];  // MP3NET_RESTART_SAVE: host, after a restart: the save to send and play on
+// MP3NET_AUTO_START ("n|name/c|name/c|name/c|name/c", "" = computer): host, after a restart: start by itself once the
+// n PCs are back, with these ports. MP3NET_REJOIN=1: player, after a restart: wait longer for the room, Ready at once.
+static int g_plan_n;
+static char g_plan_name[4][48];
+static int g_plan_ctl[4];
+static DWORD g_plan_t;
+static int g_rejoin;
+// Guest: the host's start (input delay) taken. Before it, a FRAME that says the match ended is dropped: after a restart
+// the room keeps its code, so its key too, and the old host's last "restarting" FRAMEs could reach the new game and
+// look like the new match starting (punch_packet).
+static int g_start_seen;
+
 static const uint8_t* g_rdram;
 
 static uint64_t key_hash(const char* s) {
@@ -888,6 +911,7 @@ static void save_load_own(void) {
     FILE* f;
     memset(g_save_buf, 0, sizeof g_save_buf);
     swprintf(path, MAX_PATH, L"%ls\\saves\\marioparty3.n64.us.1.0.bin", g_data_dir);
+    if (g_restart_save[0]) wcscpy(path, g_restart_save);  // (after a restart: the match's save, from its last turn)
     f = _wfopen(path, L"rb");
     if (!f) {
         wcscat(path, L".bak");
@@ -1073,6 +1097,8 @@ static void net_handshake(void) {
     // the room (room.c): host = start pressed this turn; player = the host's player count at the start, when the host
     // was last heard, when the room was last sent / shown
     int rm_start_now = 0, rm_can_start = 0, rm_k = 0;
+    int rejoin_asks = 0;    // (after a restart: places asked for again, see PK_ROOM)
+    DWORD rejoin_ask_at = 0;
     const char* rm_port_why = "";
     int rm_was_present[MAX_SEATS] = {0}, rm_said_diff[MAX_SEATS] = {0}, rm_kicked_now[MAX_SEATS] = {0};
     char rm_was_name[MAX_SEATS][48];
@@ -1181,6 +1207,15 @@ static void net_handshake(void) {
                         g_have_host_save = 0;
                         g_save_switch = 0;
                         save_parts = 0;
+                    }
+                } else if (h.first == 3 && g_room && g_rejoin && g_short && rejoin_asks < 3) {
+                    // after a restart: the room keeps its code, so its mailbox too, and the host may have given our
+                    // place to our own old join note and freed it before this game got there. Ask for a place again.
+                    if (now_ms() - rejoin_ask_at > 5000) {
+                        rejoin_asks++;
+                        rejoin_ask_at = now_ms();
+                        say("network: the host freed our place before we got there (after the restart): asking again\n");
+                        punch_ask_again();
                     }
                 } else if (h.first >= 1 && h.first <= 3 && g_room) {
                     if (h.first == 1 && n > (int)sizeof h + 1) {  // with the host's reason
@@ -1437,7 +1472,7 @@ static void net_handshake(void) {
                 net_send(s, &r, NULL, 0);
             } else if (g_net == 2 && (h.type == PK_PONG || h.type == PK_FRAME) && h.seat == (uint32_t)g_seat) {
                 if (h.type == PK_PONG && ns < 64) samples[ns++] = GetTickCount() - h.rtt;
-                if (h.start) start = h.start, g_mode = h.mode < MODE_N ? (int)h.mode : MODE_FAIR;
+                if (h.start) start = h.start, g_mode = h.mode < MODE_N ? (int)h.mode : MODE_FAIR, g_start_seen = 1;
                 if (h.seats >= 2 && h.seats <= MAX_SEATS) final_seats = h.seats;
                 if (h.pmap) g_pmap = h.pmap;
                 rm_host_heard = now_ms();
@@ -1560,7 +1595,7 @@ static void net_handshake(void) {
                 long sm = g_room->save_mode;
                 if (sm < SAVE_HOST || sm > SAVE_KEEP) sm = SAVE_HOST;
                 if (sm != g_save_mode) {
-                    if (sm == SAVE_NONE) memset(g_save_buf, 0, sizeof g_save_buf);
+                    if (sm == SAVE_NONE && !g_restart_save[0]) memset(g_save_buf, 0, sizeof g_save_buf);
                     else save_load_own();
                     {  // (also the first time: a player who came before this turn gets it again)
                         char hx[17];
@@ -1700,7 +1735,41 @@ static void net_handshake(void) {
             if (g_other_ver_at && now - g_other_ver_at < 60000)
                 snprintf(rm_why + strlen(rm_why), sizeof rm_why - strlen(rm_why), " (Someone with another version of "
                          "Mario Party 3 Online tried to join. You have %s: both need the same.)", NETPLAY_VERSION);
-            rm_start_now = InterlockedExchange(&g_room->cmd_start, 0) && rm_can_start && !start;
+            {  // after a restart (MP3NET_AUTO_START): the same PCs back -> the same ports -> start by itself
+                int rm_auto = 0;
+                if (g_plan_n && !start && GetTickCount() - g_plan_t > 150000) {
+                    g_plan_n = 0;
+                    room_line(RL_WARN, -1, "", "Not everyone came back after the restart. Press Start match when "
+                              "everyone is here.");
+                } else if (g_plan_n && !start && rm_k + 1 == g_plan_n) {
+                    long want[4];
+                    uint32_t wmap = 0;
+                    int all = 1;
+                    for (int q = 0; q < 4; q++) {
+                        int who = -1;
+                        want[q] = 0;
+                        if (!g_plan_name[q][0]) continue;
+                        for (int t = 0; t <= rm_k && who < 0; t++)
+                            if ((t == 0 || present[t]) && !strcmp(g_rm_name[t], g_plan_name[q])) who = t;
+                        if (who < 0) all = 0;
+                        else want[q] = who * 4 + g_plan_ctl[q] + 1;
+                        wmap |= (uint32_t)(want[q] & 0xFF) << (8 * q);
+                    }
+                    if (all && g_pmap != wmap) {
+                        for (int q = 0; q < 4; q++) InterlockedExchange(&g_room->ports_set[q], want[q]);
+                        InterlockedExchange(&g_room->ports_on, 1);
+                    } else if (all && rm_can_start) {
+                        rm_auto = 1;
+                    }
+                }
+                rm_start_now = (InterlockedExchange(&g_room->cmd_start, 0) || rm_auto) && rm_can_start && !start;
+                if (rm_start_now && g_plan_n) {
+                    g_plan_n = 0;
+                    say("network: everyone is back after the restart: starting\n");
+                    room_line(RL_SYSTEM, -1, "", "Everyone is back: the match starts again. Pick your save file and "
+                              "continue the party in the game's menu.");
+                }
+            }
             if (now - rm_sent >= 300) {  // the room to everyone in it
                 for (int s = 1; s < MAX_SEATS; s++) {
                     NetHead r;
@@ -1806,14 +1875,15 @@ static void net_handshake(void) {
                              "Both of you need the same version: update the older one.",
                              strcmp(g_host_ver, "?") ? g_host_ver : "an older one", NETPLAY_VERSION);
                     why = t;
-                } else if (g_room_closed && g_seat_given < 0) {
+                } else if (g_room_closed && g_seat_given < 0 && !g_rejoin) {
                     why = "That room has closed. Ask your host for a new code.";
                 } else if (!g_mb_ever && g_mb_failures >= 2 && now - t0 > 15000) {
                     why = "Can't reach the room service (ntfy.sh). Check your internet and try again. If your internet "
                           "works, ask your host for a manual code (Manual codes, in their room).";
-                } else if (g_mb_ever && !g_have_host_note && now - t0 > ROOM_FIND_MS) {
+                } else if (g_mb_ever && !g_have_host_note && now - t0 > (g_rejoin ? 120000u : ROOM_FIND_MS)) {
                     why = "Couldn't find that room. Check the code with your host, and that their room is still open.";
-                } else if (g_have_host_note && g_seat_given < 0 && g_join_first_at && now - g_join_first_at > ROOM_FIND_MS) {
+                } else if (g_have_host_note && g_seat_given < 0 && g_join_first_at &&
+                           now - g_join_first_at > (g_rejoin ? 120000u : ROOM_FIND_MS)) {
                     why = "The host's room isn't answering: it may have closed. Ask your host for a new code.";
                 } else if (g_seat_given_at && !rm_host_heard && now - g_seat_given_at > ROOM_REACH_MS) {
                     why = "Found the room, but your network and the host's can't connect to each other. Try again; if "
@@ -2260,6 +2330,34 @@ static void net_setup(void) {
 joined:
     if (GetEnvironmentVariableA("MP3NET_GIVE_UP", buf, sizeof buf) && atoi(buf) > 0) g_give_up = (DWORD)atoi(buf) * 1000;
     if (GetEnvironmentVariableA("MP3NET_NO_REPAIR", buf, sizeof buf) && atoi(buf)) g_rs_off = 1;
+    if (GetEnvironmentVariableA("MP3NET_REJOIN", buf, sizeof buf) && atoi(buf)) g_rejoin = 1;
+    if (GetEnvironmentVariableA("MP3NET_AUTO_START", buf, sizeof buf)) {  // "n|name/c|name/c|name/c|name/c"
+        char* c = buf;
+        g_plan_n = atoi(c);
+        for (int q = 0; q < 4; q++) {
+            char* e;
+            c = strchr(c, '|');
+            if (!c) break;
+            c++;
+            e = strchr(c, '|');
+            {
+                size_t len = e ? (size_t)(e - c) : strlen(c);
+                char* sl;
+                if (len >= sizeof g_plan_name[q]) len = sizeof g_plan_name[q] - 1;
+                memcpy(g_plan_name[q], c, len);
+                g_plan_name[q][len] = 0;
+                sl = strrchr(g_plan_name[q], '/');
+                g_plan_ctl[q] = sl ? atoi(sl + 1) : 0;
+                if (sl) *sl = 0;
+            }
+        }
+        g_plan_t = GetTickCount();
+        if (g_plan_n < 2) g_plan_n = 0;
+    }
+    {
+        wchar_t w[MAX_PATH];
+        if (GetEnvironmentVariableW(L"MP3NET_RESTART_SAVE", w, MAX_PATH) && w[0]) wcscpy(g_restart_save, w);
+    }
     if (GetEnvironmentVariableA("MP3NET_TEST_REPAIR_SKIP", buf, sizeof buf) && atoi(buf)) g_rs_test_skip = 1;
     if (GetEnvironmentVariableA("MP3NET_SNAPS", buf, sizeof buf) && atoi(buf) > 0) {
         g_snap_n = (uint32_t)atoi(buf);
@@ -2767,9 +2865,13 @@ static void rs_fail(int s, const char* why) {
     g_rs_check[s] = 0;
     say("frame %u: repair of seat %d FAILED: %s\n", g_rec.frame, s, why);
     room_line(RL_WARN, -1, "", "Couldn't repair %s's game (%s). %s", g_rm_name[s][0] ? g_rm_name[s] : "a player", why,
-              rs_can(s) ? "Trying again." : "Their game may now show something else: to be safe, leave (F8) and "
+              rs_can(s) ? "Trying again." : g_turn_saves ? "Restarting from the last turn instead."
+                                          : "Their game may now show something else: to be safe, leave (F8) and "
                                             "start a new match.");
-    if (!rs_can(s)) g_desync_said[s] = 1;
+    if (!rs_can(s)) {
+        g_desync_said[s] = 1;
+        g_restart_req = 2;  // (B: restart from the last turn, if the party saved one)
+    }
 }
 
 // Host, at the start of frame n (its fingerprint is made): R's memory.
@@ -2981,6 +3083,94 @@ static void rs_guest_packet(const NetHead* h, const uint8_t* body, int len) {
         }
         if (g_rs_got_n >= g_rs_ask_goal) g_rs_sent = 0;  // (everything asked for came: on at once)
     }
+}
+
+
+// ---- Restart from this turn (Lobby v2 group 7b): the code ----
+static void net_receive(void);
+static void net_send_all(void);
+// The plan for after the restart, for the launcher: "PCs|name/controller|..." per game port ("" = computer).
+static void rst_plan(char* out, size_t cap) {
+    size_t k = (size_t)snprintf(out, cap, "%d", g_seats);
+    for (int q = 0; q < 4 && k < cap; q++) {
+        int e = pm_at(g_pmap, q);
+        if (e && (e - 1) / 4 < MAX_SEATS)
+            k += (size_t)snprintf(out + k, cap - k, "|%s/%d", g_rm_name[(e - 1) / 4], (e - 1) % 4);
+        else
+            k += (size_t)snprintf(out + k, cap - k, "|");
+    }
+}
+
+// Host: is the match's save file on disk at least as new as the last turn save? (The game writes it a moment later.)
+static int rst_save_written(void) {
+    wchar_t path[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    swprintf(path, MAX_PATH, L"%ls\\saves\\mp3_netplay\\online.bin", g_data_dir);
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a)) return 0;
+    return CompareFileTime(&a.ftLastWriteTime, &g_turn_saved_ft) >= 0;
+}
+
+// Host: restart now (g_restart_req): tell everyone, then close; the launcher opens the room again.
+static void rst_host(void) {
+    char plan[300];
+    DWORD t0;
+    int why = (int)InterlockedExchange(&g_restart_req, 0);
+    if (!why || g_ended) return;
+    if (!g_turn_saves) {
+        if (!g_restart_said_no) {
+            g_restart_said_no = 1;
+            room_line(RL_WARN, -1, "", "Can't restart from this turn: this party hasn't saved a turn (the party's save "
+                      "setting may be off). To be safe, leave (F8) and start a new match.");
+        }
+        say("frame %u: restart asked (%s) but no turn was saved in this match\n", g_rec.frame,
+            why == 2 ? "the repair gave up" : "the host's button");
+        return;
+    }
+    rst_plan(plan, sizeof plan);
+    say("frame %u: RESTART from the last turn (%s; %u turn saves; plan %s)\n", g_rec.frame,
+        why == 2 ? "the repair gave up" : "the host's button", g_turn_saves, plan);
+    room_line(RL_SYSTEM, -1, "", "Restarting from the start of the last turn: every game closes and opens again with "
+              "the host's save, and comes back to this room by itself. Then pick your save file and continue the party "
+              "in the game's menu.");
+    g_ended = ENDED_RESTART;
+    t0 = GetTickCount();
+    while (GetTickCount() - t0 < 1500) {  // (the players hear it: FRAME `ended`, and the chat line)
+        net_receive();
+        net_send_all();
+        Sleep(20);
+    }
+    while (!rst_save_written() && GetTickCount() - t0 < 6000) Sleep(50);
+    say("frame %u: the save file is %s\n", g_rec.frame, rst_save_written() ? "written" : "NOT newer than the turn save");
+    if (g_room) {
+        rm_begin();
+        g_room->phase = RP_REOPEN;
+        rm_w(g_room->restart_plan, 300, plan);
+        rm_w(g_room->status, 400, "Restarting the match from the last turn ...");
+        rm_end();
+    }
+    room_quit("restarting the match from the last turn");
+}
+
+// Player: the host restarts the match: close; the launcher starts the game again and joins the same room.
+static void rst_guest(void) {
+    say("frame %u: the host restarts the match from the last turn\n", g_rec.frame);
+    if (g_room) {
+        rm_begin();
+        g_room->phase = RP_RESTART;
+        g_room->restart_kind = 1;
+        g_room->host_opts[0] = 0;
+        rm_w(g_room->status, 400, "The host is restarting the match from the last turn: your game opens again and "
+                                  "comes back to the room by itself.");
+        rm_end();
+    }
+    room_quit("the host restarts the match");
+}
+
+// Every frame (and while waiting): a restart asked for or announced?
+static void rst_tick(void) {
+    if (g_net == 1 && g_room && InterlockedExchange(&g_room->cmd_restart, 0)) g_restart_req = 1;
+    if (g_net == 1 && g_restart_req) rst_host();
+    if (g_net == 2 && g_ended == ENDED_RESTART) rst_guest();
 }
 
 // Host: compare every frame all seats have fingerprinted.
@@ -3200,6 +3390,7 @@ static void host_buffer_asks(uint32_t n);
 static void host_ports_asks(void);
 static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads_out) {
     uint32_t n = g_rec.frame;
+    rst_tick();
     if (g_net == 1) host_buffer_asks(n);
     if (g_net == 1) host_ports_asks();
     if (g_dchg_at && n >= g_dchg_at && g_delay != g_dchg_d) {  // a buffer change starts now (Lobby v2 group 3)
@@ -3409,6 +3600,7 @@ static void pop_waiting(void) {
 
 // The match is over (a player left, or the host said so): tell the guests (host), then play on alone.
 static uint32_t net_end(uint32_t* pads_out) {
+    rst_tick();
     if (!g_ended) {
         uint32_t m = waiting_for();
         int s = 0;
@@ -3436,6 +3628,7 @@ static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
     g_pending = 1;
     while (g_agreed_upto <= n || rs_hold(n)) {  // (rs_hold: stopped here for a repair)
         DWORD now = GetTickCount();
+        rst_tick();
         if (g_ended) return net_end(pads_out);
         // Out of patience: a minute (3 at the very start, while everyone's game loads) without the frame (plus a
         // minute for each Keep waiting).
@@ -3474,6 +3667,9 @@ static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
         say("frame %u (%u ms): waited for the network on %u frames, %u ms in all, longest %u ms; %u different so far\n",
             n, g_rec.ms, g_wait_frames, g_wait_ms, g_wait_max, g_mismatches);
         if (g_net == 1) say("    fingerprints compared for frames 0-%u\n", g_cmp_next ? g_cmp_next - 1 : 0);
+        if (g_rdram)  // (where the game is: screen, and on a board the turn, player and save setting)
+            say("    screen 0x%02X; board turn %d of %d, player %d, save setting %d\n", g_rec.omovl,
+                (int8_t)rd8(0x800CD05B), (int8_t)rd8(0x800CD05A), (int8_t)rd8(0x800CD067), (int8_t)rd8(0x800CD06A));
     }
     const uint32_t* a = g_agreed[n % NET_RING];
     memcpy(pads_out, a + 1, PAD_WORDS * 4);
@@ -3580,12 +3776,13 @@ static void finish_frame(uint32_t agreed, const uint32_t* pads_out) {
     }
 }
 
-// The game's save code (mod.c hooks): 0 _InitEeprom, 1 _ReadEeprom, 2 ReadEepromCommonBuf, 3 ReadEepromBox,
+// The game's save code (mod.c hooks): 0 _InitEeprom, 1 _ReadEeprom, 2 ReadEepromCommonBuf, 3 ReadEepromBox, (5 WriteEepromBox: a board / duel turn save)
 // 4 WriteEeprom. Logged with the frame; ones before the first frame wait until the log is open.
 static void save_events_say(void) {
-    static const char* names[] = {"_InitEeprom", "_ReadEeprom", "ReadEepromCommonBuf", "ReadEepromBox", "WriteEeprom"};
+    static const char* names[] = {"_InitEeprom", "_ReadEeprom", "ReadEepromCommonBuf", "ReadEepromBox", "WriteEeprom",
+                                   "WriteEepromBox"};
     for (; g_save_ev_said < g_save_ev_n && g_save_ev_said < 32; g_save_ev_said++)
-        say("save: %s at frame %u\n", names[g_save_ev[g_save_ev_said][0] % 5], g_save_ev[g_save_ev_said][1]);
+        say("save: %s at frame %u\n", names[g_save_ev[g_save_ev_said][0] % 6], g_save_ev[g_save_ev_said][1]);
 }
 EXPORT void NetSaveEvent(uint8_t* rdram, recomp_context* ctx) {
     (void)rdram;
@@ -3594,6 +3791,16 @@ EXPORT void NetSaveEvent(uint8_t* rdram, recomp_context* ctx) {
         g_save_ev[g_save_ev_n][1] = g_frame;
     }
     g_save_ev_n++;
+    if (((uint32_t)ctx->r[4] == 4 || (uint32_t)ctx->r[4] == 5) && g_rm_playing) {  // a save in the match, on a board
+        int ov = g_rec.omovl;
+        if ((ov >= 0x48 && ov <= 0x4E) || (ov >= 0x5B && ov <= 0x61)) {
+            SYSTEMTIME st;
+            GetSystemTime(&st);
+            SystemTimeToFileTime(&st, &g_turn_saved_ft);
+            g_turn_saves++;
+            say("frame %u: a turn save (%s)\n", g_frame, ctx->r[4] == 5 ? "WriteEepromBox" : "WriteEeprom");
+        }
+    }
     if (g_frame) save_events_say();
 }
 

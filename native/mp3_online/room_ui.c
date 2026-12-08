@@ -24,7 +24,8 @@ enum { ID_ROOM_COPY = 40, ID_ROOM_MANUAL, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_L
        ID_ROOM_KICK_GO, ID_ROOM_KICK_WHY, ID_ROOM_COPY_LOCAL, ID_ROOM_COPY_EXT, ID_ROOM_PORT, ID_ROOM_UPNP,
        ID_ROOM_CHECK, ID_ROOM_RECHECK, ID_ROOM_BAUTO, ID_ROOM_BMINUS, ID_ROOM_BPLUS, ID_ROOM_OV0, ID_ROOM_OV1,
        ID_ROOM_OV2, ID_ROOM_OV3, ID_ROOM_SAVE, ID_ROOM_REPLAY, ID_ROOM_PORT0, ID_ROOM_PORT1, ID_ROOM_PORT2,
-       ID_ROOM_PORT3, ID_ROOM_PAUTO, ID_ROOM_PORTS, ID_ROOM_MODE, ID_ROOM_GTAKE, ID_ROOM_GGIVE };
+       ID_ROOM_PORT3, ID_ROOM_PAUTO, ID_ROOM_PORTS, ID_ROOM_MODE, ID_ROOM_GTAKE, ID_ROOM_GGIVE,
+       ID_ROOM_RESTART };
 #define ROOM_TIMER 7
 #define GET_Y_LPARAM_(lp) ((int)(short)HIWORD(lp))
 #define DOOR_W 580  // the window's size: Host / Join page
@@ -66,7 +67,7 @@ static const wchar_t* SAVE_CHOICES[3] = {L"Host's (not kept)", L"None (new save)
 // The network mode (Lobby v2 group 6; RoomShm.mode_set / mode_host)
 #define MODE_COUNT 5
 static const wchar_t* MODE_CHOICES[MODE_COUNT] = {L"Fair", L"Host", L"Golf", L"Auto golf (Fair)", L"Auto golf (Host)"};
-static HWND g_rm_mlbl, g_rm_mode, g_rm_gtake, g_rm_gctl, g_rm_ggive;
+static HWND g_rm_mlbl, g_rm_mode, g_rm_gtake, g_rm_gctl, g_rm_ggive, g_rm_restart;
 static int g_mode_set;            // host: launcher.ini "mode"
 static DWORD g_gg_pick_at;        // host: when control was last given from the list
 enum { PANEL_CHAT, PANEL_ADV, PANEL_KICK, PANEL_QUICK, PANEL_CHECK, PANEL_PORTS };
@@ -551,6 +552,8 @@ static void room_build(HINSTANCE inst) {
     g_rm_ggive = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 16, 273, 180, 240, ID_ROOM_GGIVE);
     SendMessageW(g_rm_ggive, WM_SETFONT, (WPARAM)g_font_list, 0);
     g_rm_gctl = mk(L"STATIC", L"", SS_LEFT, 16, 277, 280, 22, 0);
+    // host, in the match: restart from the last turn (Lobby v2 group 7b; where Mode is before the match)
+    g_rm_restart = mk(L"BUTTON", L"Restart from this turn", WS_TABSTOP, 452, 576, 172, 28, ID_ROOM_RESTART);
     g_mk_dy_from = 1 << 30;
     g_mk_dy = 0;
     g_rm_hint = mk(L"STATIC", L"", SS_LEFT, 16, 616 + LIST_DY, 748, 48, 0);  // (below the moved bottom row)
@@ -579,7 +582,7 @@ static HWND* room_all(size_t* n) {
                    g_rm_blbl, g_rm_bauto, g_rm_bminus, g_rm_bval, g_rm_bplus, g_rm_bnote, g_rm_binfo, g_ov_lbl,
                    g_ov_chk[0], g_ov_chk[1], g_ov_chk[2], g_ov_chk[3], g_rm_slbl, g_rm_save, g_rm_replay, g_rm_ports,
                    g_pt_lbl[0], g_pt_lbl[1], g_pt_lbl[2], g_pt_lbl[3], g_pt_cb[0], g_pt_cb[1], g_pt_cb[2], g_pt_cb[3],
-                   g_pt_auto, g_pt_note, g_rm_mlbl, g_rm_mode, g_rm_gtake, g_rm_ggive, g_rm_gctl};
+                   g_pt_auto, g_pt_note, g_rm_mlbl, g_rm_mode, g_rm_gtake, g_rm_ggive, g_rm_gctl, g_rm_restart};
     *n = sizeof list / sizeof *list;
     memcpy(all, list, sizeof list);
     return all;
@@ -768,6 +771,7 @@ static void room_mode_tick(int asking) {
         }
     }
     show_if(g_rm_gtake, on && golf && !host && mine);
+    show_if(g_rm_restart, on && host && playing);
     show_if(g_rm_ggive, on && golf && host);
     show_if(g_rm_gctl, on && playing && g_rs.mode_host != 0 && !(golf && host));
     {
@@ -1191,6 +1195,12 @@ static int room_command(int id, int code) {
         WritePrivateProfileStringW(L"launcher", L"mode", b, g_ini);
         return 1;
     }
+    case ID_ROOM_RESTART:
+        if (ask_yes(L"Restart the match from the start of the last turn?\n\nEvery game closes and opens again with "
+                    L"your save as it was then, and everyone comes back to this room by itself. Then everyone "
+                    L"picks the save file and continues the party in the game's menu."))
+            InterlockedExchange(&g_room->cmd_restart, 1);
+        return 1;
     case ID_ROOM_GTAKE:
         InterlockedExchange(&g_room->golf_take, 1);
         return 1;

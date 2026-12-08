@@ -52,6 +52,10 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            every chat says both were repaired; nothing differs after the repairs. Round 19: the same in Golf mode
            with Luigi having control. Round 18: a repair that can't work (MP3NET_TEST_REPAIR_SKIP): three
            "Couldn't repair" lines, the last one saying to leave and start a new match.
+  round 20 (Lobby v2 group 7b): restart from the last turn: quick_start built with -Save in both online copies;
+           a turn save, the host presses Restart from this turn: both games close, the room opens again with
+           the same code, Luigi comes back by himself, the match starts again with the same ports and the match's
+           save; no difference after. (Run after a round that made the online copies.)
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
@@ -81,7 +85,8 @@ ID_ROOM_BAUTO, ID_ROOM_BMINUS, ID_ROOM_BPLUS, ID_ROOM_OV0 = 62, 63, 64, 65
 OB_EDIT, OB_SEND, OB_CHK0 = 101, 102, 104  # the game's F6 box (overlay.c)
 ID_ROOM_SAVE, ID_ROOM_REPLAY = 69, 70
 ID_ROOM_PORT0, ID_ROOM_PAUTO, ID_ROOM_PORTS = 71, 75, 76
-ID_ROOM_MODE, ID_ROOM_GTAKE, ID_ROOM_GGIVE = 77, 78, 79
+ID_ROOM_MODE, ID_ROOM_GTAKE, ID_ROOM_GGIVE, ID_ROOM_RESTART = 77, 78, 79, 80
+QS_SAVE = r'D:\Projects\mp3-online-test\qs_save\mp3_quick_start.nrm'  # quick_start built with -Save (turn saves)
 CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'  # (MIT; used where it is)
 HOST_PORT = 27016  # the launcher's host port (launcher.c PORT)
 RC_ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -530,7 +535,7 @@ try:
         shot(H, '1-host-empty-room')
         for d, nm in ((P2, NAMES[1]), (P3, NAMES[2]), (P4, NAMES[3])):
             start(d, ['--join', code, '--name', nm])
-        ok &= wait_for(lambda: all('"%s"' % n in logs(H) for n in NAMES[1:]), 90, 'the host sees all three names')
+        ok &= wait_for(lambda: all('"%s"' % n in logs(H) for n in NAMES[1:4]), 90, 'the host sees all three names')
         ok &= wait_for(lambda: 'Waiting for Luigi to press Ready' in texts(H), 60, 'host: waiting for Ready')
         shot(H, '2-host-room-full')
         shot(P2, '3-player-room-not-ready')
@@ -1356,6 +1361,57 @@ try:
         ok &= n == 3 and all(game_pids(d) for d in (H, P2))
         kill_all()
         time.sleep(3)
+    if 20 in ROUNDS:
+        log('--- round 20: restart from the last turn (quick_start that saves every turn)')
+        qs = [os.path.join(d, 'MP3 Online', 'mods', 'mp3_quick_start.nrm') for d in (H, P2)]
+        for q in qs:
+            shutil.copy(q, q + '.normal')
+            shutil.copy(QS_SAVE, q)
+        starts_before = logs(H).count('pressed Start match')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'])
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 120, 'host: everyone ready (2 PCs)')
+        press(H, ID_ROOM_PORTS)
+        time.sleep(1)
+        pick_port(H, 0, 5)  # port 1 = Luigi (the board's human player), port 2 = Mario
+        pick_port(H, 1, 1)
+        ok &= wait_for(lambda: 'port 1: Luigi, port 2: Mario' in chat_text(H), 10, 'ports: Luigi on port 1')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: 'a turn save' in logs(H).split('pressed Start match')[-1], 360, 'a turn save on the host')
+        time.sleep(3)
+        press(H, ID_ROOM_RESTART)
+        ok &= wait_for(lambda: all('Restarting from the start of the last turn' in chat_text(d) for d in (H, P2)), 20,
+                       'every chat: restarting')
+        ok &= wait_for(lambda: 'the room keeps its code' in logs(H), 60, "the host's room opens again with its code")
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before + 1, 150,
+                       'everyone back: the match starts again by itself')
+        ok &= wait_for(lambda: 'Everyone is back: the match starts again' in chat_text(P2), 20, "Luigi's chat says so")
+        log('  host chat:', chat_text(H)[-600:])
+        shot(H, 'g7b-1-host-restarted')
+        shot(P2, 'g7b-2-luigi-restarted')
+        text_h, text_l = logs(H), logs(P2)
+        log('  host:', [l.strip()[:160] for l in text_h.splitlines() if 'RESTART' in l or 'save file is' in l or
+                         'keeps its code' in l or 'plays on saves' in l][-4:])
+        got = [l.split('code ')[1].strip(') \r') for l in text_l.splitlines() if "got the host's save" in l]
+        hplay = [l.split('code ')[1].strip(') \r') for l in text_h.splitlines() if 'host plays on saves' in l]
+        log("  Luigi got saves:", got, "| the host played on:", hplay)
+        ok &= len(got) >= 2 and len(hplay) >= 2 and got[-1] == hplay[-1] and hplay[-1] != hplay[-2]
+        ports_ok = 'port 1: Luigi, port 2: Mario' in chat_text(H)
+        log('  the same ports after the restart:', ports_ok)
+        diffs_before = logs(H).count('DIFFERENT')
+        time.sleep(40)
+        diffs = logs(H).count('DIFFERENT') - diffs_before
+        alive = all(game_pids(d) for d in (H, P2))
+        log('  DIFFERENT after the restart:', diffs, '| both running:', alive)
+        ok &= diffs == 0 and alive and ports_ok
+        kill_all()
+        time.sleep(3)
+        for q in qs:
+            shutil.move(q + '.normal', q)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
         if rnd not in ROUNDS:
             continue

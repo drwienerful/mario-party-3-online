@@ -782,6 +782,84 @@ static void game_ended(void) {
         phase = (int)g_rs.phase;
         wcscpy(why, g_rs.status);
     }
+    if (online && phase == RP_REOPEN) {  // host: restart from the last turn (Lobby v2 group 7b): open the room again
+        wchar_t from[MAX_PATH], to[MAX_PATH], code[64], plan[300];
+        int ok;
+        swprintf(from, MAX_PATH, L"%ls\\saves\\mp3_netplay\\online.bin", g_online);
+        swprintf(to, MAX_PATH, L"%ls\\saves\\mp3_netplay\\restart.bin", g_online);
+        wcscpy(code, g_rs.code);
+        wcscpy(plan, g_rs.restart_plan);
+        status(L"Restarting the match from the last turn: opening the room again ...");
+        UpdateWindow(g_status);
+        if (g_match_played && g_save_set != SAVE_KEEP) {  // (the replay of the match so far; a kept save waits for the end)
+            wchar_t more[800];
+            after_match(more, 800);
+        }
+        g_match_played = 0;
+        ok = code[0] && copy_file(from, to);
+        if (ok) {
+            SetEnvironmentVariableW(L"MP3NET_REUSE_CODE", code);
+            SetEnvironmentVariableW(L"MP3NET_RESTART_SAVE", to);
+            SetEnvironmentVariableW(L"MP3NET_AUTO_START", plan);
+            ok = launch(1, 1, NULL, 0);
+            SetEnvironmentVariableW(L"MP3NET_REUSE_CODE", NULL);
+            SetEnvironmentVariableW(L"MP3NET_RESTART_SAVE", NULL);
+            SetEnvironmentVariableW(L"MP3NET_AUTO_START", NULL);
+        }
+        if (ok) {
+            room_show(1);
+            room_tick();
+            set_buttons();
+            return;
+        }
+        room_show(0);
+        status(L"Couldn't restart the match (the match's save or the room code was missing). Open your room again "
+               L"and start a new match.");
+        set_buttons();
+        return;
+    }
+    // A rejoin's game that closed before it even reached the room (seen once in tests, exit code 0 and no netplay
+    // log: the game itself, before the mod ran): try again, twice at most.
+    static int rejoin_tries;
+    if (online && rejoin_tries > 0 && phase == RP_CONNECTING) {
+        int ok;
+        rejoin_tries--;
+        status(L"The game closed while joining the room again after the restart: trying again ...");
+        UpdateWindow(g_status);
+        SetEnvironmentVariableW(L"MP3NET_REJOIN", L"1");
+        ok = launch(1, 0, g_room_last_code, 0);
+        SetEnvironmentVariableW(L"MP3NET_REJOIN", NULL);
+        if (ok) {
+            room_show(1);
+            room_tick();
+            set_buttons();
+            return;
+        }
+    }
+    if (phase != RP_CONNECTING) rejoin_tries = 0;
+    if (online && phase == RP_RESTART && g_rs.restart_kind == 1) {  // player: the host restarts the match: join again
+        int ok;
+        rejoin_tries = 2;
+        status(L"The host is restarting the match from the last turn: joining the room again ...");
+        UpdateWindow(g_status);
+        if (g_match_played) {
+            wchar_t more[800];
+            after_match(more, 800);
+        }
+        g_match_played = 0;
+        SetEnvironmentVariableW(L"MP3NET_REJOIN", L"1");
+        ok = launch(1, 0, g_room_last_code, 0);
+        SetEnvironmentVariableW(L"MP3NET_REJOIN", NULL);
+        if (ok) {
+            room_show(1);
+            room_tick();
+            set_buttons();
+            return;
+        }
+        room_show(0);
+        set_buttons();
+        return;
+    }
     if (online && phase == RP_RESTART) {  // the host's mods and/or options: put them in place, join the same room again
         int opts = host_opts_apply(g_rs.host_opts), ok;
         status(opts ? L"Using the host's game options ..." : L"Putting the host's mods in place ...");

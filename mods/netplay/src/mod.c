@@ -50,6 +50,8 @@ RECOMP_IMPORT(".", u32 NetSaveSwitch(void));
 RECOMP_IMPORT("*", void recomp_change_save_file(const char* name));
 RECOMP_HOOK("_InitEeprom") void netplay_save_ev0(void) { NetSaveEvent(0); }
 RECOMP_HOOK("WriteEeprom") void netplay_save_ev4(void) { NetSaveEvent(4); }
+// A board / duel game saving its turn (Lobby v2 group 7b: restart from the last turn needs one)
+RECOMP_HOOK("WriteEepromBox") void netplay_save_ev5(s8 file) { (void)file; NetSaveEvent(5); }
 static int sSaveAsked;
 static void note_frame(void);
 static void note_status(u32 st);

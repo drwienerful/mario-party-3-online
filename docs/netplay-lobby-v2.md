@@ -777,3 +777,39 @@ B = "restart from this turn" with the host's save, used when A doesn't work (gro
   topmost, hide them while the game is minimised (and drop topmost when another app is in front), and keep them
   moving with the game window. Check every one of them, with a test that minimises the game and looks for any of
   our windows still visible.
+
+## 17. Group 7b built: restart from this turn (2026-12-08; launcher + netplay 0.12.0)
+
+B of decision 2: when a repair can't fix a game, everyone goes back to the last turn the party saved.
+
+- **When:** the host's third failed repair of a player, or the host presses **Restart from this turn** in the room
+  (asks first). Only works if the party saved a turn in this match (the game's own "Save every turn" / "Save this
+  turn" option); otherwise the chat says "Can't restart from this turn: this party hasn't saved a turn ... leave
+  (F8) and start a new match."
+- **How** (`netplay.c` "Restart from this turn", `launcher.c` game_ended, `punch.c` MP3NET_REUSE_CODE):
+  1. The DLL counts the game's turn saves (the hook on WriteEepromBox / WriteEeprom while on a board).
+  2. Restart: the host says so in the chat, tells every game "the match restarts" for 1.5 s, waits until its
+     online.bin (the match's save) is written, then closes its game. Every player's game closes too.
+  3. The host's launcher copies the match's save to `saves\mp3_netplay\restart.bin` and opens the room again with
+     the same room code; the players' launchers rejoin by themselves (up to 2 minutes) and are Ready at once.
+  4. When everyone is back with the same ports, the match starts again by itself on that save. The chat says
+     "Everyone is back: the match starts again. Pick your save file and continue the party in the game's menu."
+- **Your ROM rule:** only the save (as before) goes over the network; nothing else changes.
+- **Limits:** the party goes back to the start of the last saved turn (what was played since is lost); players pick
+  "continue" themselves in the game's menu (every PC sees the same menu, so that stays in step).
+- **Tests:** round 20: quick_start built with `-Save` (saves every turn; it now also sets the save's own option,
+  since a new board copies the save setting from there, and fast text) in both copies; waits for a turn save, the
+  host presses Restart, checks the room code is the same, both come back with the same ports and the same save,
+  and nothing differs afterwards. The 900-frame status lines in the logs now also say the screen, board turn,
+  player and save setting.
+- **Two traps of keeping the room code** (found by round 20): the same code means the same network key and the same
+  online mailbox. (1) The old host's last "restarting" packets could reach a player's new game and look like the new
+  match starting: a player now ignores "the match ended" packets until it has the start. (2) The reopened host read
+  the player's old join note from before the restart, gave it the place, and freed it before the player's new game
+  got there ("lost our place"): after a restart a player whose place was freed asks for a place again (3 times at
+  most) instead of closing. The launcher also tries a rejoin again (twice at most) if the game closes before it
+  reaches the room.
+- **Results (2026-12-08):** round 20 passed (first turn save after 139 s; everyone back and started 4 s after the
+  restart; Luigi got the host's new save; same ports; nothing differed in the next 40 s). Round 18 passed with it.
+- **Regression (2026-12-08):** rounds 1, 4, 8, 9, 10, 17 passed (round 1 first timed out only on its own check
+  waiting for a fifth name, "Wario", since group 5's name list: fixed in the test).

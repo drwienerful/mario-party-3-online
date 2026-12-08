@@ -15,7 +15,7 @@
 #include <stdint.h>
 
 #define ROOM_MAGIC 0x4D52334Du  // "M3RM"
-#define ROOM_VERSION 7  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
+#define ROOM_VERSION 8  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
                         // (the game check table, the host's options for a restart); 4: group 3 (buffer, overlay);
                         // 5: group 4 (save data, replays); 6: group 5 (ports, 8 PCs); 7: group 6 (network modes)
 #define ROOM_SEATS 8  // PCs in a room (Lobby v2 group 5: up to 8; 4 play, the rest watch)
@@ -32,6 +32,7 @@ enum {
     RP_RESTART = 4,     // player: got the host's mods; the game closes, the launcher puts them in place and rejoins
     RP_PLAYING = 5,     // the match started (the launcher brings the game window to the front)
     RP_ENDED = 6,       // the room is gone: `status` says why (removed, the host closed it, couldn't connect, ...)
+    RP_REOPEN = 7,      // host: restart from the last turn (group 7b): open the room again with `restart_plan`
 };
 enum {  // RoomPlayer.mods
     RM_UNKNOWN = 0,  // not known yet
@@ -132,6 +133,9 @@ typedef struct {
     uint32_t mode_host;      // the host's (on the host the same as mode_set; in the match the one in use)
     uint32_t control;        // in the match: seat + 1 of the PC that makes the frames now (0 = Fair: the host waits
                              // for everyone)
+    // restart from the last turn (Lobby v2 group 7b)
+    uint32_t restart_kind;   // RP_RESTART: 1 = the host restarts the match (rejoin; no mods or options to put in)
+    wchar_t restart_plan[300];  // RP_REOPEN: "PCs|name/controller|..." per game port, for MP3NET_AUTO_START
     // ---- written by the launcher ----
     volatile long ready;        // player: 1 = Ready (a state)
     volatile long cmd_start;    // host: 1 = Start match
@@ -152,6 +156,7 @@ typedef struct {
     volatile long mode_set;     // host: the network mode (until the match starts)
     volatile long golf_take;    // golf, in the match: 1 = this PC takes control (the launcher's button)
     volatile long golf_give;    // golf, host, in the match: seat + 1 to give control to
+    volatile long cmd_restart;  // host, in the match: 1 = restart from the last turn (the launcher's button)
     volatile long overlay;      // on-screen in the match: bit 0 ping, 1 buffer, 2 messages, 3 who's lagging; bit 31 =
                                 // set (0 = all on)
 } RoomShm;

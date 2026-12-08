@@ -270,6 +270,12 @@ static void note_room_closed(void) {
     if (g_short && g_net == 1 && g_mb_on) note_post_ex(NOTE_CLOSED, &z, 1, 3000);
 }
 // The log was opened under the number the player started with; the host gave another: rename it.
+// Player, after a restart: the host freed the place it gave us: post a JOIN note again and take the new number.
+static void punch_ask_again(void) {
+    g_seat_given = -1;
+    g_seat_ready = 0;
+    g_note_at = 0;
+}
 static void report_reseat(int old) {
     char a[MAX_PATH], b[MAX_PATH];
     if (!g_report || old == g_seat) return;
@@ -568,6 +574,14 @@ static void punch_host_setup(void) {
     BCryptGenRandom(NULL, (PUCHAR)&g_key, sizeof g_key, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
     GetEnvironmentVariableA("MP3NET_CODE_DIR", g_code_dir, sizeof g_code_dir);
     BCryptGenRandom(NULL, g_secret, SECRET_N, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    {  // MP3NET_REUSE_CODE: after a restart from the last turn (Lobby v2 group 7b) the room keeps its code
+        char code[64];
+        uint8_t sec[SECRET_N];
+        if (GetEnvironmentVariableA("MP3NET_REUSE_CODE", code, sizeof code) && read_short(code, sec)) {
+            memcpy(g_secret, sec, SECRET_N);
+            say("network: the room keeps its code after the restart\n");
+        }
+    }
     if (mb_start(g_secret, SECRET_N)) {  // short codes: the key comes from the secret
         g_short = 1;
         g_key = secret_key();
@@ -705,6 +719,7 @@ static int punch_packet(const char* pkt, int n, const struct sockaddr_in* from) 
     if (g_net == 2 && (g_test_deaf || (g_test_via.sin_port && (from->sin_addr.s_addr != g_test_via.sin_addr.s_addr ||
                                                                 from->sin_port != g_test_via.sin_port))))
         return 1;  // (tests: not from the host's only address, or nothing from the host at all)
+    if (g_net == 2 && !g_start_seen && h.type == PK_FRAME && h.ended) return 1;  // (an old match's last FRAMEs)
     if (g_net == 2 && !g_peer_locked) {  // the first host address that answers is the one to use
         char t[32];
         Ep e = {from->sin_addr.s_addr, from->sin_port};

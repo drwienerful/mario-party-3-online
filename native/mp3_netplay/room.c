@@ -132,6 +132,7 @@ static void room_quit(const char* why) {
 static void room_hello_body(RoomHello* b) {
     memset(b, 0, sizeof *b);
     snprintf(b->name, sizeof b->name, "%s", g_rm_name[0]);
+    if (g_rejoin && g_room && !g_room->ready) InterlockedExchange(&g_room->ready, 1);  // (after a restart: Ready)
     b->ready = g_room ? (g_room->ready != 0) : 1;
     snprintf(b->ver, sizeof b->ver, "%s", NETPLAY_VERSION);
 }
