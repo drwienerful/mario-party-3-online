@@ -731,3 +731,49 @@ User: "Yes, group 6".
   control changes (or 3 s after a pick that didn't take).
 - **Not tested:** two real PCs; F7 pressed by a person (tests use MP3NET_TEST_GOLF); Auto golf (Fair); a
   duel board.
+
+## 15. Group 7a built: repair (resync from the host) (2026-12-08; launcher + netplay 0.12.0)
+
+User, decision 2: "Both: A, then B". A = the host sends only the parts of game memory that differ (this group, 7a).
+B = "restart from this turn" with the host's save, used when A doesn't work (group 7b, next).
+
+- **When:** automatic. As soon as the host's checker finds a player's game out of step, the chat says so ("...
+  Repairing it: the host sends the parts of game memory that differ.") and the repair starts. One repair at a time;
+  each player gets up to 3 a match. `MP3NET_NO_REPAIR=1` turns it off (the old line, "leave (F8) and start a new
+  match").
+- **How** (`native/mp3_netplay/netplay.c`, "Repair"; packet RSYNC 16, NetHead `rs_*`):
+  1. The host picks a frame R past any frame that player can have played (newest agreed frame + the max buffer +
+     15) and tells that player in its FRAME packets. A player already past R says so, and the host picks a new R.
+  2. At R the host keeps a copy of its memory with the noise ranges blanked (screen buffers, sound: never compared,
+     never sent). The player's game stops at R and makes the same copy of its own.
+  3. The player sends its fingerprints of the 256 areas of 32 KB; the host answers with the areas that differ and
+     its fingerprint of each (more than 100 differing = not repairable this way). The player asks for the
+     fingerprints of the 256-byte pieces in those areas, then for the pieces that differ, and writes them into its
+     memory (never into its own noise ranges). It checks every area now matches the host's and plays on.
+  4. The host checks the next 60 frames: all equal = "Repaired: X's game matches the host's again (N KB of game
+     memory sent)." Different again, or the player says it didn't match, or no answer in 35 s = "Couldn't repair
+     X's game (why). Trying again." (the third time: "...to be safe, leave (F8) and start a new match").
+- **Your ROM rule:** only 256-byte pieces that differ go over the network. Everything loaded from the ROM (code,
+  pictures) is the same on every PC (the game check compares the ROMs' hashes), so it never differs and is never
+  sent.
+- **Limits:** the game's threads and sound keep some state outside game memory, which no copy can fix; then the
+  check after the repair finds a difference again and says so (group 7b will restart from the turn instead). The
+  player's game stands still for the repair (usually well under a second). The repaired player's own replay won't
+  play back past R (the host's replay is fine: the host's game never changes).
+- **Tests** (`tools/np_room_test.py`): round 17: 3 PCs, Luigi put out of step at frame 600 and Peach at 700
+  (`MP3NET_BREAK_AT`): both repaired, one after the other, and nothing differs after the repairs. Round 19: the same
+  in Golf mode with Luigi having control (the PC that makes the frames is the one repaired). Round 18: a repair
+  that can't work (`MP3NET_TEST_REPAIR_SKIP=1`: Luigi takes the pieces but doesn't write them): three "Couldn't
+  repair" lines, the last one saying to leave and start a new match.
+- **Results (2026-12-08):** round 17 passed 3 times (repairs took 0.1 s and 5-17 KB; through bad Wi-Fi 0.4 s), also with the breaks on the board (frame 2400: one 256-byte piece each). Round 19 and round 18 passed. Regression: rounds 9, 10, 11, 4, 5 passed in the first run (round 9 then failed only on its own count of earlier rounds' lines: fixed in the test). STILL TO DO: the last regression run was stopped part-way (the PC was shut down) and showed timeouts in rounds 7 and 8 (joining and the options restart), which passed in the run before; rerun rounds 7 and 8 first. Seen once: in the frame-2400 run both players differed at frame 0 and matched again by themselves (the repair found 0 areas differing); not chased.
+
+## 16. Later: the user's list
+
+- **In-match windows must stay with the game** (user, 2026-12-08: "the interface and chat, as well as status display
+  messages do not minimize with the client ... these messages should be attached to the game"). Today the netplay
+  DLL's own windows (overlay chat lines `mp3net_ovline`, the F6 box `mp3net_ovbox`, the corner note, the in-match
+  box `mp3net_matchbox`, the "Waiting for ..." box `mp3net_waiting`) are separate always-on-top popups. They stay on
+  screen when the game is minimised or behind another window. Fix: make the game window their owner instead of
+  topmost, hide them while the game is minimised (and drop topmost when another app is in front), and keep them
+  moving with the game window. Check every one of them, with a test that minimises the game and looks for any of
+  our windows still visible.

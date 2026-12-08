@@ -618,6 +618,7 @@ enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4, PK_SET = 5, PK_SAV
 // MADE guest -> host: agreed packets this guest made (first, count).
 #define PK_RELAY 14
 #define PK_MADE 15
+#define PK_RSYNC 16  // Lobby v2 group 7: a repair's questions (guest) and answers (host)
 // areas: a byte per named area (players, board and turn, game-wide, story), folded from its hash, so the host can say
 // roughly where a difference is (Lobby v2 group 2).
 typedef struct { uint64_t sum; uint32_t frame, omovl, ms, areas; } NetDigest;
@@ -648,6 +649,10 @@ typedef struct {
     // guest has (RELAY). RELAY: rseat = whose reports.
     uint32_t mode, golf_at, golf_seat, golf_prev, golf_seq, golf_stop, golf_stopped, golf_req, made_has, rseat;
     uint32_t rhas[MAX_SEATS];
+    // Lobby v2 group 7 (repair). FRAME: rs_seq / rs_at: repair number rs_seq is at frame rs_at (0 = none for you).
+    // INPUT: rs_done = the repair this guest finished (rs_ok = 1: its memory matches the host's now; rs_n = bytes
+    // taken), rs_missed = one it heard of too late (it was past that frame). RSYNC: rs_seq, rs_kind (RS_*), rs_n.
+    uint32_t rs_seq, rs_at, rs_kind, rs_n, rs_done, rs_ok, rs_missed;
 } NetHead;
 
 static SOCKET g_sock = INVALID_SOCKET;
@@ -746,6 +751,42 @@ static void snap_save(uint32_t f, const char* why) {
     say("frame %u: saved RDRAM (%s): %s\n", f, why, path);
 }
 #define NET_WAIT_FROM 60                       // frames before this wait for the other copies to start: not counted
+
+// ---- Repair (Lobby v2 group 7): the settings and state (the code is next to host_compare) ----
+#define RS_PIECE 256u
+#define RS_PIECES (RDRAM_SIZE / RS_PIECE)              // 32768
+#define RS_PER_AREA (BUCKET_SIZE / RS_PIECE)           // 128 pieces in an area
+#define RS_MAX_AREAS 100                               // more differ than this (3 MB): not repairable this way
+#define RS_TRIES 3
+#define RS_CHECK 60                                    // frames after R that must match
+#define RS_GIVE_UP 20000                               // ms a player's game waits at R before giving up
+#define RS_PER_PKT 6                                   // pieces in one RSYNC packet
+enum { RS_AREAS = 1, RS_DIFF = 2, RS_ASK_PFP = 3, RS_PFP = 4, RS_ASK_PCS = 5, RS_PCS = 6 };
+static uint8_t* g_rs_mem;              // this PC's memory at R, noise blanked (made at the first repair: 8 MB)
+static uint32_t g_rs_seq, g_rs_at;     // the repair now: its number and frame R (host: 0 = none running)
+static int g_rs_seat = -1;             // host: whose game it repairs
+static int g_rs_have;                  // host: reached R (g_rs_mem, g_rs_area are R's)
+static uint64_t g_rs_area[BUCKETS];    // host: its area fingerprints at R
+static uint64_t g_rs_their[BUCKETS];   // host: the player's
+static uint32_t g_rs_their_got;        //   (bit 0: areas 0-127 came, bit 1: 128-255)
+static int g_rs_ndiff = -1;            // the areas that differ (-1 = not known yet)
+static uint32_t g_rs_diff[RS_MAX_AREAS];
+static uint64_t g_rs_dhash[RS_MAX_AREAS];  // guest: the host's fingerprint of each of them
+static DWORD g_rs_t;                   // when it started (host: scheduled; guest: stopped at R)
+static int g_rs_tries[MAX_SEATS];      // host: repairs so far, per seat
+static uint32_t g_rs_last[MAX_SEATS];  // host: the R of the seat's latest repair (differences up to it are known)
+static uint32_t g_rs_check[MAX_SEATS]; // host: frames up to this must match (0 = not checking)
+static uint32_t g_rs_kb[MAX_SEATS];    // host: what the latest repair sent (bytes)
+static int g_rs_off;                   // MP3NET_NO_REPAIR=1: never repair (only the out-of-step line, as before)
+static int g_rs_test_skip;             // MP3NET_TEST_REPAIR_SKIP=1 (guest): take the pieces but don't write them
+// guest
+static int g_rs_stage;                 // 0 none, 1 told (going to R), 2 stopped at R, repairing
+static uint32_t g_rs_done, g_rs_ok, g_rs_bytes, g_rs_missed;  // for the host (INPUT)
+static uint8_t g_rs_pfp_got[RS_MAX_AREAS];
+static uint8_t g_rs_need[RS_PIECES / 8], g_rs_got[RS_PIECES / 8];
+static uint32_t g_rs_need_n, g_rs_got_n, g_rs_ask_goal;
+static DWORD g_rs_sent;
+static uint32_t g_played;              // frames whose agreed packet this PC has used (frame g_played is next)
 
 static const uint8_t* g_rdram;
 
@@ -2218,6 +2259,8 @@ static void net_setup(void) {
     }
 joined:
     if (GetEnvironmentVariableA("MP3NET_GIVE_UP", buf, sizeof buf) && atoi(buf) > 0) g_give_up = (DWORD)atoi(buf) * 1000;
+    if (GetEnvironmentVariableA("MP3NET_NO_REPAIR", buf, sizeof buf) && atoi(buf)) g_rs_off = 1;
+    if (GetEnvironmentVariableA("MP3NET_TEST_REPAIR_SKIP", buf, sizeof buf) && atoi(buf)) g_rs_test_skip = 1;
     if (GetEnvironmentVariableA("MP3NET_SNAPS", buf, sizeof buf) && atoi(buf) > 0) {
         g_snap_n = (uint32_t)atoi(buf);
         if (g_snap_n > 64) g_snap_n = 64;
@@ -2292,6 +2335,7 @@ static void host_send(int s) {
     h.golf_seq = g_golf_seq;
     h.golf_stop = g_golf_asked && s == g_golf_seat;
     h.made_has = g_agreed_upto;
+    if (g_rs_seat == s) h.rs_seq = g_rs_seq, h.rs_at = g_rs_at;
     h.first = g_guest_has[s] < g_delay0 ? g_delay0 : g_guest_has[s];
     h.count = h.first < g_agreed_upto ? g_agreed_upto - h.first : 0;
     if (h.count > NET_BATCH) h.count = NET_BATCH;
@@ -2342,6 +2386,10 @@ static void guest_send(void) {
     if (g_golf_req) g_golf_req = 0, g_golf_req_t = GetTickCount() | 1;
     h.golf_req = g_golf_req_t && GetTickCount() - g_golf_req_t < 2000;
     for (int k = 0; k < MAX_SEATS; k++) h.rhas[k] = g_rep_upto[k];
+    h.rs_done = g_rs_done;
+    h.rs_ok = g_rs_ok;
+    h.rs_n = g_rs_bytes;
+    h.rs_missed = g_rs_missed;
     h.techo = g_tstamp_in;
     h.thold = g_tstamp_in ? GetTickCount() - g_tstamp_at : 0;
     h.count = h.first < g_rep_upto[g_seat] ? g_rep_upto[g_seat] - h.first : 0;
@@ -2629,6 +2677,7 @@ static void host_ports_asks(void) {
 // Host: a seat's game went out of step: once per seat, a line in the room's chat (every PC's launcher) saying when
 // and roughly where (Lobby v2 group 2; Dolphin says "Possible desync detected: X might have desynced at frame N").
 static int g_desync_said[MAX_SEATS];
+static int rs_can(int s);
 static void desync_line(uint32_t f, int s, const NetDigest* mine, const NetDigest* o) {
     static const char* AREA[4] = {"the players' coins, stars, items or places", "the board or the turn",
                                   "game-wide state", "story mode"};
@@ -2641,9 +2690,297 @@ static void desync_line(uint32_t f, int s, const NetDigest* mine, const NetDiges
             k += (size_t)snprintf(where + k, k < sizeof where ? sizeof where - k : 0, "%s%s", k ? "; " : "", AREA[a]);
     }
     if (!k) snprintf(where, sizeof where, "other game memory, such as a random number");
-    room_line(RL_WARN, -1, "", "%s's game went out of step with the host's at frame %u (%u:%02u in). Differs in: %s. "
-              "Their game may now show something else: to be safe, leave (F8) and start a new match.",
-              g_rm_name[s][0] ? g_rm_name[s] : "A player", f, secs / 60, secs % 60, where);
+    if (rs_can(s))
+        room_line(RL_WARN, -1, "", "%s's game went out of step with the host's at frame %u (%u:%02u in). Differs in: "
+                  "%s. Repairing it: the host sends the parts of game memory that differ.",
+                  g_rm_name[s][0] ? g_rm_name[s] : "A player", f, secs / 60, secs % 60, where);
+    else
+        room_line(RL_WARN, -1, "", "%s's game went out of step with the host's at frame %u (%u:%02u in). Differs in: "
+                  "%s. Their game may now show something else: to be safe, leave (F8) and start a new match.",
+                  g_rm_name[s][0] ? g_rm_name[s] : "A player", f, secs / 60, secs % 60, where);
+}
+
+// ---- Repair (Lobby v2 group 7, docs/netplay-lobby-v2.md section 15) ----
+// When a player's game goes out of step, the host picks a frame R a little ahead (past any frame that player can have
+// played). At R both PCs keep a copy of their memory with the noise ranges blanked (screen buffers, sound: they're
+// never compared). The player's game stops at R while it asks the host, in turn: which 32 KB areas differ (it sends
+// its fingerprint of each area), the fingerprints of the 256-byte pieces in those areas, then the pieces that differ.
+// It writes them into its memory (never into its noise ranges), checks the areas now match, and plays on. Only
+// pieces that differ ever go over the network: the parts loaded from the ROM are the same on every PC (the game
+// check compares the ROMs' hashes), so they never differ and are never sent. The host then checks the next 60
+// frames' fingerprints: all equal = repaired. Each player gets up to 3 repairs a match.
+
+static int rs_can(int s) { return !g_rs_off && g_rs_tries[s] < RS_TRIES; }
+
+// A copy of this frame's memory with the noise ranges blanked (build_active's list, this frame's).
+static int rs_snapshot(void) {
+    if (!g_rs_mem) g_rs_mem = (uint8_t*)malloc(RDRAM_SIZE);
+    if (!g_rs_mem) return 0;
+    memcpy(g_rs_mem, g_rdram, RDRAM_SIZE);
+    for (int i = 0; i < g_act_n; i++) memset(g_rs_mem + g_act_lo[i], 0, g_act_hi[i] - g_act_lo[i]);
+    return 1;
+}
+static uint64_t rs_piece_fp(uint32_t p) {
+    return hash_words(g_rs_mem + (size_t)p * RS_PIECE, RS_PIECE, 0x9E3779B97F4A7C15ull ^ p);
+}
+// Write a piece of the host's memory into the game's, leaving this PC's noise ranges alone.
+static void rs_write(uint32_t p, const uint8_t* src) {
+    uint8_t* mem = (uint8_t*)g_rdram;
+    uint32_t lo = p * RS_PIECE, hi = lo + RS_PIECE, cur = lo;
+    for (int i = 0; i < g_act_n && cur < hi; i++) {
+        uint32_t nlo = g_act_lo[i], nhi = g_act_hi[i];
+        if (nhi <= cur) continue;
+        if (nlo >= hi) break;
+        if (nlo > cur) memcpy(mem + cur, src + (cur - lo), nlo - cur);
+        cur = nhi < hi ? nhi : hi;
+    }
+    if (cur < hi) memcpy(mem + cur, src + (cur - lo), hi - cur);
+}
+static void rs_send(int to, uint32_t kind, uint32_t n, const void* body, size_t len) {
+    NetHead h;
+    head_init(&h, PK_RSYNC, (uint32_t)(g_net == 1 ? to : g_seat));
+    h.rs_seq = g_rs_seq;
+    h.rs_at = g_rs_at;
+    h.rs_kind = kind;
+    h.rs_n = n;
+    net_send(to, &h, body, len);
+}
+
+// Host: start a repair of seat s (one at a time). R is past every frame the player can have played: the newest agreed
+// frame plus the most a maker can run ahead (golf), plus half a second.
+static void rs_start(int s) {
+    g_rs_seat = s;
+    g_rs_seq++;
+    g_rs_at = g_agreed_upto + max_buf() + 15;
+    if (g_rs_at <= g_rec.frame) g_rs_at = g_rec.frame + 1;
+    g_rs_have = 0;
+    g_rs_their_got = 0;
+    g_rs_ndiff = -1;
+    g_rs_t = GetTickCount();
+    g_rs_kb[s] = 0;
+    g_rs_last[s] = g_rs_at;
+    g_rs_check[s] = 0;
+    say("frame %u: repair %u of seat %d: at frame %u\n", g_rec.frame, g_rs_seq, s, g_rs_at);
+}
+
+static void rs_fail(int s, const char* why) {
+    g_rs_check[s] = 0;
+    say("frame %u: repair of seat %d FAILED: %s\n", g_rec.frame, s, why);
+    room_line(RL_WARN, -1, "", "Couldn't repair %s's game (%s). %s", g_rm_name[s][0] ? g_rm_name[s] : "a player", why,
+              rs_can(s) ? "Trying again." : "Their game may now show something else: to be safe, leave (F8) and "
+                                            "start a new match.");
+    if (!rs_can(s)) g_desync_said[s] = 1;
+}
+
+// Host, at the start of frame n (its fingerprint is made): R's memory.
+static void rs_host_frame(uint32_t n) {
+    if (g_rs_seat < 0 || n != g_rs_at || g_rs_have) return;
+    g_rs_have = rs_snapshot();
+    memcpy(g_rs_area, g_rec.bucket, sizeof g_rs_area);
+    say("frame %u: repair %u: the host's memory at R kept%s\n", n, g_rs_seq, g_rs_have ? "" : " (NO MEMORY)");
+}
+
+// Host: what a guest's INPUT says about the repair.
+static void rs_host_input(int s, const NetHead* h) {
+    if (s != g_rs_seat || !g_rs_seq) return;
+    if (h->rs_missed == g_rs_seq) {  // it was past R already: again, later
+        say("frame %u: repair %u: seat %d was past frame %u; again\n", g_rec.frame, g_rs_seq, s, g_rs_at);
+        rs_start(s);
+        return;
+    }
+    if (h->rs_done != g_rs_seq) return;
+    g_rs_seat = -1;
+    g_rs_kb[s] = h->rs_n;  // (what the player took: each piece once)
+    if (h->rs_ok) {
+        g_rs_check[s] = g_rs_at + RS_CHECK;  // the next frames must match (host_compare says when they do)
+        say("frame %u: repair %u: seat %d took %u bytes and matches at R; checking frames to %u\n", g_rec.frame,
+            g_rs_seq, s, h->rs_n, g_rs_check[s]);
+    } else {
+        rs_fail(s, g_rs_ndiff > RS_MAX_AREAS ? "too much of the game differs" : "it didn't work");
+    }
+}
+
+// Host: a RSYNC packet from guest s.
+static void rs_host_packet(int s, const NetHead* h, const uint8_t* body, int len) {
+    if (s != g_rs_seat || h->rs_seq != g_rs_seq || !g_rs_have) return;
+    if (h->rs_kind == RS_AREAS && h->rs_n < 2 && len >= 128 * 8) {
+        memcpy(g_rs_their + 128 * h->rs_n, body, 128 * 8);
+        g_rs_their_got |= 1u << h->rs_n;
+        if (g_rs_their_got == 3 && g_rs_ndiff < 0) {
+            int n = 0;
+            for (uint32_t b = 0; b < BUCKETS; b++) {
+                if (g_rs_their[b] == g_rs_area[b]) continue;
+                if (n < RS_MAX_AREAS) g_rs_diff[n] = b;
+                n++;
+            }
+            g_rs_ndiff = n;
+            say("frame %u: repair %u: %d area(s) of 32 KB differ\n", g_rec.frame, g_rs_seq, n);
+        }
+        if (g_rs_ndiff >= 0) {  // the list: (area, its fingerprint) each
+            uint32_t out[RS_MAX_AREAS * 3];
+            int n = g_rs_ndiff > RS_MAX_AREAS ? 0 : g_rs_ndiff;
+            for (int i = 0; i < n; i++) {
+                out[3 * i] = g_rs_diff[i];
+                out[3 * i + 1] = (uint32_t)g_rs_area[g_rs_diff[i]];
+                out[3 * i + 2] = (uint32_t)(g_rs_area[g_rs_diff[i]] >> 32);
+            }
+            rs_send(s, RS_DIFF, g_rs_ndiff > RS_MAX_AREAS ? 0xFFFFu : (uint32_t)n, out, (size_t)n * 12);
+        }
+    } else if (h->rs_kind == RS_ASK_PFP && h->rs_n <= 16 && len >= (int)h->rs_n * 4) {
+        const uint32_t* areas = (const uint32_t*)body;
+        for (uint32_t i = 0; i < h->rs_n && i < 8; i++) {  // the pieces' fingerprints of each area asked for
+            uint64_t fp[RS_PER_AREA];
+            uint32_t b = areas[i];
+            if (b >= BUCKETS) continue;
+            for (uint32_t k = 0; k < RS_PER_AREA; k++) fp[k] = rs_piece_fp(b * RS_PER_AREA + k);
+            rs_send(s, RS_PFP, b, fp, sizeof fp);
+        }
+    } else if (h->rs_kind == RS_ASK_PCS && h->rs_n <= 48 && len >= (int)h->rs_n * 4) {
+        const uint32_t* want = (const uint32_t*)body;
+        for (uint32_t i = 0; i < h->rs_n; i += RS_PER_PKT) {  // the pieces asked for, RS_PER_PKT a packet
+            uint8_t out[RS_PER_PKT * (4 + RS_PIECE)];
+            uint32_t k = 0;
+            for (; k < RS_PER_PKT && i + k < h->rs_n; k++) {
+                uint32_t p = want[i + k] < RS_PIECES ? want[i + k] : 0;
+                memcpy(out + k * 4, &p, 4);
+                memcpy(out + RS_PER_PKT * 4 + k * RS_PIECE, g_rs_mem + (size_t)p * RS_PIECE, RS_PIECE);
+            }
+            rs_send(s, RS_PCS, k, out, sizeof out);
+        }
+    }
+}
+
+// Guest: the host's FRAME says repair rs_seq is at frame rs_at.
+static void rs_guest_told(const NetHead* h) {
+    if (!h->rs_seq || h->rs_seq == g_rs_seq) return;
+    g_rs_seq = h->rs_seq;
+    g_rs_at = h->rs_at;
+    if (g_played > g_rs_at) {  // too late: we played that frame already
+        g_rs_missed = g_rs_seq;
+        g_rs_stage = 0;
+        say("frame %u: repair %u at frame %u: past it already\n", g_rec.frame, g_rs_seq, g_rs_at);
+        return;
+    }
+    g_rs_stage = 1;
+    g_rs_ndiff = -1;
+    say("frame %u: repair %u: this game stops at frame %u to take the host's memory\n", g_rec.frame, g_rs_seq,
+        g_rs_at);
+}
+
+static void rs_guest_finish(int ok, const char* why) {
+    int match = 0;
+    if (ok) {  // do the areas match the host's now?
+        build_active();  // (the same list as at R: NetSetDynNoise and the mask haven't changed since)
+        for (int i = 0; i < g_rs_ndiff; i++) match += hash_bucket(g_rdram, g_rs_diff[i]) == g_rs_dhash[i];
+        ok = match == g_rs_ndiff;
+    }
+    say("frame %u: repair %u %s: %u bytes taken, %d of %d area(s) match the host's now%s%s (%u ms)\n", g_rec.frame,
+        g_rs_seq, ok ? "done" : "FAILED", g_rs_bytes, match, g_rs_ndiff < 0 ? 0 : g_rs_ndiff, why ? ": " : "",
+        why ? why : "", GetTickCount() - g_rs_t);
+    g_rs_done = g_rs_seq;
+    g_rs_ok = (uint32_t)ok;
+    g_rs_stage = 0;
+}
+
+// Guest: is this frame held for a repair? (net_wait asks every turn of its loop.)
+static int rs_hold(uint32_t n) {
+    if (g_net != 2 || !g_rs_stage || n != g_rs_at) return 0;
+    if (g_rs_stage == 1) {  // just got here: our memory at R
+        if (!rs_snapshot()) {
+            rs_guest_finish(0, "no memory for the copy");
+            return 0;
+        }
+        g_rs_stage = 2;
+        g_rs_t = GetTickCount();
+        g_rs_sent = 0;
+        g_rs_bytes = 0;
+        g_rs_need_n = g_rs_got_n = 0;
+        memset(g_rs_pfp_got, 0, sizeof g_rs_pfp_got);
+        memset(g_rs_need, 0, sizeof g_rs_need);
+        memset(g_rs_got, 0, sizeof g_rs_got);
+        say("frame %u: repair %u: stopped here; asking the host\n", n, g_rs_seq);
+    }
+    if (GetTickCount() - g_rs_t > RS_GIVE_UP) rs_guest_finish(0, "the host didn't answer in time");
+    return g_rs_stage == 2;
+}
+
+// Guest: ask for the next thing while stopped at R: again after a ping and a bit if the answer hasn't come (sooner
+// would only get the same answer twice), at once when a step is complete (g_rs_sent = 0).
+static void rs_guest_tick(void) {
+    DWORD now = GetTickCount();
+    if (g_net != 2 || g_rs_stage != 2 || (g_rs_sent && now - g_rs_sent < 30 + g_ping_live[g_seat] * 3 / 2)) return;
+    g_rs_sent = now;
+    if (g_rs_ndiff < 0) {  // 1: our area fingerprints (in two halves)
+        rs_send(0, RS_AREAS, 0, g_rec.bucket, 128 * 8);
+        rs_send(0, RS_AREAS, 1, g_rec.bucket + 128, 128 * 8);
+        return;
+    }
+    uint32_t ask[48], n = 0;
+    for (int i = 0; i < g_rs_ndiff && n < 8; i++) {  // 2: the pieces' fingerprints of the areas that differ
+        if (!g_rs_pfp_got[i]) ask[n++] = g_rs_diff[i];
+    }
+    if (n) {
+        rs_send(0, RS_ASK_PFP, n, ask, n * 4);
+        return;
+    }
+    for (uint32_t p = 0; p < RS_PIECES && n < 48; p++) {  // 3: the pieces that differ
+        if (((g_rs_need[p >> 3] >> (p & 7)) & 1) && !((g_rs_got[p >> 3] >> (p & 7)) & 1)) ask[n++] = p;
+    }
+    if (n) {
+        g_rs_ask_goal = g_rs_got_n + n;
+        rs_send(0, RS_ASK_PCS, n, ask, n * 4);
+        return;
+    }
+    rs_guest_finish(1, NULL);  // 4: everything is here
+}
+
+// Guest: a RSYNC packet from the host.
+static void rs_guest_packet(const NetHead* h, const uint8_t* body, int len) {
+    if (h->rs_seq != g_rs_seq || g_rs_stage != 2) return;
+    if (h->rs_kind == RS_DIFF) {
+        if (g_rs_ndiff >= 0) return;
+        if (h->rs_n == 0xFFFFu) {
+            g_rs_ndiff = RS_MAX_AREAS + 1;
+            rs_guest_finish(0, "too much differs");
+            return;
+        }
+        if (h->rs_n > RS_MAX_AREAS || len < (int)h->rs_n * 12) return;
+        const uint32_t* w = (const uint32_t*)body;
+        for (uint32_t i = 0; i < h->rs_n; i++) {
+            g_rs_diff[i] = w[3 * i] < BUCKETS ? w[3 * i] : 0;
+            g_rs_dhash[i] = w[3 * i + 1] | ((uint64_t)w[3 * i + 2] << 32);
+        }
+        g_rs_ndiff = (int)h->rs_n;
+        say("frame %u: repair %u: %d area(s) differ\n", g_rec.frame, g_rs_seq, g_rs_ndiff);
+        g_rs_sent = 0;  // (ask for the next thing now)
+    } else if (h->rs_kind == RS_PFP && len >= (int)(RS_PER_AREA * 8)) {
+        const uint64_t* fp = (const uint64_t*)body;
+        for (int i = 0; i < g_rs_ndiff; i++) {
+            if (g_rs_diff[i] != h->rs_n || g_rs_pfp_got[i]) continue;
+            g_rs_pfp_got[i] = 1;
+            for (uint32_t k = 0; k < RS_PER_AREA; k++) {
+                uint32_t p = h->rs_n * RS_PER_AREA + k;
+                if (rs_piece_fp(p) != fp[k]) g_rs_need[p >> 3] |= (uint8_t)(1u << (p & 7)), g_rs_need_n++;
+            }
+        }
+        {
+            int all = 1;
+            for (int i = 0; i < g_rs_ndiff; i++) all &= g_rs_pfp_got[i];
+            if (all) g_rs_sent = 0;  // (on to the pieces now)
+        }
+    } else if (h->rs_kind == RS_PCS && h->rs_n <= RS_PER_PKT && len >= (int)(RS_PER_PKT * (4 + RS_PIECE))) {
+        for (uint32_t k = 0; k < h->rs_n; k++) {
+            uint32_t p;
+            memcpy(&p, body + k * 4, 4);
+            if (p >= RS_PIECES || !((g_rs_need[p >> 3] >> (p & 7)) & 1) || ((g_rs_got[p >> 3] >> (p & 7)) & 1))
+                continue;
+            if (!g_rs_test_skip) rs_write(p, body + RS_PER_PKT * 4 + k * RS_PIECE);
+            g_rs_got[p >> 3] |= (uint8_t)(1u << (p & 7));
+            g_rs_got_n++;
+            g_rs_bytes += RS_PIECE;
+        }
+        if (g_rs_got_n >= g_rs_ask_goal) g_rs_sent = 0;  // (everything asked for came: on at once)
+    }
 }
 
 // Host: compare every frame all seats have fingerprinted.
@@ -2657,11 +2994,26 @@ static void host_compare(void) {
         const NetDigest* mine = &g_dig[0][f % NET_RING];
         for (int s = 1; s < g_seats; s++) {
             const NetDigest* o = &g_dig[s][f % NET_RING];
-            if (o->sum == mine->sum) continue;
+            if (o->sum == mine->sum) {
+                if (g_rs_check[s] && f >= g_rs_check[s]) {  // every frame from R to here matched: repaired
+                    g_rs_check[s] = 0;
+                    g_desync_said[s] = 0;  // (a new difference later gets its line and a repair again)
+                    say("frame %u: repair of seat %d CHECKED: frames %u-%u match\n", f, s, g_rs_last[s] + 1, f);
+                    room_line(RL_SYSTEM, -1, "", "Repaired: %s's game matches the host's again (%u KB of game "
+                              "memory sent).", g_rm_name[s][0] ? g_rm_name[s] : "A player", (g_rs_kb[s] + 1023) / 1024);
+                }
+                continue;
+            }
             if (first < 0) first = s;
+            if (g_rs_last[s] && f <= g_rs_last[s]) continue;  // (known: the repair at g_rs_last[s] is for it)
+            if (g_rs_check[s]) rs_fail(s, "it went out of step again right after");
             if (!g_desync_said[s]) {
                 g_desync_said[s] = 1;
                 desync_line(f, s, mine, o);
+            }
+            if (rs_can(s) && g_rs_seat < 0) {
+                g_rs_tries[s]++;
+                rs_start(s);
             }
         }
         if (first > 0) {
@@ -2712,6 +3064,7 @@ static void net_receive(void) {
             for (int k = 0; k < MAX_SEATS; k++) {
                 if (h.rhas[k] > g_rel_has[s][k]) g_rel_has[s][k] = h.rhas[k];
             }
+            rs_host_input(s, &h);  // (before the digests: a finished repair's check starts with them)
             if (g_mode == MODE_GOLF && h.golf_req && g_golf_want < 0 && s != g_golf_seat) g_golf_want = s;
             if (g_mode == MODE_GOLF && h.golf_stopped && g_golf_asked && s == g_golf_seat && g_golf_want >= 0)
                 golf_switch(h.golf_stopped);
@@ -2751,6 +3104,11 @@ static void net_receive(void) {
                     g_rep_upto[k] = f + 1;
                 }
             }
+        } else if (h.type == PK_RSYNC && n >= (int)sizeof h) {
+            if (g_net == 1 && h.seat >= 1 && h.seat < (uint32_t)g_seats && g_peer_known[h.seat])
+                rs_host_packet((int)h.seat, &h, (const uint8_t*)body, n - (int)sizeof h);
+            else if (g_net == 2 && h.seat == (uint32_t)g_seat)
+                rs_guest_packet(&h, (const uint8_t*)body, n - (int)sizeof h);
         } else if (g_net == 1 && h.type == PK_BYE && h.seat >= 1 && h.seat < (uint32_t)g_seats && g_rm_playing) {
             if (!g_ended) {  // a player left on purpose (F8 / Leave match / End match): the match ends for everyone now
                 g_ended = h.seat + 1;
@@ -2772,6 +3130,7 @@ static void net_receive(void) {
                 g_golf_stop_at = g_agreed_upto > g_golf_at ? g_agreed_upto : g_golf_at;
                 say("frame %u: golf: handing over control: making no frames from %u\n", g_rec.frame, g_golf_stop_at);
             }
+            rs_guest_told(&h);
             if (h.ack_a > g_host_has_rep) g_host_has_rep = h.ack_a;
             if (h.ack_b > g_host_has_dig) g_host_has_dig = h.ack_b;
             g_host_heard = GetTickCount();
@@ -2802,6 +3161,11 @@ static void net_receive(void) {
         }
     }
     if (g_net == 1) {
+        if (g_rs_seat >= 0 && GetTickCount() - g_rs_t > RS_GIVE_UP + 15000) {  // (no answer at all)
+            int s = g_rs_seat;
+            g_rs_seat = -1;
+            rs_fail(s, "it didn't answer in time");
+        }
         host_golf_tick();
         int made = make_frames();
         if (made || (g_mode != MODE_FAIR && g_agreed_upto > g_rec.frame + 1)) host_buffer_decide();  // (right after making: before sending)
@@ -2823,6 +3187,7 @@ static void net_send_all(void) {
     } else {
         guest_send();
         guest_send_made();
+        rs_guest_tick();
         msg_flush(0, now);
     }
 }
@@ -2868,6 +3233,7 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
         d->areas |= (uint32_t)(x & 0xFF) << (8 * k);
     }
     g_dig_upto[g_seat] = n + 1;
+    if (g_net == 1) rs_host_frame(n);
     net_receive();
     net_send_all();
     if (n < g_delay0) {
@@ -2875,6 +3241,7 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
             for (int k = 0; k < NP_READS; k++) pads_out[p * NP_READS + k] = 0;
             pads_out[PAD_ERR(p)] = pm_at(g_pmap, p) ? 0 : NO_CONTROLLER;
         }
+        g_played = n + 1;
         return 0xFFFFFFFFu;
     }
     g_pend_start = g_pend_sent = GetTickCount();
@@ -3067,7 +3434,7 @@ static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
     uint32_t n = g_rec.frame;
     DWORD entered = GetTickCount();
     g_pending = 1;
-    while (g_agreed_upto <= n) {
+    while (g_agreed_upto <= n || rs_hold(n)) {  // (rs_hold: stopped here for a repair)
         DWORD now = GetTickCount();
         if (g_ended) return net_end(pads_out);
         // Out of patience: a minute (3 at the very start, while everyone's game loads) without the frame (plus a
@@ -3095,6 +3462,7 @@ static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
         }
     }
     g_pending = 0;
+    g_played = n + 1;
     if (g_pop_text[0]) pop_say("");
     match_wait_over();
     if (n >= NET_WAIT_FROM) {

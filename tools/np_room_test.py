@@ -48,11 +48,15 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            with no delay.
   round 16 (Lobby v2 group 6): mode Auto golf (Host between turns), 2 PCs, port 1 = Luigi (the board's human player
            with quick_start): on Luigi's turn his PC makes the frames, after it the host again; no difference.
+  round 17 (Lobby v2 group 7): repair: 3 PCs, Luigi put out of step at frame 600, Peach at 700 (MP3NET_BREAK_AT):
+           every chat says both were repaired; nothing differs after the repairs. Round 19: the same in Golf mode
+           with Luigi having control. Round 18: a repair that can't work (MP3NET_TEST_REPAIR_SKIP): three
+           "Couldn't repair" lines, the last one saying to leave and start a new match.
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16]   (default 1 and 2)"""
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|...|19]   (default 1 and 2)"""
 import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
@@ -840,6 +844,7 @@ try:
         if os.path.exists(aside):
             shutil.move(aside, mod)
     if 9 in ROUNDS:
+        diffs_at_start = logs(H).count('DIFFERENT')  # (earlier rounds' lines stay in the logs)
         log('--- round 9: the buffer in the room and during the match; the F6 box; the overlay')
         starts_before = logs(H).count('pressed Start match')
         clear_invite()
@@ -906,7 +911,7 @@ try:
         ok &= chk == 0
         shot(P2, 'g3-6-luigi-advanced')
         time.sleep(5)
-        diffs = logs(H).count('DIFFERENT')
+        diffs = logs(H).count('DIFFERENT') - diffs_at_start
         log('  DIFFERENT lines on the host:', diffs)
         ok &= diffs == 0 and bool(game_pids(H)) and bool(game_pids(P2)) and bool(game_pids(P3))
         kill_all()
@@ -1028,6 +1033,7 @@ try:
             kill_all()
             time.sleep(3)
     if 12 in ROUNDS:
+        diffs_at_start = logs(H).count('DIFFERENT')  # (earlier rounds' lines stay in the logs)
         log('--- round 12: ports: two on the host PC, a watcher, a port handed over in the match')
         starts_before = logs(H).count('pressed Start match')
         clear_invite()
@@ -1075,7 +1081,7 @@ try:
         time.sleep(1)
         shot(H, 'g5-4-host-ports-in-match')
         time.sleep(15)
-        diffs = logs(H).count('DIFFERENT')
+        diffs = logs(H).count('DIFFERENT') - diffs_at_start
         log('  DIFFERENT lines on the host:', diffs)
         ok &= diffs == 0 and all(game_pids(d) for d in (H, P2, P3))
         rec = glob.glob(os.path.join(H, 'MP3 Online', 'netplay-logs', '*-host', 'inputs.rec'))
@@ -1265,6 +1271,88 @@ try:
         log("  Luigi's presses with no delay in his turn: %d right, %d not" % (g, b))
         log('  DIFFERENT:', diffs, '| both running:', alive)
         ok &= diffs == 0 and alive and g > 100 and b == 0
+        kill_all()
+        time.sleep(3)
+    for rnd, mode in ((17, 0), (19, 2)):
+        if rnd not in ROUNDS:
+            continue
+        brk = int(os.environ.get('MP3_TEST_BREAK_AT', '600'))  # (2400: on the board)
+        log('--- round %d: repair (mode %s): Luigi out of step at frame %d, Peach at %d' % (rnd, mode, brk, brk + 100))
+        starts_before = logs(H).count('pressed Start match')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        env2, relay = {'MP3NET_BREAK_AT': str(brk)}, None
+        prof = os.environ.get('MP3_TEST_CHAOS')  # (e.g. bad_wifi: Luigi through the chaos relay)
+        if prof:
+            info = os.path.join(ROOT, 'chaos-%d.json' % rnd)
+            relay = subprocess.Popen([sys.executable, '-I', CHAOS, 'relay', '--target', '127.0.0.1:%d' % HOST_PORT,
+                                      '--profile', prof, '--info-file', info,
+                                      '--log', os.path.join(ROOT, 'chaos-%d.jsonl' % rnd)],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+            helpers.append(relay)
+            wait_for(lambda: os.path.exists(info), 20, 'chaos relay up (%s)' % prof)
+            env2['MP3NET_TEST_VIA'] = '127.0.0.1:%d' % json.load(open(info))['listen']
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'], env2)
+        start(P3, ['--join', code, '--name', NAMES[2], '--ready'], {'MP3NET_BREAK_AT': str(brk + 100)})
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 120, 'host: everyone ready (3 PCs)')
+        if mode:
+            pick_mode(H, mode)
+            ok &= wait_for(lambda: 'Mode: Golf.' in chat_text(P2), 10, 'every chat: Mode: Golf')
+            ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 10, 'host: can start')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        if mode:
+            time.sleep(6)
+            give_control(H, 1)
+            ok &= wait_for(lambda: 'Golf: Luigi has control now.' in chat_text(H), 20, 'Luigi has control')
+        ok &= wait_for(lambda: all("Repaired: Luigi's game matches" in chat_text(d) and
+                                   "Repaired: Peach's game matches" in chat_text(d) for d in (H, P2, P3)), 150 + brk // 30,
+                       'every chat: Luigi and Peach repaired')
+        log('  host chat:', chat_text(H)[-700:])
+        shot(H, 'g7-%d-host-repaired' % rnd)
+        shot(P2, 'g7-%d-luigi-repaired' % rnd)
+        time.sleep(30)  # (then nothing may differ any more)
+        text = logs(H)
+        rs = [int(l.split('at frame ')[1]) for l in text.splitlines() if ': repair ' in l and ' of seat ' in l and
+              'at frame ' in l]
+        dif = [int(l.split('frame ')[1].split(' ')[0]) for l in text.splitlines() if 'DIFFERENT' in l]
+        for d, nm in ((P2, 'Luigi'), (P3, 'Peach')):
+            for l in logs(d).splitlines():
+                if 'repair' in l and ('done' in l or 'FAILED' in l or 'differ' in l):
+                    log('  %s:' % nm, l.strip()[:200])
+        for l in text.splitlines():
+            if 'repair' in l and ('CHECKED' in l or 'FAILED' in l or 'area(s)' in l):
+                log('  host:', l.strip()[:200])
+        alive = all(game_pids(d) for d in (H, P2, P3))
+        newest = max(rs) if rs else 0
+        log('  repairs at frames', rs, '| differences up to frame', max(dif) if dif else None, '| all running:', alive)
+        ok &= bool(rs) and bool(dif) and max(dif) <= newest and 'FAILED' not in text and alive
+        kill_all()
+        if relay:
+            relay.kill()
+        time.sleep(3)
+    if 18 in ROUNDS:
+        log('--- round 18: a repair that cannot work (Luigi takes the pieces but MP3NET_TEST_REPAIR_SKIP)')
+        starts_before = logs(H).count('pressed Start match')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'], {'MP3NET_BREAK_AT': '600',
+                                                                  'MP3NET_TEST_REPAIR_SKIP': '1'})
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 120, 'host: everyone ready (2 PCs)')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: all("Couldn't repair Luigi's game" in chat_text(d) and 'start a new match' in
+                                   chat_text(d).split("Couldn't repair")[-1] for d in (H, P2)), 150,
+                       'every chat: three tries, then "leave and start a new match"')
+        log('  host chat:', chat_text(H)[-700:])
+        shot(H, 'g7-18-host-not-repaired')
+        n = chat_text(H).count("Couldn't repair Luigi's game")
+        log('  "Couldn\'t repair" lines:', n)
+        ok &= n == 3 and all(game_pids(d) for d in (H, P2))
         kill_all()
         time.sleep(3)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
