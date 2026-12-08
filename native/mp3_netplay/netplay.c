@@ -125,7 +125,8 @@ static DWORD g_t0;
 static DigestRecord g_rec;
 static Shared* g_shared;
 static int g_seat, g_seats = 2, g_pair_dead;
-static uint32_t g_delay;  // MP3NET_DELAY (pair mode only)
+static uint32_t g_delay;  // MP3NET_DELAY (pair mode only); network: the buffer now (it can change in the match)
+static uint32_t g_delay0; // network: the buffer the match started with (frames below it never get reports)
 static int g_loose;       // MP3NET_LOOSE
 static uint32_t g_dump_at = 0xFFFFFFFFu;
 static uint32_t g_break_at = 0xFFFFFFFFu;
@@ -556,6 +557,11 @@ typedef struct {
     uint32_t waiting;         // FRAME: seats the host is waiting for (bit per seat), so guests can say who
     uint32_t ended;           // FRAME: seat + 1 that left; the match is over for everyone (0 = going on)
     uint32_t seats;           // FRAME / PONG once started: how many play (the room decides it at Start)
+    // Lobby v2 group 3: the latest buffer change (FRAME: from frame dchg_at on, every PC reports dchg_d frames ahead;
+    // 0 = none yet) and the live ping (FRAME: tstamp = the host's clock, ping = this guest's ping in ms; INPUT:
+    // techo = the newest tstamp the guest has, thold = ms it held it before this packet).
+    uint32_t dchg_at, dchg_d;
+    uint32_t tstamp, ping, techo, thold;
 } NetHead;
 
 static SOCKET g_sock = INVALID_SOCKET;
@@ -590,6 +596,23 @@ static uint32_t g_agreed_upto;                 // contiguous agreed frames (host
 static uint32_t g_guest_has[MAX_SEATS];        // host: agreed frames each guest has confirmed
 static uint32_t g_host_has_rep, g_host_has_dig;  // guest: what the host has confirmed of ours
 static uint32_t g_wait_ms, g_wait_frames;      // time spent waiting for the other side (after the first 2 s)
+// The buffer during the match (Lobby v2 group 3). The host decides a change while it makes the agreed packet of
+// frame A-1 (so every packet that carries it, and every later one, says so) and every PC switches when it starts
+// frame A. Going up: this PC repeats its last report for the frames between (as Dolphin does). Going down: the
+// reports already sent for the next frames stay, and this PC sends nothing new until its new target is past them.
+// Every PC applies the same rule on the same frame, so the agreed packets are the same everywhere.
+#define NONE_FROM 0xFFFFFFFFu
+static uint32_t g_dchg_at, g_dchg_d;           // the latest change (0 = none)
+static uint32_t g_dchg_want;                   // host: a change to make (0 = none)
+static char g_dchg_who[48];                    // host: who asked for it
+static volatile LONG g_buf_req;                // a change asked for (F6 box: 1-20; host only)
+static uint32_t g_rep_from[NET_RING];          // own reports by target frame: the frame each was made at
+static uint32_t g_from_now = NONE_FROM;        // this frame's agreed packet carries reports made at this frame
+static uint32_t g_ping_live[MAX_SEATS];        // ms during the match: host = each guest's; guest = own at [g_seat]
+static uint32_t g_tstamp_in;                   // guest: the host's newest clock stamp
+static DWORD g_tstamp_at;                      //   ... and when it came
+static uint32_t g_test_buf[16], g_test_buf_n;  // tests (MP3NET_TEST_BUF=3,6,2): the host changes it every 10 s
+static long g_room_dset = -1;                  // host: the launcher's buffer setting as last seen in the match
 static uint32_t g_wait_max;                    // longest single wait (ms)
 // MP3NET_SNAPS=K (tests): keep the last K frames' RDRAM, so that when the host finds a difference (a few frames
 // late) every copy can still save that frame's memory for rdiff. K x 8 MB of memory.
@@ -657,6 +680,7 @@ static volatile LONG g_rm_asking;    // player: the mods question is waiting for
 #include "modfix.c"   // a guest getting the host's mods (Phase 3 step 3)
 #include "punch.c"    // connecting with invite / reply codes, no port forwarding (Phase 4 step 1)
 #include "room.c"     // the room, shown in the launcher (UI milestone step 1)
+static void ov_line(int kind, const char* name, const char* text);  // (overlay.c)
 #include "msg.c"      // reliable messages + the room's chat (Lobby v2 group 1)
 
 // A guest's game set, sent while connecting: same as the host's -> 1, different -> 2 (lines say what).
@@ -1236,6 +1260,15 @@ static void net_handshake(void) {
                 snprintf(w.p[s].name, sizeof w.p[s].name, "%s", g_rm_name[s][0] ? g_rm_name[s] : "");
                 snprintf(w.p[s].ver, sizeof w.p[s].ver, "%s", g_rm_ver[s]);
             }
+            {  // the buffer: the launcher's setting, and Auto's pick from the worst ping of those here
+                uint32_t worst = 0;
+                long ds = g_room->delay_set;
+                for (int s = 1; s < MAX_SEATS; s++) {
+                    if (present[s] && g_ping[s] > worst) worst = g_ping[s];
+                }
+                w.delay_set = (uint8_t)(ds >= 1 && ds <= 20 ? ds : 0);
+                w.delay_suggest = (uint8_t)delay_for_ping(worst);
+            }
             // the room's chat: who came, who went, whose game differs; lines typed here
             for (int s = 1; s < MAX_SEATS; s++) {
                 if (present[s] && !rm_was_present[s]) {
@@ -1367,6 +1400,8 @@ static void net_handshake(void) {
                     rm_w(q->ver, 16, w.p[s].ver);
                     swprintf(q->ports, 16, w.p[s].here ? L"%d" : L"", s + 1);
                 }
+                g_room->delay_host = w.delay_set;
+                g_room->delay_suggest = w.delay_suggest;
                 {  // room info (Advanced): this PC's addresses, its port, the router forward
                     char a[64];
                     struct in_addr ia;
@@ -1542,6 +1577,8 @@ static void net_handshake(void) {
                     rm_w(q->ver, 16, me ? NETPLAY_VERSION : o->ver);
                     swprintf(q->ports, 16, q->here ? L"%d" : L"", s + 1);
                 }
+                g_room->delay_host = g_rm_wire.delay_set;
+                g_room->delay_suggest = g_rm_wire.delay_suggest;
                 rm_end();
                 rm_shown = now;
             }
@@ -1628,8 +1665,17 @@ static void net_handshake(void) {
                 for (int s = 1; s < g_seats; s++) {
                     if (g_ping[s] > g_ping_worst) g_ping_worst = g_ping[s];
                 }
+                if (g_room && g_room->delay_set >= 1 && g_room->delay_set <= 20) {  // set in the room
+                    g_delay = (uint32_t)g_room->delay_set;
+                    g_delay_auto = 0;
+                } else if (g_room) {
+                    g_delay_auto = 1;
+                }
                 if (g_delay_auto) g_delay = delay_for_ping(g_ping_worst);
                 start = g_delay + 1;
+                if (g_room)
+                    room_line(RL_SYSTEM, -1, "", "Buffer %u (%s).", g_delay,
+                              g_delay_auto ? "Auto, from the worst ping" : "set by the host");
                 decided_at = now;
                 say("network: pings");
                 for (int s = 1; s < g_seats; s++) say(" seat %d %u ms;", s, g_ping[s]);
@@ -1738,6 +1784,7 @@ static void net_handshake(void) {
         rm_begin();
         g_room->phase = RP_PLAYING;
         g_room->players = (uint32_t)g_seats;
+        g_room->delay_now = g_delay;
         rm_w(g_room->status, 400, "The match is on: play in the game window.");
         rm_end();
         g_rm_playing = 1;
@@ -1835,6 +1882,14 @@ joined:
         say("network: keeping the last %u frames of memory for autopsies%s\n", g_snap_n, g_snap ? "" : " (NO MEMORY)");
     }
     net_handshake();
+    g_delay0 = g_delay;
+    if (GetEnvironmentVariableA("MP3NET_TEST_BUF", buf, sizeof buf)) {
+        for (char* c = buf; *c && g_test_buf_n < 16;) {
+            uint32_t d = (uint32_t)strtoul(c, &c, 10);
+            if (d >= 1 && d <= 20) g_test_buf[g_test_buf_n++] = d;
+            while (*c && (*c < '0' || *c > '9')) c++;
+        }
+    }
     for (int s = 0; s < MAX_SEATS; s++) g_rep_upto[s] = g_delay;  // the first report is for frame D
     g_agreed_upto = g_delay;
     g_cmp_next = 0;
@@ -1873,13 +1928,17 @@ static void host_send(int s) {
     h.ack_a = g_rep_upto[s];
     h.ack_b = g_dig_upto[s];
     h.dump = g_dump_req;
-    h.start = g_delay + 1;
+    h.start = g_delay0 + 1;
     h.ended = g_ended;
+    h.dchg_at = g_dchg_at;
+    h.dchg_d = g_dchg_d;
+    h.tstamp = GetTickCount() | 1;
+    h.ping = g_ping_live[s];
     h.seats = (uint32_t)g_seats;
     for (int k = 1; k < g_seats; k++) {
         if (g_rep_upto[k] <= g_rec.frame) h.waiting |= 1u << k;
     }
-    h.first = g_guest_has[s] < g_delay ? g_delay : g_guest_has[s];
+    h.first = g_guest_has[s] < g_delay0 ? g_delay0 : g_guest_has[s];
     h.count = h.first < g_agreed_upto ? g_agreed_upto - h.first : 0;
     if (h.count > NET_BATCH) h.count = NET_BATCH;
     for (uint32_t i = 0; i < h.count; i++) memcpy(body + i * REP_WORDS, g_agreed[(h.first + i) % NET_RING], REP_WORDS * 4);
@@ -1892,7 +1951,9 @@ static void guest_send(void) {
     NetHead h;
     head_init(&h, PK_INPUT, (uint32_t)g_seat);
     h.ack_a = g_agreed_upto;
-    h.first = g_host_has_rep < g_delay ? g_delay : g_host_has_rep;
+    h.first = g_host_has_rep < g_delay0 ? g_delay0 : g_host_has_rep;
+    h.techo = g_tstamp_in;
+    h.thold = g_tstamp_in ? GetTickCount() - g_tstamp_at : 0;
     h.count = h.first < g_rep_upto[g_seat] ? g_rep_upto[g_seat] - h.first : 0;
     if (h.count > NET_BATCH) h.count = NET_BATCH;
     for (uint32_t i = 0; i < h.count; i++) memcpy(body + i * REP_WORDS, g_rep[g_seat][(h.first + i) % NET_RING], REP_WORDS * 4);
@@ -1905,12 +1966,13 @@ static void guest_send(void) {
     net_send(0, &h, body, h.count * REP_WORDS * 4 + h.dcount * sizeof(NetDigest));
 }
 
-// Host: the agreed packet for every frame all seats have reported.
-static void host_make_agreed(void) {
+// Host: the agreed packet for every frame all seats have reported. Returns how many it made.
+static int host_make_agreed(void) {
+    int made = 0;
     for (;;) {
         uint32_t f = g_agreed_upto, *a = g_agreed[f % NET_RING];
         for (int s = 0; s < g_seats; s++) {
-            if (g_rep_upto[s] <= f) return;
+            if (g_rep_upto[s] <= f) return made;
         }
         a[0] = 0;
         for (int s = 0; s < g_seats; s++) a[0] |= g_rep[s][f % NET_RING][0];
@@ -1921,7 +1983,29 @@ static void host_make_agreed(void) {
             pads[PAD_ERR(p)] = src ? src[PAD_ERR(0)] : NO_CONTROLLER;
         }
         g_agreed_upto = f + 1;
+        made++;
     }
+}
+
+// Host, right after making new agreed packets (none sent yet): a buffer change asked for starts at the frame after
+// the newest one. Only one at a time: the last one must have been played by every PC (their fingerprints say so).
+static void room_line(int kind, int seat, const char* name, const char* fmt, ...);
+static void host_buffer_decide(void) {
+    uint32_t a = g_agreed_upto;
+    if (!g_dchg_want || a < 60) return;
+    if (g_dchg_at) {
+        if (g_rec.frame <= g_dchg_at) return;
+        for (int s = 1; s < g_seats; s++) {
+            if (g_dig_upto[s] <= g_dchg_at) return;
+        }
+    }
+    if (g_dchg_want != g_delay) {
+        g_dchg_at = a;
+        g_dchg_d = g_dchg_want;
+        say("frame %u: buffer %u -> %u from frame %u (%s)\n", g_rec.frame, g_delay, g_dchg_d, a, g_dchg_who);
+        if (g_room) room_line(RL_SYSTEM, -1, "", "Buffer changed to %u by %s.", g_dchg_d, g_dchg_who);
+    }
+    g_dchg_want = 0;
 }
 
 // Host: a seat's game went out of step: once per seat, a line in the room's chat (every PC's launcher) saying when
@@ -2003,6 +2087,10 @@ static void net_receive(void) {
             g_peer[s] = from;  // (re)learned every packet: a guest's address may change behind its router
             g_peer_known[s] = 1;
             if (h.ack_a > g_guest_has[s]) g_guest_has[s] = h.ack_a;
+            if (h.techo) {
+                uint32_t smp = GetTickCount() - h.techo - h.thold;
+                if (smp < 10000) g_ping_live[s] = g_ping_live[s] ? (3 * g_ping_live[s] + smp + 2) / 4 : smp;
+            }
             for (uint32_t i = 0; i < h.count; i++) {
                 uint32_t f = h.first + i;
                 if (f == g_rep_upto[s]) {  // only the next one in order (older = repeats; newer = come again)
@@ -2031,6 +2119,13 @@ static void net_receive(void) {
             g_host_heard = GetTickCount();
             g_host_waiting = h.waiting;
             if (h.ended && !g_ended) g_ended = h.ended;
+            if (h.tstamp) g_tstamp_in = h.tstamp, g_tstamp_at = g_host_heard;
+            if (h.ping) g_ping_live[g_seat] = h.ping;
+            if (h.dchg_at > g_dchg_at && h.dchg_d >= 1 && h.dchg_d <= 30) {
+                g_dchg_at = h.dchg_at;
+                g_dchg_d = h.dchg_d;
+                say("frame %u: the host changes the buffer to %u from frame %u\n", g_rec.frame, g_dchg_d, g_dchg_at);
+            }
             if (h.dump && !g_dump_req) {
                 g_dump_req = h.dump;
                 snap_save(h.dump - 1, "first difference, asked by the host");
@@ -2045,7 +2140,7 @@ static void net_receive(void) {
         }
     }
     if (g_net == 1) {
-        host_make_agreed();
+        if (host_make_agreed()) host_buffer_decide();
         host_compare();
     }
 }
@@ -2067,12 +2162,32 @@ static void net_send_all(void) {
 // One frame over the network. Returns the agreed flags and writes the agreed controllers (frames < D: nothing
 // pressed, every flag set, as in pair mode).
 static uint32_t net_wait(uint32_t* pads_out, DWORD budget);
+static int ov_typing(void);
+static void host_buffer_asks(uint32_t n);
 static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads_out) {
-    uint32_t n = g_rec.frame, use = n + g_delay;
-    // Our report for frame n + D, and our fingerprint of frame n.
-    g_rep[g_seat][use % NET_RING][0] = local;
-    memcpy(g_rep[g_seat][use % NET_RING] + 1, pads_in, PAD_WORDS * 4);
-    g_rep_upto[g_seat] = use + 1;
+    uint32_t n = g_rec.frame, use, up;
+    if (g_net == 1) host_buffer_asks(n);
+    if (g_dchg_at && n >= g_dchg_at && g_delay != g_dchg_d) {  // a buffer change starts now (Lobby v2 group 3)
+        if (n > g_dchg_at) say("frame %u: LATE buffer change (it was for frame %u)\n", n, g_dchg_at);
+        say("frame %u: buffer %u -> %u\n", n, g_delay, g_dchg_d);
+        g_delay = g_dchg_d;
+    }
+    use = n + g_delay;
+    up = g_rep_upto[g_seat];
+    // Our report for frame n + D (none if the buffer just went down and it's sent already), and our fingerprint of n.
+    if (use >= up) {
+        while (up < use) {  // the buffer went up: our last report again for the frames between
+            memcpy(g_rep[g_seat][up % NET_RING], g_rep[g_seat][(up - 1) % NET_RING], REP_WORDS * 4);
+            g_rep_from[up % NET_RING] = g_rep_from[(up - 1) % NET_RING];
+            up++;
+        }
+        g_rep[g_seat][use % NET_RING][0] = local;
+        memcpy(g_rep[g_seat][use % NET_RING] + 1, pads_in, PAD_WORDS * 4);
+        if (ov_typing()) memset(g_rep[g_seat][use % NET_RING] + 1, 0, 4 * NP_READS * 4);  // (F6 box: nothing pressed)
+        g_rep_from[use % NET_RING] = n;
+        g_rep_upto[g_seat] = use + 1;
+    }
+    g_from_now = n < g_delay0 ? NONE_FROM : g_rep_from[n % NET_RING];
     if (g_snap) {  // this frame's memory, as the fingerprint below sees it
         memcpy(g_snap + (size_t)(n % g_snap_n) * RDRAM_SIZE, g_rdram, RDRAM_SIZE);
         g_snap_frame[n % g_snap_n] = n;
@@ -2093,7 +2208,7 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
     g_dig_upto[g_seat] = n + 1;
     net_receive();
     net_send_all();
-    if (n < g_delay) {
+    if (n < g_delay0) {
         for (int p = 0; p < 4; p++) {
             for (int k = 0; k < NP_READS; k++) pads_out[p * NP_READS + k] = 0;
             pads_out[PAD_ERR(p)] = p < g_seats ? 0 : NO_CONTROLLER;
@@ -2135,8 +2250,10 @@ static BOOL CALLBACK find_game_window(HWND w, LPARAM lp) {
     DWORD pid = 0;
     RECT r;
     (void)lp;
+    char cls[16];
     GetWindowThreadProcessId(w, &pid);
-    if (pid == GetCurrentProcessId() && w != g_pop && IsWindowVisible(w) && GetClientRect(w, &r) && r.right > 200) {
+    if (pid != GetCurrentProcessId() || !GetClassNameA(w, cls, sizeof cls) || !strncmp(cls, "mp3net", 6)) return TRUE;
+    if (w != g_pop && IsWindowVisible(w) && GetClientRect(w, &r) && r.right > 200) {  // (not one of our own windows)
         g_game_win = w;
         return FALSE;
     }
@@ -2265,6 +2382,7 @@ static void pop_waiting(void) {
 }
 
 #include "matchbox.c"  // the in-match boxes (UI milestone step 3)
+#include "overlay.c"   // the in-match overlay: corner note, chat lines, F6 box (Lobby v2 group 3)
 
 // The match is over (a player left, or the host said so): tell the guests (host), then play on alone.
 static uint32_t net_end(uint32_t* pads_out) {
@@ -2298,7 +2416,7 @@ static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
         if (g_ended) return net_end(pads_out);
         // Out of patience: a minute (3 at the very start, while everyone's game loads) without the frame (plus a
         // minute for each Keep waiting).
-        if (now - g_pend_start > (n < 2 + g_delay ? 3 * g_give_up : g_give_up) + g_wait_extra) return net_end(pads_out);
+        if (now - g_pend_start > (n < 2 + g_delay0 ? 3 * g_give_up : g_give_up) + g_wait_extra) return net_end(pads_out);
         if (now - entered >= budget) {
             if (g_room && g_rm_playing) {
                 match_ui_tick();
@@ -2371,6 +2489,19 @@ EXPORT void NetGetInfo(uint8_t* rdram, recomp_context* ctx) {
     uint32_t ping = g_ping_worst > 0xFFFF ? 0xFFFF : g_ping_worst;
     (void)rdram;
     ctx->r[2] = (g_delay & 0xFF) | (ping << 8) | ((uint32_t)(g_net & 3) << 24) | ((uint32_t)(g_delay_auto != 0) << 26);
+}
+
+// The frame whose reports this frame's agreed flags carry (0xFFFFFFFF = none: the first frames, defaults). The mod
+// compares agreed flags with its own state at that frame (pictures) and keeps its start windows open until then
+// (songs, voices). Fixed delay D: frame - D. The buffer can change in a match, so the DLL says (Lobby v2 group 3).
+// Called after the frame's agreed packet is here (NetDigestFrame / NetResume).
+EXPORT void NetAgreedFrom(uint8_t* rdram, recomp_context* ctx) {
+    uint32_t n = g_rec.frame, r = n;
+    (void)rdram;
+    if (g_play) r = n;  // (replays: as before, delay 0)
+    else if (g_shared && !g_pair_dead) r = n >= g_delay ? n - g_delay : NONE_FROM;
+    else if (g_net && g_sock != INVALID_SOCKET && !g_net_dead) r = g_from_now;
+    ctx->r[2] = r;
 }
 
 // Input delay for the mod (0 unless pair mode set one). Called after the first NetDigestFrame, which reads settings.

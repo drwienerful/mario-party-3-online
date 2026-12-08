@@ -15,8 +15,8 @@
 #include <stdint.h>
 
 #define ROOM_MAGIC 0x4D52334Du  // "M3RM"
-#define ROOM_VERSION 3  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
-                        // (the game check table, the host's options for a restart)
+#define ROOM_VERSION 4  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
+                        // (the game check table, the host's options for a restart); 4: group 3 (buffer, overlay)
 #define ROOM_SEATS 4
 #define ROOM_NAME_MAX 16  // characters a name may have
 #define ROOM_CHAT_LINES 48  // the room's chat: the last this many lines
@@ -111,6 +111,11 @@ typedef struct {
     // RP_RESTART: the host's game options to put in the online copy before the game starts again, one per line:
     // "general.json board_movement Fast" ("" = none; only mods)
     wchar_t host_opts[400];
+    // the buffer (Lobby v2 group 3)
+    uint32_t delay_host;     // the host's setting (0 = Auto, else frames); on the host the same as delay_set
+    uint32_t delay_suggest;  // Auto's pick from the worst ping of those in the room now
+    uint32_t delay_now;      // in the match: the buffer now (0 = not playing yet)
+    uint32_t ping_now;       // in the match: ping in ms (host: the worst of the players'; player: its own)
     // ---- written by the launcher ----
     volatile long ready;        // player: 1 = Ready (a state)
     volatile long cmd_start;    // host: 1 = Start match
@@ -122,6 +127,11 @@ typedef struct {
     wchar_t chat_out[ROOM_CHAT_MAX + 1];
     wchar_t kick_reason[80];    // host: written before cmd_kick ("" = no reason)
     volatile long cmd_check;    // host: 1 = check everyone's game again (Check again)
+    volatile long delay_set;    // host: the buffer: 0 = Auto, 1-20 frames; in the match a change is applied live (the
+                                // game's F6 box writes it too)
+    // ---- written by both (the launcher at the start, the game's F6 box in the match; the launcher saves it) ----
+    volatile long overlay;      // on-screen in the match: bit 0 ping, 1 buffer, 2 messages, 3 who's lagging; bit 31 =
+                                // set (0 = all on)
 } RoomShm;
 
 #endif

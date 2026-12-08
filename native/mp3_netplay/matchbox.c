@@ -193,10 +193,7 @@ static int match_waiting(DWORD secs) {
     char text[300], nm[48];
     uint32_t m = waiting_for();
     int n = 0, first = 1, a;
-    if (secs < 3) {
-        pop_waiting();
-        return 0;
-    }
+    if (secs < 3) return 0;  // (until then the overlay says whom we wait for: overlay.c, "who's lagging")
     if (g_pop_text[0]) pop_say("");
     n = snprintf(text, sizeof text, "Waiting for ");
     for (int s = 0; s < MAX_SEATS && n < (int)sizeof text; s++) {
@@ -291,9 +288,11 @@ static int our_window_in_front(void) {
 }
 
 // Every frame and every turn of a wait (room mode, in a match): F8, the launcher's Leave match, the boxes' buttons.
+static void ov_game_tick(void);  // (overlay.c: F6, the in-match overlay)
 static void match_ui_tick(void) {
     int f8, a;
     if (!g_room || !g_rm_playing) return;
+    ov_game_tick();
     f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0 && our_window_in_front();
     if (f8 && !g_f8_was) {
         if (!g_net_dead) ask_show(ASK_LEAVE, "Leave the online match?\nThe others can't go on without you.", "Keep playing", "Leave");

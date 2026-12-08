@@ -359,3 +359,9 @@ old corner note.
 - Rehearsed from scratch: the zip unzipped into an empty folder, then `np_room_test.py` rounds 1 and 6 with that
   exe: both pass, 0 differences.
 - The public README (publish/mario-party-3-online/README.md) has the same steps now. Not published (user's go).
+
+## Later: Lobby v2 (docs/netplay-lobby-v2.md)
+
+The room and match UI grew in the Lobby v2 milestone: chat, kick reasons and room info (group 1, section 9); the game
+check table (group 2, section 10); the buffer setting, live buffer changes and the in-match overlay with the F6 box
+(group 3, section 11, 0.8.0). Read those sections for the current screens.

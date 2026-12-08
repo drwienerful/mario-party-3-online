@@ -21,11 +21,18 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            3-player match where Peach's game is put out of step on purpose (MP3NET_BREAK_AT): the out-of-step line
            reaches the host's and Luigi's chat during the match, and chat typed during the match too. Run it after
            a round that made the online copies (e.g. --round 7 --round 8).
+  round 9 (Lobby v2 group 3): the host sets the buffer by hand in the room (Peach sees it); a 3-player match starts
+           with it; the host changes it during the match from the launcher: "Buffer changed to N by Mario" in every
+           chat, and every game switches on the same frame; Luigi's F6 box (opened by MP3NET_TEST_F6) sends a line
+           and turns "Messages" off (his launcher's Advanced follows); the overlay windows (MP3NET_TEST_OV_SHOW);
+           no difference anywhere.
+  round 10 (Lobby v2 group 3): 2 minutes through the chaos relay (bad_wifi) while the host's game changes the
+           buffer every 10 s (MP3NET_TEST_BUF): no difference, and both games switch on the same frames.
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8]   (default 1 and 2)"""
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8|9|10]   (default 1 and 2)"""
 import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
@@ -46,6 +53,8 @@ ROUTER = os.path.join(ROOT, 'router.json')
 ID_START, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_LEAVE, ID_ROOM_READY = 15, 42, 43, 44, 45
 ID_ROOM_ADV, ID_ROOM_CHATEDIT, ID_ROOM_SEND, ID_ROOM_BACK, ID_ROOM_KICK_GO, ID_ROOM_KICK_WHY = 48, 49, 50, 53, 54, 55
 ID_ROOM_NO, ID_ROOM_CHECK, ID_ROOM_RECHECK = 47, 60, 61
+ID_ROOM_BAUTO, ID_ROOM_BMINUS, ID_ROOM_BPLUS, ID_ROOM_OV0 = 62, 63, 64, 65
+OB_EDIT, OB_SEND, OB_CHK0 = 101, 102, 104  # the game's F6 box (overlay.c)
 CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'  # (MIT; used where it is)
 HOST_PORT = 27016  # the launcher's host port (launcher.c PORT)
 RC_ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -244,6 +253,52 @@ def box_text(folder):
         return True
     u32.EnumChildWindows(h, cb, 0)
     return ' | '.join(out)
+
+
+def game_wins_of_class(folder, cls):  # the netplay DLL's own windows of that class (all, visible or not)
+    found = []
+    pids = game_pids(folder)
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def cb(h, _):
+        pid = wt.DWORD()
+        buf = ctypes.create_unicode_buffer(64)
+        u32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        u32.GetClassNameW(h, buf, 64)
+        if pid.value in pids and buf.value == cls:
+            found.append(h)
+        return True
+    u32.EnumWindows(cb, 0)
+    return found
+
+
+def ini_text(path):  # launcher.ini as text (ANSI or UTF-16, as Windows wrote it)
+    b = open(path, 'rb').read()
+    return b.decode('utf-16') if b[:2] in (bytes([255, 254]), bytes([254, 255])) else b.decode('latin-1')
+
+
+def wtext(h):
+    buf = ctypes.create_unicode_buffer(512)
+    u32.GetWindowTextW(h, buf, 512)
+    return buf.value
+
+
+def overlay_texts(folder):  # the overlay's visible windows' texts (corner note and chat lines)
+    return ' | '.join(wtext(h) for h in game_wins_of_class(folder, 'mp3net_ovline') if u32.IsWindowVisible(h))
+
+
+def buffer_frames(folder):  # [(frame, from, to)] from "frame N: buffer A -> B"
+    out = []
+    for l in logs(folder).splitlines():
+        if ': buffer ' in l and ' -> ' in l and ' from frame ' not in l:
+            try:
+                a = l.split('frame ', 1)[1]
+                f = int(a.split(':')[0])
+                x, y = a.split(': buffer ', 1)[1].split(' -> ')
+                out.append((f, int(x), int(y.split()[0])))
+            except Exception:
+                pass
+    return out
 
 
 def shot(folder, name, h=None):  # the launcher's own window (or h: another of ours) (PrintWindow), as a PNG
@@ -644,6 +699,112 @@ try:
         time.sleep(3)
         if os.path.exists(aside):
             shutil.move(aside, mod)
+    if 9 in ROUNDS:
+        log('--- round 9: the buffer in the room and during the match; the F6 box; the overlay')
+        starts_before = logs(H).count('pressed Start match')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]], {'MP3NET_TEST_OV_SHOW': '1'})
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'], {'MP3NET_TEST_F6': '15', 'MP3NET_TEST_OV_SHOW': '1'})
+        start(P3, ['--join', code, '--name', NAMES[2], '--ready'])
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 90, 'host: everyone ready (3 players)')
+        time.sleep(1)
+        press(H, ID_ROOM_BAUTO)  # Auto off: the suggestion becomes the number
+        time.sleep(0.5)
+        log('  host buffer row:', [x for x in texts(H).split(' | ') if 'Auto' in x or x.isdigit()])
+        set_to = None
+        for _ in range(2):
+            press(H, ID_ROOM_BPLUS)
+            time.sleep(0.4)
+        for x in texts(H).split(' | '):
+            if x.isdigit():
+                set_to = int(x)
+        log('  host set the buffer to', set_to)
+        ok &= set_to is not None and set_to >= 3
+        ok &= wait_for(lambda: "The host's buffer: %s" % set_to in texts(P3), 10, "Peach sees the host's buffer")
+        shot(H, 'g3-1-host-buffer-set')
+        shot(P3, 'g3-2-peach-host-buffer')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: 'input delay %s frames' % set_to in logs(H), 20, 'the match uses the buffer set in the room')
+        ok &= wait_for(lambda: 'Buffer %s (set by the host).' % set_to in chat_text(P2), 20, "Luigi's chat: the buffer")
+        time.sleep(10)
+        press(H, ID_ROOM_BMINUS)
+        want = set_to - 1
+        ok &= wait_for(lambda: all('Buffer changed to %d by Mario.' % want in chat_text(d) for d in (H, P2, P3)), 20,
+                       'every chat: "Buffer changed to %d by Mario."' % want)
+        ok &= wait_for(lambda: all(buffer_frames(d) for d in (H, P2, P3)), 20, 'every game switched')
+        bf = [buffer_frames(d) for d in (H, P2, P3)]
+        log('  switches (frame, from, to):', bf)
+        ok &= bf[0] == bf[1] == bf[2] and bf[0][0][2] == want
+        ok &= wait_for(lambda: game_wins_of_class(P2, 'mp3net_ovbox') and
+                       u32.IsWindowVisible(game_wins_of_class(P2, 'mp3net_ovbox')[0]), 30, "Luigi's F6 box is open")
+        box = game_wins_of_class(P2, 'mp3net_ovbox')[0]
+        time.sleep(1)
+        shot(P2, 'g3-3-luigi-f6-box', box)
+        u32.SendMessageW(u32.GetDlgItem(box, OB_EDIT), 0x000C, 0, ctypes.c_wchar_p('hello from the F6 box'))
+        u32.PostMessageW(box, 0x0111, OB_SEND, 0)
+        ok &= wait_for(lambda: 'Luigi: hello from the F6 box' in chat_text(H) and
+                       'Luigi: hello from the F6 box' in chat_text(P3), 20, "the F6 box's line reaches the host and Peach")
+        ok &= wait_for(lambda: 'Luigi: hello from the F6 box' in overlay_texts(H), 10, "the host's overlay shows it")
+        log('  host overlay:', overlay_texts(H))
+        for i, h in enumerate(w for w in game_wins_of_class(H, 'mp3net_ovline') if u32.IsWindowVisible(w)):
+            shot(H, 'g3-4-host-overlay-%d' % i, h)
+        for h in windows_of(game_pids(H)):
+            buf = ctypes.create_unicode_buffer(64)
+            u32.GetClassNameW(h, buf, 64)
+            if buf.value not in ('mp3net_ovline', 'mp3net_ovbox', 'mp3net_matchbox') and u32.IsWindowVisible(h):
+                shot(H, 'g3-5-host-game', h)
+                break
+        u32.PostMessageW(box, 0x0111, OB_CHK0 + 2, 0)  # Messages off
+        ok &= wait_for(lambda: 'overlay=11' in ini_text(os.path.join(P2, 'MP3 Online', 'launcher.ini')), 10, "Luigi's launcher keeps the switch (overlay=11)")
+        press(P2, ID_ROOM_ADV)
+        time.sleep(1)
+        chk = u32.SendMessageW(ctl(P2, ID_ROOM_OV0 + 2), 0x00F0, 0, 0)  # BM_GETCHECK
+        log("  Luigi's Advanced: Messages checkbox =", chk)
+        ok &= chk == 0
+        shot(P2, 'g3-6-luigi-advanced')
+        time.sleep(5)
+        diffs = logs(H).count('DIFFERENT')
+        log('  DIFFERENT lines on the host:', diffs)
+        ok &= diffs == 0 and bool(game_pids(H)) and bool(game_pids(P2)) and bool(game_pids(P3))
+        kill_all()
+        time.sleep(3)
+    if 10 in ROUNDS:
+        log('--- round 10: bad_wifi, the buffer changing every 10 s')
+        info = os.path.join(ROOT, 'chaos-10.json')
+        relay = subprocess.Popen([sys.executable, '-I', CHAOS, 'relay', '--target', '127.0.0.1:%d' % HOST_PORT,
+                                  '--profile', 'bad_wifi', '--info-file', info,
+                                  '--log', os.path.join(ROOT, 'chaos-10.jsonl')],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        helpers.append(relay)
+        wait_for(lambda: os.path.exists(info), 20, 'chaos relay up')
+        ci = json.load(open(info))
+        starts_before = logs(H).count('pressed Start match')
+        diffs_before = logs(H).count('DIFFERENT')
+        clear_invite()
+        start(H, ['--host', '2', '--name', NAMES[0]], {'MP3NET_TEST_BUF': '3,6,2,8,1,5,4,7'})
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'], {'MP3NET_TEST_VIA': '127.0.0.1:%d' % ci['listen']})
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 120, 'joined and started')
+        time.sleep(120)
+        bh, bp = buffer_frames(H), buffer_frames(P2)
+        log('  host switches:', bh)
+        log('  Luigi switches:', bp)
+        n = min(len(bh), len(bp))
+        same = n >= 8 and bh[:n] == bp[:n]
+        late = logs(H).count('LATE buffer') + logs(P2).count('LATE buffer')
+        frames = [l for l in logs(H).splitlines() if 'fingerprints compared' in l]
+        diffs = logs(H).count('DIFFERENT') - diffs_before
+        alive = bool(game_pids(H)) and bool(game_pids(P2))
+        log('  host:', frames[-1].strip() if frames else 'no compare line', '| DIFFERENT:', diffs, '| late:', late,
+            '| same frames:', same, '| both running:', alive)
+        ok &= diffs == 0 and same and late == 0 and alive and bool(frames)
+        kill_all()
+        relay.kill()
+        time.sleep(3)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
         if rnd not in ROUNDS:
             continue

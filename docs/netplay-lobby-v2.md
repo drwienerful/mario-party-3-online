@@ -529,3 +529,59 @@ User: "Yes, group 2".
 - **Fixed on the way:** text longer than a chat line was dropped instead of cut; test launchers ignore real
   controllers (only scripted presses).
 - **Not tested:** two real PCs.
+
+## 11. Group 3 built: the buffer (in the room and during the match) and the in-match overlay (2026-12-07; 0.8.0)
+
+User: "Yes, group 3". Decision 4 (typing in the match) went with the recommended default: a keyboard types in the F6
+box; a controller uses its quick messages.
+
+- **Buffer in the room** (feature 3). Host, next to Check games: `Buffer: [x] Auto  [-] 3 [+]  (Auto picks 2 from
+  the ping)`. Auto (the default) = today's rule from the worst ping; untick it, or press - / +, for a number
+  (1-20). Kept in launcher.ini (`buffer`). Players see "The host's buffer: 4" or "Auto (2 now)". The match starts
+  with it, and the chat says "Buffer 4 (set by the host)." or "Buffer 2 (Auto, from the worst ping)."
+- **Buffer during the match.** The host changes it with the same - / + in the launcher, or in the game's F6 box.
+  Everyone's chat (and the overlay) says "Buffer changed to 3 by Mario."
+  - How it stays in step: the host decides the change right after making new agreed packets, before sending any:
+    "from frame A on, report D2 frames ahead", where A-1 is the newest agreed frame. Every frame packet carries it
+    (`NetHead.dchg_at / dchg_d`), so every PC has it before it can play frame A-1, and every PC switches when it
+    starts frame A.
+  - Going up: each PC repeats its own last report for the frames in between (as Dolphin does). Going down: the
+    reports already sent stay, and the PC sends nothing new until its new target is past them.
+  - The design text above had the host do the repeating; doing it on each PC with the same rule on the same frame
+    gives the same agreed packets and needs no new packet type.
+  - One change at a time: the next one waits until every PC has played frame A (their fingerprints show it).
+  - The mod used to assume a fixed delay. It compares agreed "picture loaded" flags with its own state at the frame
+    they were reported, and keeps song/voice start windows open until then. Now the DLL says which frame that is
+    (`NetAgreedFrom`), so a changed buffer can't make one PC load a picture the others don't.
+- **Live ping.** Frame packets carry a time stamp that the player echoes back; the host keeps each player's ping
+  (smoothed) and sends it back to them. It's shown in the corner note and in the launcher during the match.
+- **In-match overlay** (features 5 and 13). Small click-through windows of the netplay DLL over the game window,
+  shown only while the game is the window in front:
+  - top right: `Buffer 3 · ping 36 ms`;
+  - bottom left: the room's chat lines, the newest 5, each fading out after 8 s; plus "Waiting for Luigi ..." while
+    someone holds the game up for more than 0.3 s (the box with End match still comes at 3 s).
+- **F6 box.** Type and press Enter (or Send), or pick a quick message. Four on-screen switches: Ping, Buffer,
+  Messages, Who we wait for. Host: Buffer - / +. Esc, F6 or Close closes it. While it's open this PC reports
+  "nothing pressed", so typing doesn't move your character (only this PC's own report changes: safe).
+  A controller: hold Back for half a second to open it; D-pad moves, A presses (on the text line, A sends the
+  selected quick message), B closes.
+- **On-screen switches** are each PC's own, kept in launcher.ini (`overlay`). They're also in the launcher's
+  Advanced, which every player now has (during the match it shows only the switches). A change in the F6 box shows
+  up in the launcher, and the other way round.
+- **Versions:** launcher + netplay 0.8.0, note format 5, room block version 4 (a 0.7.0 player is told "different
+  version").
+- **Tests** (`np_room_test.py --round 9 --round 10`):
+  - Round 9, 3 copies: the host sets 4 in the room, Peach sees it, the match starts with 4. The host presses -
+    during the match: all three games switched 4 -> 3 on the same frame, and every chat got the line. Luigi's F6
+    box sent a line that reached the host and Peach and showed in the host's overlay. Luigi turned Messages off in
+    the box, and his launcher's Advanced and launcher.ini followed. No differences.
+  - Round 10: 2 minutes through the chaos relay (bad_wifi), with the host changing the buffer every 10 s
+    (3, 6, 2, 8, 1, 5, 4, 7, ...). 11 changes, both games switched on exactly the same frames, none late, no
+    differences.
+- **Fixed on the way:** the mod's manifest must list every DLL function it imports (the game stayed on its menu
+  without it). The F6 box's control numbers must not be 1 or 2, which Windows uses for OK and Cancel (Send closed
+  the box). The search for the game window skips our own windows now.
+- **Not tested:** two real PCs; typing with a real keyboard and opening the box with a real controller (the tests
+  open it with `MP3NET_TEST_F6` and press its buttons by message, without taking the focus from this PC).
+- **Replays (group 4) note:** a replay plays recorded agreed packets with delay 0; when replays are built, they
+  should record each frame's `NetAgreedFrom` value too.

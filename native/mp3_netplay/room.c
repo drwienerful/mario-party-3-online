@@ -30,6 +30,9 @@ typedef struct {
 } RoomWireP;
 typedef struct {
     RoomWireP p[ROOM_SEATS];
+    uint8_t delay_set;      // the host's buffer setting: 0 = Auto, else frames (Lobby v2 group 3)
+    uint8_t delay_suggest;  // Auto's pick from the worst ping now
+    uint8_t pad[2];
 } RoomWire;  // the body of PK_ROOM
 
 static HANDLE g_room_map;

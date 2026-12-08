@@ -127,6 +127,7 @@ static void rm_append(int kind, int seat, const char* name, const char* text) { 
     rm_w(l->text, ROOM_CHAT_MAX * 2 + 1, text);
     g_room->chat_n++;
     rm_end();
+    ov_line(kind, name, text);
 }
 
 static size_t rm_line_body(uint8_t* b, int kind, int seat, const char* name, const char* text) {

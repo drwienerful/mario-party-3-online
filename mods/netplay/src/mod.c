@@ -31,6 +31,7 @@ typedef struct {
 RECOMP_IMPORT(".", u32 NetDigestFrame(u32 local_flags, NetPads* local_pads, NetPads* agreed_pads, u32 noise_mask));
 // Input delay D (frames): what this PC reports at frame N is used by every PC at frame N + D. 0 = no delay.
 RECOMP_IMPORT(".", u32 NetGetDelay(void));
+RECOMP_IMPORT(".", u32 NetAgreedFrom(void));
 // The desync checker's dynamic noise for this frame: count (address, length) pairs (see pic_dyn_noise).
 RECOMP_IMPORT(".", void NetSetDynNoise(u32* list, u32 count));
 // Debug trace (MP3NET_DEBUG=1 in the DLL; otherwise it does nothing): one line "tag a b c" per call.
@@ -62,7 +63,9 @@ extern u8 rand8(void);
 
 static u32 sFrame;  // game frames since boot (FlushController calls)
 static u32 sAgreed; // this frame's agreed flags
-static u32 sDelay;  // input delay D (NetGetDelay, read once at the first frame): agreed flags are D frames old
+// The frame whose reports this frame's agreed flags carry (NetAgreedFrom, every frame; NP_NEVER = none yet). With a
+// fixed input delay D it was sFrame - D; the buffer can change during a match (Lobby v2 group 3), so the DLL says.
+static u32 sFrom = 0xFFFFFFFFu;
 
 static u32 sound_busy_here(void);
 static u32 song_flags_here(void);
@@ -203,9 +206,7 @@ RECOMP_PATCH s16 FlushController(void) {
         if (NetSaveSwitch()) recomp_change_save_file("online");
     }
     note_status(NetPending());
-    if (sFrame == 0) {
-        sDelay = NetGetDelay();
-    }
+    sFrom = NetAgreedFrom();
     note_frame();
     pic_take_agreed();
     sFrame++;
@@ -341,8 +342,9 @@ RECOMP_PATCH u32 func_800034D8_main(s32 h) {
     if (h < 0 || h >= NP_SONG_PLAYERS) {
         return local;
     }
-    // A start shows in the flags D + 1 frames later (sampled at the next frame's start, used D frames after that).
-    if ((sSongStartFrame != 0xFFFFFFFFu && sFrame - sSongStartFrame <= sDelay) || (sAgreed & NP_FLAG_SONG(h))) {
+    // A start shows in the flags sampled at the next frame's start (reported at DLL frame sSongStartFrame: the game's
+    // frame count runs one ahead of the DLL's). Until the agreed flags come from there, it's still starting.
+    if ((sSongStartFrame != 0xFFFFFFFFu && (sFrom == 0xFFFFFFFFu || sFrom < sSongStartFrame)) || (sAgreed & NP_FLAG_SONG(h))) {
         return local != 0 ? local : 1;  // still going on some PC (or just started): not stopped here either
     }
     return 0;  // stopped on every PC
@@ -489,8 +491,9 @@ static u32 voice_flags_here(void) {
 }
 
 static s32 voice_in_use(s32 v) {
-    // A new voice shows in the flags D + 1 frames after it starts (one frame more kept from before delays existed).
-    return (sAgreed & NP_FLAG_VOICE(v)) || (sStart[v] != NP_NEVER && sFrame - sStart[v] <= sDelay + 1);
+    // A new voice shows in the flags reported from the frame after it starts (one frame more kept from before
+    // delays existed).
+    return (sAgreed & NP_FLAG_VOICE(v)) || (sStart[v] != NP_NEVER && (sFrom == NP_NEVER || sFrom <= sStart[v]));
 }
 
 static s32 voice_new(s32 real, s32 id) {
@@ -645,11 +648,11 @@ static u32 pic_flags_here(void) {
 static void pic_take_agreed(void) {
     s32 n = 0;
     u32 then;
-    if (sFrame < sDelay) {  // the first D frames have no reports yet (the DLL says "missing" for all)
+    if (sFrom == NP_NEVER || sFrame - sFrom >= NP_PIC_RING) {  // no reports yet (the DLL says "missing" for all)
         sPicAllow = 0;
         return;
     }
-    then = (sFrame - sDelay) % NP_PIC_RING;
+    then = sFrom % NP_PIC_RING;
     while (n < NP_PIC_MAX && !(sAgreed & NP_FLAG_PIC_MISSING(n))) {
         n++;
     }
