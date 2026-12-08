@@ -201,8 +201,8 @@ def chat(folder, text):  # type a line in the chat box and press Send
 
 def chat_text(folder):  # the newest chat lines (the chat panel keeps them as its window text)
     h = child_of_class(launcher_win(folder), 'mp3online_chat')
-    buf = ctypes.create_unicode_buffer(4096)
-    u32.GetWindowTextW(h, buf, 4096)
+    buf = ctypes.create_unicode_buffer(8192)
+    u32.GetWindowTextW(h, buf, 8192)
     return buf.value
 
 
@@ -223,8 +223,8 @@ def pick_row(folder, seat):  # host: click a player's row in the list
     lst = child_of_class(launcher_win(folder), 'mp3online_players')
     r = wt.RECT()
     u32.GetClientRect(lst, ctypes.byref(r))
-    scale = r.bottom / (30 + 4 * 34 + 6)
-    y = int((30 + seat * 34 + 17) * scale)
+    scale = r.bottom / (30 + 8 * 26 + 6)  # (room_ui.c: LIST_HEAD 30, LIST_ROW 26, 8 rows since group 5)
+    y = int((30 + seat * 26 + 13) * scale)
     u32.PostMessageW(lst, 0x0201, 1, (y << 16) | 40)  # WM_LBUTTONDOWN
 
 
@@ -552,7 +552,7 @@ try:
         ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 30, 'host: everyone ready (2 players)')
         shot(H, '7-host-can-start')
         press(H, ID_ROOM_START)
-        ok &= wait_for(lambda: 'pressed Start match: 2 players' in logs(H), 20, 'match started with 2 players')
+        ok &= wait_for(lambda: 'pressed Start match: 2 PCs' in logs(H), 20, 'match started with 2 players')
         ok &= wait_for(lambda: 'The match is on' in texts(H) and 'The match is on' in texts(P2), 20, 'both launchers: match on')
         time.sleep(40)
         shot(H, '8-host-playing')
@@ -726,8 +726,9 @@ try:
         start(P2, ['--join', code, '--name', NAMES[1]])
         start(P3, ['--join', code, '--name', NAMES[2]], {'MP3ONLINE_TEST_PAD': 'y,wait,down,a,wait,wait,start'})
         start(P4, ['--join', code, '--name', NAMES[3]])
-        ok &= wait_for(lambda: all('%s joined the room' % n in chat_text(H) for n in NAMES[1:]), 90,
-                       "host's chat: Luigi, Peach and Yoshi joined")
+        seen = set()  # (the chat window keeps its newest 6 lines: each join also adds a Ports line)
+        ok &= wait_for(lambda: seen.update(n for n in NAMES[1:4] if '%s joined the room' % n in chat_text(H)) or
+                       len(seen) == 3, 90, "host's chat: Luigi, Peach and Yoshi joined")
         ok &= wait_for(lambda: 'Yoshi joined the room' in chat_text(P2), 20, "Luigi's chat: Yoshi joined")
         chat(H, 'Hello from the host!')
         time.sleep(1)
@@ -767,7 +768,7 @@ try:
         shot(P2, 'g1-6-luigi-room')
         shot(H, 'g1-7-host-can-start')
         press(H, ID_ROOM_START)
-        ok &= wait_for(lambda: 'pressed Start match: 2 players' in logs(H), 20, 'match started with 2 players')
+        ok &= wait_for(lambda: 'pressed Start match: 2 PCs' in logs(H), 20, 'match started with 2 players')
         time.sleep(30)
         diffs = logs(H).count('DIFFERENT')
         frames = [l for l in logs(H).splitlines() if 'fingerprints compared' in l]

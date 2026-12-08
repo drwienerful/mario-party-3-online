@@ -1001,12 +1001,13 @@ static void room_tick(void) {
         set_text_if(g_adv_router, u);
     }
     if (g_rs.chat_n != g_chat_seen) {  // new chat lines: the window text holds the newest few (tests read it)
-        wchar_t all[1800] = L"";
-        uint32_t first = g_rs.chat_n > 6 ? g_rs.chat_n - 6 : 0;
+        static wchar_t all[6000];  // (16 lines: a join adds a Ports line too)
+        uint32_t first = g_rs.chat_n > 16 ? g_rs.chat_n - 16 : 0;
+        all[0] = 0;
         for (uint32_t i = first; i < g_rs.chat_n; i++) {
             const RoomLine* l = &g_rs.chat[i % ROOM_CHAT_LINES];
             size_t k = wcslen(all);
-            swprintf(all + k, 1800 - k, L"%ls%ls%ls%ls", k ? L" | " : L"", l->kind == RL_CHAT ? l->name : L"",
+            swprintf(all + k, 6000 - k, L"%ls%ls%ls%ls", k ? L" | " : L"", l->kind == RL_CHAT ? l->name : L"",
                      l->kind == RL_CHAT ? L": " : L"", l->text);
         }
         SetWindowTextW(g_rm_chat, all);
