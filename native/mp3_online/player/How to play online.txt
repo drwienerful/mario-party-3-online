@@ -18,5 +18,5 @@ You need: Mario Party 3: Recompiled working on this PC, with your own Mario Part
    Click "I'm ready". If the host has mods you don't, click "Yes, get them": the game restarts by itself and puts
    you back in the room.
 
-5. Play in the game window. To leave a match, press F8. If something goes wrong, the launcher says what to try;
+5. Play in the game window. F6 opens the chat. To leave a match, press F8. If something goes wrong, the launcher says what to try;
    "More help.txt" has the rest.

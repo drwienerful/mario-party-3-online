@@ -20,7 +20,23 @@ If you can't join
     "UPnP" in their router's settings.
   - "Different version": update (see above).
 
+In the room
+  - Chat: type at the bottom of the room and click Send. "Quick" has ready-made messages.
+  - Up to 8 PCs can be in a room: 4 play, the rest watch. The host's "Ports" button picks who plays which
+    controller port (one PC can have two ports, for two players on one PC).
+  - "Check games" (host) / "Game check" shows a table of everyone's game, mods and options and what differs.
+  - The host can set the buffer (Auto picks it from the ping; higher = smoother on bad connections, but your
+    presses take longer), the save (the host's, a new one, or the host's with the match's progress kept) and the
+    mode (Fair: everyone waits the same; Host: the host plays with no delay; Golf: whoever has control (F7) plays
+    with no delay; Auto golf: on the board, whoever's turn it is).
+  - "Keep a replay of the match": the launcher's Replays button plays it back later.
+
 During a match
+  - F6 opens the chat box in the game (also quick messages and what's shown on screen). With a controller, hold
+    Back/Select.
+  - If someone's game goes out of step, the chat says so and the host repairs it by itself, usually in under a
+    second. If it can't, the host can press "Restart from this turn": everyone's game restarts from the party's
+    last saved turn (only if the party saves every turn), and the launchers rejoin by themselves.
   - If a player's connection drops, a box says who you're waiting for. "Keep waiting" gives them another minute;
     "End match" ends it now.
   - F8 (or "Leave match" in the launcher) leaves the match. It ends the match for everyone.

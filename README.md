@@ -1,16 +1,24 @@
 # Mario Party 3 Online
 
 Online play for [Mario Party 3: Recompiled](https://github.com/n64hub/mario-party-3-recomp) (Windows): up to four
-players on their own PCs, each with their own controller, as if they were sitting at one N64.
+players on their own PCs, each with their own controller, as if they were sitting at one N64, and up to four more
+PCs watching.
 
 - **One code, no accounts, no router settings.** The host opens a room and sends its 12-character code in any chat
   (Discord, a text message...); the others paste it and join. Everyone sees the room in the launcher (names, ping,
   mods, Ready), and the host starts the match. Players connect directly to the host's PC.
+- **A room like Dolphin's netplay window.** Chat (in the launcher, and in the game with **F6**), a game check table
+  that shows exactly what differs between PCs, the host's buffer (Auto from the ping, or set by hand, even during
+  the match), which PC plays which controller port (two players on one PC works too), watchers, the save to play
+  on (the host's, a new one, or the host's with the match's progress kept), network modes (Fair, Host, Golf, Auto
+  golf), replays of every match, and removing a player with a reason.
 - **Plain messages.** If something goes wrong (a typo in the code, a closed room, networks that can't connect, a
   different version, a player who drops), the launcher or a small box over the game says what happened and what to
   try, in one sentence.
 - **The games stay identical.** Every PC runs the whole game; only the controller inputs travel over the internet,
-  and every frame is checked, so a difference would be caught at once.
+  and every frame is checked. If a PC's game ever goes out of step, the host repairs it on the spot (it sends only
+  the small parts of game memory that differ, never the ROM); if that can't fix it, the host can restart everyone
+  from the party's last saved turn.
 - **Mods are matched for you.** If the host plays with mods you don't have, your game offers to download them from
   the host (checked piece by piece) and puts them in place. You also play on the host's save while connected; your
   own save is never touched.
@@ -45,14 +53,19 @@ Mods to play with: see [mario-party-3-mods](https://github.com/drwienerful/mario
    networks, allow it.
 4. **Join:** click *Join a game*, **Paste** the room code, and click **Join room**, then **I'm ready**. If the host
    has mods you don't, click **Yes, get them**: the game restarts by itself and puts you back in the room.
-5. Play in the game window. **F8** leaves the match (it ends for everyone).
+5. Play in the game window. **F6** opens the chat and the on-screen switches (ping, buffer, messages); **F8** leaves
+   the match (it ends for everyone).
 
 The zip has the same steps in *How to play online.txt*, and *More help.txt* for when something goes wrong (including
 **Manual codes**, the fallback when the room service can't be reached).
 
 ## Known limits
 
-- Tested over the internet with **2 players**. 3 and 4 players are built in but not tested over the internet yet.
+- Tested over the internet with **2 players** (on 0.5.0). Everything new in 0.6.0-0.12.0 was tested with up to 8
+  copies of the game on one PC, including over a fake bad connection, but not yet between real PCs.
+- Watchers are still waited for, like players: a watcher on a slow connection slows the match.
+- Restart from this turn only works if the party saves its turns (the game's own "Save every turn" option), and
+  goes back to the start of the last saved turn; players pick the save and continue in the game's menu.
 - Mini-Game House: the screen after a minigame can freeze in online play (being looked into).
 - If two players' networks can't reach each other (rare: some phone hotspots and strict work or school networks),
   that player can't join that host: the launcher says so after about 25 seconds. There is no relay server.
@@ -101,6 +114,8 @@ Tool locations can be changed with `MP3_CLANG_BIN` and `RECOMP_MOD_TOOL`.
 
 - The connection method (two codes and a hole punch, no server) comes from a friend's `punch.py`, used with
   permission.
+- The room's features and several behaviours (the buffer growing and shrinking, Host mode's "latest input", the
+  golf hand-over) follow [Dolphin](https://github.com/dolphin-emu/dolphin)'s netplay (GPL-2.0-or-later).
 - `syms/` (the game's symbol files) come from the v0.2.18 release of
   [n64hub/mario-party-3-recomp](https://github.com/n64hub/mario-party-3-recomp), which makes all of this possible.
 - Built with [N64Recomp](https://github.com/N64Recomp/N64Recomp)'s mod tools.
