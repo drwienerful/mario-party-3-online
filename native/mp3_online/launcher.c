@@ -409,6 +409,7 @@ static wchar_t g_match_logdir[MAX_PATH], g_match_names[160];
 static int g_match_played, g_match_host;
 static wchar_t g_replay_file[MAX_PATH];  // set: launch() plays this replay (no room)
 static int g_game_replay;                // the game open now plays a replay
+static int g_mk_dy_from = 1 << 30, g_mk_dy;  // mk: controls from this y on go g_mk_dy further down (room_build)
 static int g_save_set;                   // host: the save setting (SAVE_*; launcher.ini "save")
 static int g_keep_replay = 1;            // keep a replay of each match (launcher.ini "replay")
 
@@ -851,6 +852,7 @@ static void game_ended_status(int online, int phase, const wchar_t* why) {
 }
 
 static HWND mk(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
+    if (y >= g_mk_dy_from) y += g_mk_dy;  // (the room page: what is below the player list moves down with it)
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), g_win,
                              (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
     SendMessageW(c, WM_SETFONT, (WPARAM)g_font, 0);

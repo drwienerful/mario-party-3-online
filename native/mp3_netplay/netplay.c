@@ -111,7 +111,7 @@ typedef struct {
 #define NO_CONTROLLER 8u  // the read's error byte when nothing is plugged in
 
 // ---- Pair mode: shared memory between copies of the game on one PC ----
-#define MAX_SEATS 4
+#define MAX_SEATS 8  // PCs (Lobby v2 group 5: up to 8; the game has 4 controller ports)
 #define RING      256
 typedef struct {
     volatile LONG progress[MAX_SEATS];  // frames finished by each seat
@@ -129,12 +129,74 @@ static DWORD g_t0;
 static DigestRecord g_rec;
 static Shared* g_shared;
 static int g_seat, g_seats = 2, g_pair_dead;
+// ---- The ports (Lobby v2 group 5) ----
+// The game has 4 controller ports. Each is a PC (seat) and one of its 4 controllers, or nothing (the game makes it a
+// computer player). A byte per port: 0 = nothing, else seat * 4 + controller + 1. PCs with no port watch: they still
+// run the match in step with everyone (their timing flags count, so pictures and sounds stay the same everywhere).
+static uint32_t g_pmap;   // the ports in use (0 = not set: port p = seat p's controller 1)
+static int g_nports;      // ports with a controller: how many controllers every game counts
+static int pm_at(uint32_t m, int p) { return (int)((m >> (8 * p)) & 0xFF); }
+static void pm_line(uint32_t m, const char* lead);    // (a chat line with the ports)
+static void seat_name(int s, char* out, size_t cap);  // (matchbox.c)
+static uint32_t pm_auto(int pcs) {  // port 1 = the host, 2 = the next PC, ...; the rest computer players
+    uint32_t m = 0;
+    for (int p = 0; p < 4 && p < pcs; p++) m |= (uint32_t)(p * 4 + 1) << (8 * p);
+    return m;
+}
+static int pm_count(uint32_t m) {
+    int n = 0;
+    for (int p = 0; p < 4; p++) n += pm_at(m, p) != 0;
+    return n;
+}
+// Can these ports be used? here[s]: that PC is in the room / the match. The game counts its controllers from port 1,
+// so the ports with a controller come first and the computer players last. "" = fine, else why not.
+static const char* pm_problem(uint32_t m, const int* here, int nseats) {
+    static char why[160];
+    int seen_cpu = 0, n = 0;
+    for (int p = 0; p < 4; p++) {
+        int e = pm_at(m, p);
+        if (!e) {
+            seen_cpu = 1;
+            continue;
+        }
+        if (seen_cpu) {
+            snprintf(why, sizeof why, "Computer players take the last ports: port %d has a player after a computer "
+                                      "player.", p + 1);
+            return why;
+        }
+        if ((e - 1) / 4 >= nseats || !here[(e - 1) / 4]) {
+            snprintf(why, sizeof why, "Port %d belongs to a PC that isn't here.", p + 1);
+            return why;
+        }
+        for (int q = 0; q < p; q++) {
+            if (pm_at(m, q) == e) {
+                snprintf(why, sizeof why, "Ports %d and %d are the same controller.", q + 1, p + 1);
+                return why;
+            }
+        }
+        n++;
+    }
+    if (!n) return "Port 1 needs a player.";
+    return "";
+}
+// "1, 2" (the ports seat s plays), "watching", or "" (no seat there).
+static void pm_text(uint32_t m, int s, wchar_t* out, size_t cap) {
+    size_t k = 0;
+    out[0] = 0;
+    for (int p = 0; p < 4; p++) {
+        int e = pm_at(m, p);
+        if (e && (e - 1) / 4 == s) k += (size_t)swprintf(out + k, cap - k, L"%ls%d", k ? L", " : L"", p + 1);
+    }
+    if (!k) swprintf(out, cap, L"watching");
+}
 static uint32_t g_delay;  // MP3NET_DELAY (pair mode only); network: the buffer now (it can change in the match)
 static uint32_t g_delay0; // network: the buffer the match started with (frames below it never get reports)
 static int g_loose;       // MP3NET_LOOSE
 static uint32_t g_dump_at = 0xFFFFFFFFu;
 static uint32_t g_break_at = 0xFFFFFFFFu;
 static int g_fake_pad;
+static int g_fake_pad2;  // MP3NET_FAKE_PAD2=1: this PC's controller 2 plays itself too (another pattern; tests of a
+                         // second player on one PC)
 static int g_dumped;
 static uint32_t g_mismatches;
 
@@ -372,6 +434,7 @@ static void setup(void) {
     load_noise();
     if (GetEnvironmentVariableA("MP3NET_DUMP_AT", buf, sizeof buf)) g_dump_at = (uint32_t)strtoul(buf, NULL, 0);
     if (GetEnvironmentVariableA("MP3NET_FAKE_PAD", buf, sizeof buf)) g_fake_pad = atoi(buf);
+    if (GetEnvironmentVariableA("MP3NET_FAKE_PAD2", buf, sizeof buf)) g_fake_pad2 = atoi(buf) != 0;
     if (GetEnvironmentVariableA("MP3NET_BREAK_AT", buf, sizeof buf)) g_break_at = (uint32_t)strtoul(buf, NULL, 0);
     if (GetEnvironmentVariableA("MP3NET_SEAT", buf, sizeof buf)) g_seat = atoi(buf) & 3;
     if (GetEnvironmentVariableA("MP3NET_SEATS", buf, sizeof buf)) g_seats = atoi(buf);
@@ -394,6 +457,8 @@ static void setup(void) {
             g_delay_auto = 1;
         }
         net_setup();
+        if (g_net && !g_pmap) g_pmap = pm_auto(g_seats);  // (no room: port N = PC N)
+        if (g_net) g_nports = pm_count(g_pmap);
     } else if (g_play || !GetEnvironmentVariableA("MP3NET_PAIR", buf, sizeof buf)) {
         g_delay = 0;  // delay is a pair / network setting
     }
@@ -560,6 +625,10 @@ typedef struct {
     // techo = the newest tstamp the guest has, thold = ms it held it before this packet).
     uint32_t dchg_at, dchg_d;
     uint32_t tstamp, ping, techo, thold;
+    // Lobby v2 group 5: FRAME / PONG once started: the ports (a byte per game port: 0 = CPU, else seat * 4 +
+    // controller + 1). The host makes every agreed packet from it, so a change mid-match is on the same frame
+    // everywhere by itself; the players use it to show who has which port and to count the controllers.
+    uint32_t pmap;
 } NetHead;
 
 static SOCKET g_sock = INVALID_SOCKET;
@@ -793,7 +862,7 @@ static void rec_open(void) {
     }
     memset(&h, 0, sizeof h);
     snprintf(h.ver, sizeof h.ver, "%s", NETPLAY_VERSION);
-    h.seats = g_net ? (uint32_t)g_seats : 0;
+    h.seats = g_net ? (uint32_t)(g_nports ? g_nports : g_seats) : 0;  // (the controller count every game used)
     h.delay0 = g_delay;
     h.has_save = g_net ? 1u : 0u;  // network: everyone played on g_save_buf (the host's, or all zeros)
     h.save_mode = (uint32_t)(g_save_mode < 0 ? SAVE_HOST : g_save_mode);
@@ -849,7 +918,7 @@ static void replay_open(const char* file) {
             TerminateProcess(GetCurrentProcess(), 0);
         }
         g_play_seats = h.seats;
-        if (h.seats >= 2 && h.seats <= MAX_SEATS) g_seats = (int)h.seats;
+        if (h.seats >= 1 && h.seats <= 4) g_seats = (int)h.seats;  // (the controller count the match used)
         if (h.has_save && save_write_online(h.save)) g_save_switch = 1;  // the mod switches to it (NetSaveSwitch)
     }
     if (v2 >= 0) {
@@ -917,6 +986,7 @@ static void net_handshake(void) {
     // the room (room.c): host = start pressed this turn; player = the host's player count at the start, when the host
     // was last heard, when the room was last sent / shown
     int rm_start_now = 0, rm_can_start = 0, rm_k = 0;
+    const char* rm_port_why = "";
     int rm_was_present[MAX_SEATS] = {0}, rm_said_diff[MAX_SEATS] = {0}, rm_kicked_now[MAX_SEATS] = {0};
     char rm_was_name[MAX_SEATS][48];
     // Lobby v2 group 2. Host: each player's game set as it came (the game check table), players being checked again
@@ -1275,11 +1345,13 @@ static void net_handshake(void) {
                 r.rtt = h.ack_a;
                 r.start = start;
                 r.seats = start ? (uint32_t)g_seats : 0;
+                r.pmap = start ? g_pmap : 0;
                 net_send(s, &r, NULL, 0);
             } else if (g_net == 2 && (h.type == PK_PONG || h.type == PK_FRAME) && h.seat == (uint32_t)g_seat) {
                 if (h.type == PK_PONG && ns < 64) samples[ns++] = GetTickCount() - h.rtt;
                 if (h.start) start = h.start;
                 if (h.seats >= 2 && h.seats <= MAX_SEATS) final_seats = h.seats;
+                if (h.pmap) g_pmap = h.pmap;
                 rm_host_heard = now_ms();
                 if (g_room) alive = rm_host_heard;
             }
@@ -1415,6 +1487,30 @@ static void net_handshake(void) {
             }
             w.save_mode = (uint8_t)(g_save_mode < 0 ? SAVE_HOST : g_save_mode);
             w.save_gen = (uint8_t)g_save_gen;
+            {  // the ports (Lobby v2 group 5): the launcher's, or automatic (1, 2, 3, 4 as players came)
+                static uint32_t said_map, said_watch;
+                int here[MAX_SEATS];
+                uint32_t watch = 0;  // (PCs here with no port: a new watcher gets the line too)
+                uint32_t m = 0;
+                for (int s = 0; s < MAX_SEATS; s++) here[s] = s == 0 || present[s];
+                if (g_room->ports_on)
+                    for (int p = 0; p < 4; p++) m |= (uint32_t)(g_room->ports_set[p] & 0xFF) << (8 * p);
+                else
+                    m = pm_auto(rm_k + 1);
+                rm_port_why = pm_problem(m, here, MAX_SEATS);
+                if (!start) g_pmap = m;
+                for (int s = 0; s < MAX_SEATS; s++) {
+                    int has = 0;
+                    for (int p = 0; p < 4; p++) has |= pm_at(m, p) && (pm_at(m, p) - 1) / 4 == s;
+                    if (here[s] && !has) watch |= 1u << s;
+                }
+                if (!start && !rm_port_why[0] && (m != said_map || watch != said_watch) && (guests || said_map)) {
+                    said_map = m;
+                    said_watch = watch;
+                    pm_line(m, "Ports: ");
+                }
+            }
+            w.pmap = g_pmap;
             {  // the buffer: the launcher's setting, and Auto's pick from the worst ping of those here
                 uint32_t worst = 0;
                 long ds = g_room->delay_set;
@@ -1486,9 +1582,12 @@ static void net_handshake(void) {
                         snprintf(rm_why, sizeof rm_why, "Waiting for %s to press Ready.",
                                  g_rm_name[s][0] ? g_rm_name[s] : "a player");
                 }
+                if (!rm_why[0] && rm_port_why[0])
+                    snprintf(rm_why, sizeof rm_why, "The ports can't be used like this: %s Change them in Ports.",
+                             rm_port_why);
                 if (!rm_why[0]) {
                     rm_can_start = 1;
-                    snprintf(rm_why, sizeof rm_why, "Everyone is ready: press Start match (%d players).", rm_k + 1);
+                    snprintf(rm_why, sizeof rm_why, "Everyone is ready: press Start match (%d PCs, %d playing).", rm_k + 1, pm_count(g_pmap));
                 }
             }
             if (problem[0]) snprintf(rm_why + strlen(rm_why), sizeof rm_why - strlen(rm_why), " (Someone else couldn't "
@@ -1553,8 +1652,11 @@ static void net_handshake(void) {
                     rm_w(q->name, ROOM_NAME_MAX + 1, w.p[s].name);
                     rm_w(q->problem, 160, s ? set_problem[s] : "");
                     rm_w(q->ver, 16, w.p[s].ver);
-                    swprintf(q->ports, 16, w.p[s].here ? L"%d" : L"", s + 1);
+                    if (w.p[s].here) pm_text(g_pmap, s, q->ports, 16);
+                    else q->ports[0] = 0;
                 }
+                g_room->port_map = g_pmap;
+                rm_w(g_room->port_why, 160, rm_port_why);
                 g_room->delay_host = w.delay_set;
                 g_room->delay_suggest = w.delay_suggest;
                 g_room->save_host = w.save_mode;
@@ -1593,7 +1695,7 @@ static void net_handshake(void) {
                 room_quit("removed from the room");
             }
             if (g_mb_full) {
-                room_end_say("That room is full (4 players). Ask your host whether someone can leave.");
+                room_end_say("That room is full (8 PCs). Ask your host whether someone can leave.");
                 room_quit("the room is full");
             }
             if (!g_rm_have_wire) {  // not in the room yet: give up soon, with one plain sentence (the log has details)
@@ -1731,8 +1833,10 @@ static void net_handshake(void) {
                     rm_w(q->name, ROOM_NAME_MAX + 1, me ? g_rm_name[0] : o->name);
                     rm_w(q->problem, 160, me ? set_problem[0] : "");
                     rm_w(q->ver, 16, me ? NETPLAY_VERSION : o->ver);
-                    swprintf(q->ports, 16, q->here ? L"%d" : L"", s + 1);
+                    if (q->here) pm_text(g_rm_wire.pmap ? g_rm_wire.pmap : pm_auto(MAX_SEATS), s, q->ports, 16);
+                    else q->ports[0] = 0;
                 }
+                g_room->port_map = g_rm_wire.pmap;
                 g_room->delay_host = g_rm_wire.delay_set;
                 g_room->delay_suggest = g_rm_wire.delay_suggest;
                 g_room->save_host = g_rm_wire.save_mode;
@@ -1782,7 +1886,7 @@ static void net_handshake(void) {
                 snprintf(text, sizeof text, "Can't play together: %s. Fix it, then start again.", set_problem[differs]);
             } else if (silent >= 0) {
                 snprintf(text, sizeof text, "Can't play together: %s has an older version of the netplay mod",
-                         g_net == 1 ? (silent == 1 ? "Player 2" : silent == 2 ? "Player 3" : "Player 4") : "the host");
+                         g_net == 1 ? (g_rm_name[silent][0] ? g_rm_name[silent] : "a player") : "the host");
             } else if (problem[0]) {  // someone reached us but can't join: say why
                 snprintf(text, sizeof text, "Can't join: %s", problem);
             } else if (g_net == 1) {
@@ -1813,8 +1917,10 @@ static void net_handshake(void) {
                 all = rm_start_now;
                 if (all) {
                     g_seats = rm_k + 1;
-                    say("network: the host pressed Start match: %d players\n", g_seats);
-                    for (int s = 0; s < g_seats; s++) say("    player %d: %s\n", s + 1, g_rm_name[s]);
+                    g_nports = pm_count(g_pmap);
+                    say("network: the host pressed Start match: %d PCs, ports %08x (%d controllers)\n", g_seats,
+                        g_pmap, g_nports);
+                    for (int s = 0; s < g_seats; s++) say("    PC %d: %s\n", s + 1, g_rm_name[s]);
                 }
             }
             if (!start && all) {
@@ -1854,6 +1960,9 @@ static void net_handshake(void) {
             if (start) {
                 NetHead h;
                 if (final_seats) g_seats = (int)final_seats;  // (the room: the host's count at Start)
+                if (!g_pmap) g_pmap = pm_auto(g_seats);
+                g_nports = pm_count(g_pmap);
+                say("network: ports %08x: %d controller(s)\n", g_pmap, g_nports);
                 g_delay = start - 1;
                 g_ping[g_seat] = percentile90(samples, ns);
                 g_ping_worst = g_ping[g_seat];
@@ -2103,6 +2212,7 @@ static void host_send(int s) {
     h.tstamp = GetTickCount() | 1;
     h.ping = g_ping_live[s];
     h.seats = (uint32_t)g_seats;
+    h.pmap = g_pmap;
     for (int k = 1; k < g_seats; k++) {
         if (g_rep_upto[k] <= g_rec.frame) h.waiting |= 1u << k;
     }
@@ -2145,10 +2255,11 @@ static int host_make_agreed(void) {
         a[0] = 0;
         for (int s = 0; s < g_seats; s++) a[0] |= g_rep[s][f % NET_RING][0];
         uint32_t* pads = a + 1;
-        for (int p = 0; p < 4; p++) {  // player p = seat p's controller 1
-            const uint32_t* src = p < g_seats ? g_rep[p][f % NET_RING] + 1 : NULL;
-            for (int k = 0; k < NP_READS; k++) pads[p * NP_READS + k] = src ? src[0 * NP_READS + k] : 0;
-            pads[PAD_ERR(p)] = src ? src[PAD_ERR(0)] : NO_CONTROLLER;
+        for (int p = 0; p < 4; p++) {  // port p = the PC and controller the ports say (Lobby v2 group 5)
+            int e = pm_at(g_pmap, p), c = e ? (e - 1) % 4 : 0;
+            const uint32_t* src = e && (e - 1) / 4 < g_seats ? g_rep[(e - 1) / 4][f % NET_RING] + 1 : NULL;
+            for (int k = 0; k < NP_READS; k++) pads[p * NP_READS + k] = src ? src[c * NP_READS + k] : 0;
+            pads[PAD_ERR(p)] = src ? src[PAD_ERR(c)] : NO_CONTROLLER;
         }
         g_agreed_upto = f + 1;
         made++;
@@ -2174,6 +2285,77 @@ static void host_buffer_decide(void) {
         if (g_room) room_line(RL_SYSTEM, -1, "", "Buffer changed to %u by %s.", g_dchg_d, g_dchg_who);
     }
     g_dchg_want = 0;
+}
+
+// Who has port p: "Luigi", "Luigi (controller 2)", "computer"
+static int pm_who(uint32_t m, int p, char* out, size_t cap) {
+    int e = pm_at(m, p);
+    char nm[48];
+    if (!e) return snprintf(out, cap, "computer");
+    seat_name((e - 1) / 4, nm, sizeof nm);
+    if ((e - 1) % 4) return snprintf(out, cap, "%s (controller %d)", nm, (e - 1) % 4 + 1);
+    return snprintf(out, cap, "%s", nm);
+}
+static int pm_words(uint32_t m, int p, char* out, size_t cap) {  // "port 3: Luigi"
+    char w[72];
+    pm_who(m, p, w, sizeof w);
+    return snprintf(out, cap, "port %d: %s", p + 1, w);
+}
+static void pm_line(uint32_t m, const char* lead) {  // a chat line with every port, and who watches
+    char t[400], one[80];
+    size_t k = (size_t)snprintf(t, sizeof t, "%s", lead);
+    int watch = 0;
+    for (int p = 0; p < 4; p++) {
+        pm_words(m, p, one, sizeof one);
+        k += (size_t)snprintf(t + k, k < sizeof t ? sizeof t - k : 0, "%s%s", p ? ", " : "", one);
+    }
+    for (int s = 0; s < g_seats && s < MAX_SEATS && k < sizeof t; s++) {
+        int has = 0;
+        if (g_net == 1 && s > 0 && !g_peer_known[s] && !g_rm_playing) continue;
+        for (int p = 0; p < 4; p++) has |= pm_at(m, p) && (pm_at(m, p) - 1) / 4 == s;
+        if (!has && (s == 0 || g_rm_name[s][0])) {
+            k += (size_t)snprintf(t + k, sizeof t - k, "%s%s", watch ? ", " : ". Watching: ", g_rm_name[s]);
+            watch = 1;
+        }
+    }
+    if (k < sizeof t) snprintf(t + k, sizeof t - k, ".");
+    room_line(RL_SYSTEM, -1, "", "%s", t);
+}
+
+// Host, each frame: the ports the launcher asks for during the match. Only to another PC's controller (the game
+// decided who is a computer player when the match began); the agreed packets made from now on use them.
+static uint32_t g_ports_refused;
+static void host_ports_asks(void) {
+    uint32_t want = 0;
+    int here[MAX_SEATS];
+    const char* why;
+    if (!g_room || !g_rm_playing) return;
+    if (g_room->ports_on)
+        for (int p = 0; p < 4; p++) want |= (uint32_t)(g_room->ports_set[p] & 0xFF) << (8 * p);
+    else
+        want = pm_auto(g_seats);
+    if (want == g_pmap || want == g_ports_refused) return;
+    for (int s = 0; s < MAX_SEATS; s++) here[s] = s < g_seats;
+    why = pm_problem(want, here, g_seats);
+    if (!why[0] && pm_count(want) != g_nports) why = "During the match a port can only go to another PC's controller "
+                                                     "(the game chose the computer players at the start).";
+    if (why[0]) {
+        g_ports_refused = want;
+        say("frame %u: ports %08x refused: %s\n", g_rec.frame, want, why);
+        room_line(RL_WARN, -1, "", "Can't change the ports that way: %s", why);
+        return;
+    }
+    say("frame %u: ports %08x -> %08x from frame %u\n", g_rec.frame, g_pmap, want, g_agreed_upto);
+    for (int p = 0; p < 4; p++) {
+        if (pm_at(want, p) != pm_at(g_pmap, p)) {
+            char a[72], b[80];
+            pm_who(g_pmap, p, a, sizeof a);
+            pm_words(want, p, b, sizeof b);
+            room_line(RL_SYSTEM, -1, "", "Ports changed by %s: %s (was %s).", g_rm_name[0][0] ? g_rm_name[0] : "the host",
+                      b, a);
+        }
+    }
+    g_pmap = want;
 }
 
 // Host: a seat's game went out of step: once per seat, a line in the room's chat (every PC's launcher) saying when
@@ -2289,6 +2471,10 @@ static void net_receive(void) {
             if (h.ended && !g_ended) g_ended = h.ended;
             if (h.tstamp) g_tstamp_in = h.tstamp, g_tstamp_at = g_host_heard;
             if (h.ping) g_ping_live[g_seat] = h.ping;
+            if (h.pmap && h.pmap != g_pmap) {
+                if (g_pmap) say("frame %u: the host changed the ports: %08x -> %08x\n", g_rec.frame, g_pmap, h.pmap);
+                g_pmap = h.pmap;
+            }
             if (h.dchg_at > g_dchg_at && h.dchg_d >= 1 && h.dchg_d <= 30) {
                 g_dchg_at = h.dchg_at;
                 g_dchg_d = h.dchg_d;
@@ -2332,9 +2518,11 @@ static void net_send_all(void) {
 static uint32_t net_wait(uint32_t* pads_out, DWORD budget);
 static int ov_typing(void);
 static void host_buffer_asks(uint32_t n);
+static void host_ports_asks(void);
 static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads_out) {
     uint32_t n = g_rec.frame, use, up;
     if (g_net == 1) host_buffer_asks(n);
+    if (g_net == 1) host_ports_asks();
     if (g_dchg_at && n >= g_dchg_at && g_delay != g_dchg_d) {  // a buffer change starts now (Lobby v2 group 3)
         if (n > g_dchg_at) say("frame %u: LATE buffer change (it was for frame %u)\n", n, g_dchg_at);
         say("frame %u: buffer %u -> %u\n", n, g_delay, g_dchg_d);
@@ -2379,7 +2567,7 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
     if (n < g_delay0) {
         for (int p = 0; p < 4; p++) {
             for (int k = 0; k < NP_READS; k++) pads_out[p * NP_READS + k] = 0;
-            pads_out[PAD_ERR(p)] = p < g_seats ? 0 : NO_CONTROLLER;
+            pads_out[PAD_ERR(p)] = pm_at(g_pmap, p) ? 0 : NO_CONTROLLER;
         }
         return 0xFFFFFFFFu;
     }
@@ -2688,6 +2876,15 @@ static uint32_t fake_read(uint32_t frame) {
     return (b << 16) | ((uint32_t)(uint8_t)x << 8);
 }
 
+// MP3NET_FAKE_PAD2: controller 2's pattern (Z every 1.3 s, R every 1.9 s, the stick up / centre / down every 0.5 s)
+static uint32_t fake_read2(uint32_t frame) {
+    uint32_t f = frame + 17u * (uint32_t)(g_seat + 4), b = 0;
+    if (f % 39 < 2) b |= 0x2000;  // Z
+    if (f % 57 < 2) b |= 0x0010;  // R
+    int8_t y = (int8_t)((int)((f / 15) % 3) * 50 - 50);
+    return (b << 16) | (uint32_t)(uint8_t)y;
+}
+
 // The end of a frame: what it ran with into the recording (agreed, so a netplay seat records the shared run).
 static void finish_frame(uint32_t agreed, const uint32_t* pads_out) {
     if (g_rec_out) {
@@ -2741,18 +2938,24 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         if (g_fake_pad == 2 && rd32(rdram, A_OMOVL) == 0x70 && g_frame % 60 < 2) rd |= 0x1000u << 16;
         for (int k = 0; k < NP_READS; k++) pads_in[0 * NP_READS + k] = rd;
         pads_in[PAD_ERR(0)] = 0;
+        if (g_fake_pad2) {
+            uint32_t r2 = fake_read2(g_frame);
+            for (int k = 0; k < NP_READS; k++) pads_in[1 * NP_READS + k] = r2;
+            pads_in[PAD_ERR(1)] = 0;
+        }
     }
     if (g_frame == g_break_at) *(uint32_t*)(rdram + (A_RND_SEED - 0x80000000u)) ^= 0x5A5A5A5Au;
     match_ui_tick();  // (room mode, in a match: F8, Leave match, the boxes)
     if (g_net || g_shared || g_play_seats) {  // the same controller count on every PC (see A_NUM_CONTROLLERS_WORD)
         static int said;
         uint32_t* w = (uint32_t*)(rdram + (A_NUM_CONTROLLERS_WORD - 0x80000000u));
-        if ((*w & 0xFFFF) != (uint32_t)g_seats && !said) {  // the count the game found at boot
-            say("frame %u: the game found %u controller(s) on this PC; online every PC counts %d (one per player)\n",
-                g_frame, *w & 0xFFFF, g_seats);
+        int count = g_net && g_nports ? g_nports : g_seats;  // (online: the ports with a controller)
+        if ((*w & 0xFFFF) != (uint32_t)count && !said) {  // the count the game found at boot
+            say("frame %u: the game found %u controller(s) on this PC; online every PC counts %d (one per port "
+                "with a player)\n", g_frame, *w & 0xFFFF, count);
             said = 1;
         }
-        *w = (*w & 0xFFFF0000u) | (uint32_t)(g_seats & 0xFFFF);
+        *w = (*w & 0xFFFF0000u) | (uint32_t)(count & 0xFFFF);
     }
     DigestRecord* r = &g_rec;
     r->frame = g_frame++;

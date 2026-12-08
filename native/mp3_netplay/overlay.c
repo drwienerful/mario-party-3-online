@@ -521,6 +521,10 @@ static void ov_game_tick(void) {
         rm_begin();
         g_room->delay_now = g_delay;
         g_room->ping_now = ping;
+        g_room->port_map = g_pmap;  // (the ports can change in the match: Lobby v2 group 5)
+        for (int s = 0; s < ROOM_SEATS; s++) {
+            if (g_room->p[s].here) pm_text(g_pmap, s, g_room->p[s].ports, 16);
+        }
         rm_end();
     }
 }

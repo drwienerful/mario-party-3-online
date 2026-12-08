@@ -626,3 +626,52 @@ User: "Yes, group 4".
   only when the setting changes.
 - **Not tested:** two real PCs; the refusal box for a replay from a different set-up (it would pop up on screen
   during a test); a real person answering the keep question (tests answer Yes).
+
+## 13. Group 5 built: ports and watchers, up to 8 PCs (2026-12-07; launcher + netplay 0.10.0)
+
+User: "Yes, group 5".
+
+- **Ports** (feature 2). The host's room has a **Ports** button (top right). It opens a panel under the player
+  list: one list per game port (1-4). Each list offers "Computer player" and every controller of every PC in the
+  room ("Luigi, controller 1", "Mario, controller 2", ...). **Automatic** goes back to the default: PC 1 = port 1,
+  PC 2 = port 2, ... up to 4; PCs 5-8 watch.
+  - Every chat gets a line when the ports change: "Ports: port 1: Mario, port 2: Mario (controller 2), port 3:
+    Luigi, port 4: computer. Watching: Peach." The player list's **Ports** column says "1, 2" or "watching".
+  - **Rules** (a note under the lists says what's wrong, and Start is blocked until it's fixed): players fill the
+    ports from port 1 up and computer players take the last ports (that's how the game decides who is a computer:
+    from the number of controllers plugged in); one controller can't play two ports.
+  - **Couch players:** a PC can have up to 4 ports; its 2nd controller plays the port marked "controller 2", etc.
+  - **During the match** the host can hand a port to another PC's controller (e.g. port 3 from Luigi to Peach). The
+    change goes out in the host's agreed packets "from frame F", so every game switches on the same frame. Every
+    chat says "Ports changed by Mario: port 3: Peach (was Luigi)." Changing a computer player into a person (or
+    back) is refused in the match: "Can't change the ports that way: During the match a port can only go to
+    another PC's controller" (decision 3, the recommended answer; it would need the game's own player memory
+    changed mid-match).
+- **Watchers** (spectators): any PC with no port. It plays the match along with everyone and sees the chat.
+  **Different from the design above:** the host still waits for watchers' games. Their games report "not ready
+  yet" for things that happen at their own speed (sound, music, voice, pictures), and the game must wait for those
+  on every PC or the games drift apart. So a watcher with a bad connection can still slow the match down, as a
+  player would. Making watchers never waited for would need those waits moved elsewhere; left for later.
+- **Up to 8 PCs** in a room (was 4). The game still has 4 ports; PCs 5-8 watch. Manual codes (the long ones for
+  when the mailbox doesn't work) still work for 2-4 PCs only.
+- **The match recording** keeps the port map in every frame's presses, so replays play back the right controllers;
+  its player count is the number of ports with a person.
+- **How it works (for later work):** the port map is one number: a byte per port, 0 = computer, else `PC * 4 +
+  controller + 1`. The host builds each frame's presses from it (`host_make_agreed`), and it travels in every
+  agreed packet (`NetHead.pmap`) and in the room (`RoomWire.pmap`). The game's controller count is the number of
+  ports with a person (`g_nports`), so "counts N" in the logs is ports, not PCs.
+- **Versions:** launcher + netplay 0.10.0, note format 7 (NetHead changed), room block version 6.
+- **Tests:**
+  - `np_room_test.py --round 12`: 3 PCs; the host gives port 2 to its own controller 2 (a test pattern pad) and
+    port 3 to Luigi; Peach watches; every chat shows it; Start: every game counts 3 controllers. In the match, port 3
+    goes to Peach (every chat says so, the players' games hear it), and making port 4 a person is refused. The
+    host's recording was checked frame by frame: 1472 frames, 10276 checks, every port's presses came from the right
+    PC and controller, switching on the frame the log names. 0 differences.
+  - `--round 13`: 5 PCs in one room; Mario, Luigi, Peach and Yoshi get ports 1-4, Wario watches; a match with all 5
+    games running; every chat says "Watching: Wario". 0 differences.
+  - Round 11 (group 4: save + replays) passes again.
+- **Fixed on the way:** a watcher joining didn't get a "Ports" line (the ports hadn't changed); the line now also
+  comes when who watches changes. The room's help line covered the bottom row after the list grew to 8 rows; it
+  moved down, and its wording now says up to 8 PCs, 4 play. "Everyone is ready" says "(5 PCs, 4 playing)".
+- **Not tested:** two real PCs; a watcher on a bad connection; a real second controller on one PC (the test uses a
+  pretend pad, `MP3NET_FAKE_PAD2`); 6-8 PCs (5 tested).

@@ -15,10 +15,10 @@
 #include <stdint.h>
 
 #define ROOM_MAGIC 0x4D52334Du  // "M3RM"
-#define ROOM_VERSION 5  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
+#define ROOM_VERSION 6  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
                         // (the game check table, the host's options for a restart); 4: group 3 (buffer, overlay);
-                        // 5: group 4 (save data, replays)
-#define ROOM_SEATS 4
+                        // 5: group 4 (save data, replays); 6: group 5 (ports, 8 PCs)
+#define ROOM_SEATS 8  // PCs in a room (Lobby v2 group 5: up to 8; 4 play, the rest watch)
 #define ROOM_NAME_MAX 16  // characters a name may have
 #define ROOM_CHAT_LINES 48  // the room's chat: the last this many lines
 #define ROOM_CHAT_MAX 120   // characters in one chat line
@@ -123,6 +123,10 @@ typedef struct {
     uint32_t delay_now;      // in the match: the buffer now (0 = not playing yet)
     uint32_t ping_now;       // in the match: ping in ms (host: the worst of the players'; player: its own)
     uint32_t save_host;      // the host's save setting (SAVE_*), for the players' rooms
+    // the ports (Lobby v2 group 5): the game's 4 controller ports, a byte each: 0 = CPU (no controller), else
+    // seat * 4 + controller + 1 (which PC, and which of its controllers). PCs with no port watch.
+    uint32_t port_map;       // as it is now (host: the one in use; player: the host's)
+    wchar_t port_why[160];   // host: why the ports picked can't be used ("" = fine)
     // ---- written by the launcher ----
     volatile long ready;        // player: 1 = Ready (a state)
     volatile long cmd_start;    // host: 1 = Start match
@@ -138,6 +142,8 @@ typedef struct {
                                 // game's F6 box writes it too)
     // ---- written by both (the launcher at the start, the game's F6 box in the match; the launcher saves it) ----
     volatile long save_mode;    // host: SAVE_* (until the match starts)
+    volatile long ports_on;     // host: 0 = automatic ports (1, 2, 3, 4 in the order players came), 1 = ports_set
+    volatile long ports_set[4]; // host: each port as in port_map (in the match: only to another PC's controller)
     volatile long overlay;      // on-screen in the match: bit 0 ping, 1 buffer, 2 messages, 3 who's lagging; bit 31 =
                                 // set (0 = all on)
 } RoomShm;

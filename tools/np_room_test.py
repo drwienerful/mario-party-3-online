@@ -34,11 +34,18 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            host's launcher keeps the match's save in the "normal save" (MP3ONLINE_TEST_NORMAL_SAVE: a file in the
            test folder, never the real one) after backing it up; the host's replay plays back (--replay) with the
            seed matching on every frame.
+  round 12 (Lobby v2 group 5): 3 PCs; the host opens Ports and makes port 2 its own controller 2 (MP3NET_FAKE_PAD2)
+           and port 3 Luigi's; port 4 a computer player; Peach watches; every chat says so; Start: every game counts
+           3 controllers; during the match the host gives port 3 to Peach (every chat says so) and tries to make
+           port 4 a player (refused); no difference; the host's recording shows every port's presses came from the
+           right PC and controller on every frame (the test pads' patterns), switching on the frame the log says.
+  round 13 (Lobby v2 group 5): 5 PCs in one room: ports 1-4 for the first four, Wario watches; a match, no
+           difference, all 5 games running.
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8|9|10|11]   (default 1 and 2)"""
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8|9|10|11|12|13]   (default 1 and 2)"""
 import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
@@ -48,8 +55,8 @@ sys.path.insert(0, TOOLS)
 import watch  # our own tool: to_side_monitor
 
 ROOT = r'D:\Projects\mp3-online-test\room-rehearse'
-FOLDERS = [os.path.join(ROOT, n) for n in ('H', 'P2', 'P3', 'P4')]
-NAMES = ['Mario', 'Luigi', 'Peach', 'Yoshi']  # (test names)
+FOLDERS = [os.path.join(ROOT, n) for n in ('H', 'P2', 'P3', 'P4', 'P5')]
+NAMES = ['Mario', 'Luigi', 'Peach', 'Yoshi', 'Wario']  # (test names)
 GAME = os.environ.get('MP3_GAME_EXE', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'MarioParty3Recompiled.exe'))
 CODES = os.path.join(ROOT, 'codes')
 SHOTS = r'D:\Projects\mp3-online-test\room-shots'
@@ -62,6 +69,7 @@ ID_ROOM_NO, ID_ROOM_CHECK, ID_ROOM_RECHECK = 47, 60, 61
 ID_ROOM_BAUTO, ID_ROOM_BMINUS, ID_ROOM_BPLUS, ID_ROOM_OV0 = 62, 63, 64, 65
 OB_EDIT, OB_SEND, OB_CHK0 = 101, 102, 104  # the game's F6 box (overlay.c)
 ID_ROOM_SAVE, ID_ROOM_REPLAY = 69, 70
+ID_ROOM_PORT0, ID_ROOM_PAUTO, ID_ROOM_PORTS = 71, 75, 76
 CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'  # (MIT; used where it is)
 HOST_PORT = 27016  # the launcher's host port (launcher.c PORT)
 RC_ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -329,6 +337,42 @@ def pick_save(folder, k):  # host: the Save list, as a person picks it
     log('  (the Save list did not take %d)' % k)
 
 
+def pick_port(folder, p, data):  # host, Ports panel: port p (0-3) = data (0 = computer, else seat * 4 + ctl + 1)
+    cb = ctl(folder, ID_ROOM_PORT0 + p)
+    n = u32.SendMessageW(cb, 0x0146, 0, 0)  # CB_GETCOUNT
+    for i in range(n):
+        if u32.SendMessageW(cb, 0x0150, i, 0) == data:  # CB_GETITEMDATA
+            u32.SendMessageW(cb, 0x014E, i, 0)  # CB_SETCURSEL
+            u32.SendMessageW(launcher_win(folder), 0x0111, (ID_ROOM_PORT0 + p) | (1 << 16), cb)  # CBN_SELCHANGE
+            return True
+    log('  (no such choice in port %d\'s list: %d)' % (p + 1, data))
+    return False
+
+
+def fake_val(frame, seat, c):  # netplay.c fake_read (controller 1) / fake_read2 (controller 2)
+    if c == 0:
+        f = frame + 17 * seat
+        b = (0x8000 if f % 45 < 2 else 0) | (0x4000 if f % 70 < 2 else 0)
+        x = ((f // 20) % 3) * 60 - 60
+        return (b << 16) | ((x & 0xFF) << 8)
+    f = frame + 17 * (seat + 4)
+    b = (0x2000 if f % 39 < 2 else 0) | (0x0010 if f % 57 < 2 else 0)
+    y = ((f // 15) % 3) * 50 - 50
+    return (b << 16) | (y & 0xFF)
+
+
+def rec_frames(path):  # an MP3REC2 file: [(frame, flags, pads[12])]
+    data = open(path, 'rb').read()
+    assert data[:8] == b'MP3REC2\0'
+    pos = 8 + 16 + 16 + 4 * 48 + 2048 + 4 + 20 * 60  # RecHead
+    out = []
+    while pos + 64 <= len(data):
+        w = struct.unpack_from('<16I', data, pos)
+        out.append((w[0], w[2], w[4:16]))
+        pos += 64
+    return out
+
+
 def file_md5(path):
     import hashlib
     return hashlib.md5(open(path, 'rb').read()).hexdigest() if os.path.exists(path) else None
@@ -406,7 +450,7 @@ helpers = [subprocess.Popen([sys.executable, '-I', os.path.join(TOOLS, 'fake_ntf
                              '--directory', GAME_ZIPS], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)]
 time.sleep(3)
 ok = True
-H, P2, P3, P4 = FOLDERS
+H, P2, P3, P4, P5 = FOLDERS
 try:
     if 1 in ROUNDS:
         log('--- round 1: 4 in the room; Ready; remove one; one leaves; Start match with 2')
@@ -920,6 +964,110 @@ try:
             shot(H, 'g4-6-launcher-replay')
             kill_all()
             time.sleep(3)
+    if 12 in ROUNDS:
+        log('--- round 12: ports: two on the host PC, a watcher, a port handed over in the match')
+        starts_before = logs(H).count('pressed Start match')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]], {'MP3NET_FAKE_PAD2': '1'})
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'])
+        start(P3, ['--join', code, '--name', NAMES[2], '--ready'])
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 90, 'host: everyone ready (3 PCs)')
+        ok &= wait_for(lambda: 'Ports: port 1: Mario, port 2: Luigi, port 3: Peach, port 4: computer.' in chat_text(P3),
+                       20, 'automatic ports in the chat')
+        press(H, ID_ROOM_PORTS)
+        time.sleep(1)
+        shot(H, 'g5-1-host-ports-automatic')
+        pick_port(H, 1, 2)  # port 2 = Mario's controller 2
+        ok &= wait_for(lambda: 'port 2: Mario (controller 2), port 3: Peach' in chat_text(H), 10, 'port 2 = Mario 2')
+        pick_port(H, 2, 5)  # port 3 = Luigi's controller 1
+        want = 'Ports: port 1: Mario, port 2: Mario (controller 2), port 3: Luigi, port 4: computer. Watching: Peach.'
+        ok &= wait_for(lambda: all(want in chat_text(d) for d in (H, P2, P3)), 10, 'every chat: the new ports')
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 10, 'host: can start')
+        time.sleep(2.5)  # (the lists show the ports in use again)
+        shot(H, 'g5-2-host-ports-set')
+        shot(P3, 'g5-3-peach-watching')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: '3 PCs, ports 00050201 (3 controllers)' in logs(H), 10, 'host: 3 PCs, the ports')
+        ok &= wait_for(lambda: all('every PC counts 3' in logs(d) for d in (H, P2, P3)), 30,
+                       'every game counts 3 controllers')
+        dl = [l for l in logs(H).splitlines() if 'input delay' in l and 'frames' in l]
+        delay = int(dl[-1].split('input delay ')[1].split()[0]) if dl else 2
+        log('  buffer:', delay)
+        time.sleep(25)
+        pick_port(H, 2, 9)  # port 3 = Peach's controller 1
+        ok &= wait_for(lambda: all('Ports changed by Mario: port 3: Peach (was Luigi).' in chat_text(d)
+                                   for d in (H, P2, P3)), 20, 'every chat: port 3 went to Peach')
+        sw = [l for l in logs(H).splitlines() if 'ports 00050201 -> 00090201 from frame' in l]
+        switch_at = int(sw[-1].split('from frame ')[1].split()[0]) if sw else None
+        log('  port 3 switches at frame', switch_at)
+        ok &= switch_at is not None
+        ok &= wait_for(lambda: 'the host changed the ports' in logs(P2) and 'the host changed the ports' in logs(P3), 10,
+                       "the players' games heard it")
+        time.sleep(2)
+        pick_port(H, 3, 5)  # port 4 = Luigi: a computer player can't become a player in the match
+        ok &= wait_for(lambda: "Can't change the ports that way" in chat_text(H), 10, 'computer -> player refused')
+        time.sleep(1)
+        shot(H, 'g5-4-host-ports-in-match')
+        time.sleep(15)
+        diffs = logs(H).count('DIFFERENT')
+        log('  DIFFERENT lines on the host:', diffs)
+        ok &= diffs == 0 and all(game_pids(d) for d in (H, P2, P3))
+        rec = glob.glob(os.path.join(H, 'MP3 Online', 'netplay-logs', '*-host', 'inputs.rec'))
+        bad = checked = 0
+        if rec and switch_at:
+            frames = rec_frames(sorted(rec)[-1])
+            for fr, flags, pads in frames:
+                if fr < delay + 2:
+                    continue
+                n = fr - delay
+                owners = [(0, 0), (0, 1), (2 if fr >= switch_at else 1, 0)]
+                for port, (seat, c) in enumerate(owners):
+                    exp = fake_val(n, seat, c)
+                    for k in range(2):
+                        checked += 1
+                        if pads[port * 2 + k] != exp:
+                            bad += 1
+                            if bad <= 5:
+                                log('  frame', fr, 'port', port + 1, 'read', k, hex(pads[port * 2 + k]), '!=', hex(exp))
+                checked += 1
+                if pads[8 + 3] != 8 or pads[6] or pads[7]:
+                    bad += 1
+            log('  recording: %d frames, %d checks, %d wrong' % (len(frames), checked, bad))
+        ok &= checked > 1000 and bad == 0
+        kill_all()
+        time.sleep(3)
+    if 13 in ROUNDS:
+        log('--- round 13: 5 PCs, the fifth watches')
+        starts_before = logs(H).count('pressed Start match')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        for dd, nm in ((P2, NAMES[1]), (P3, NAMES[2]), (P4, NAMES[3]), (P5, NAMES[4])):
+            start(dd, ['--join', code, '--name', nm, '--ready'])
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 120, 'host: everyone ready (5 PCs)')
+        ok &= wait_for(lambda: 'port 4: Yoshi. Watching: Wario.' in chat_text(P5), 20, 'Wario watches')
+        time.sleep(1)
+        shot(H, 'g5-5-host-five-pcs')
+        shot(P5, 'g5-6-wario-watching')
+        press(H, ID_ROOM_CHECK)
+        time.sleep(1.5)
+        shot(H, 'g5-7-host-check-five')
+        press(H, ID_ROOM_CHECK)
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: '5 PCs, ports 0d090501 (4 controllers)' in logs(H), 10, 'host: 5 PCs, 4 ports')
+        time.sleep(40)
+        diffs = logs(H).count('DIFFERENT')
+        frames = [l for l in logs(H).splitlines() if 'fingerprints compared' in l]
+        alive = all(game_pids(d) for d in (H, P2, P3, P4, P5))
+        log('  host:', frames[-1].strip() if frames else 'no compare line', '| DIFFERENT:', diffs, '| all 5 running:', alive)
+        ok &= diffs == 0 and alive
+        kill_all()
+        time.sleep(3)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
         if rnd not in ROUNDS:
             continue
