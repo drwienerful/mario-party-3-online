@@ -41,11 +41,18 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            right PC and controller on every frame (the test pads' patterns), switching on the frame the log says.
   round 13 (Lobby v2 group 5): 5 PCs in one room: ports 1-4 for the first four, Wario watches; a match, no
            difference, all 5 games running.
+  round 14 (Lobby v2 group 6): mode Host, 3 PCs, Luigi through the chaos relay (bad_wifi): no difference; the host's
+           recording shows the host's own presses with no delay at all; how late the players' presses land.
+  round 15 (Lobby v2 group 6): mode Golf, 3 PCs: Luigi takes control (as F7), then Peach, then the host gives it back
+           to Mario from its list; every chat says so; no difference; the recording shows whoever has control playing
+           with no delay.
+  round 16 (Lobby v2 group 6): mode Auto golf (Host between turns), 2 PCs, port 1 = Luigi (the board's human player
+           with quick_start): on Luigi's turn his PC makes the frames, after it the host again; no difference.
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8|9|10|11|12|13]   (default 1 and 2)"""
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16]   (default 1 and 2)"""
 import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
@@ -70,6 +77,7 @@ ID_ROOM_BAUTO, ID_ROOM_BMINUS, ID_ROOM_BPLUS, ID_ROOM_OV0 = 62, 63, 64, 65
 OB_EDIT, OB_SEND, OB_CHK0 = 101, 102, 104  # the game's F6 box (overlay.c)
 ID_ROOM_SAVE, ID_ROOM_REPLAY = 69, 70
 ID_ROOM_PORT0, ID_ROOM_PAUTO, ID_ROOM_PORTS = 71, 75, 76
+ID_ROOM_MODE, ID_ROOM_GTAKE, ID_ROOM_GGIVE = 77, 78, 79
 CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'  # (MIT; used where it is)
 HOST_PORT = 27016  # the launcher's host port (launcher.c PORT)
 RC_ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -335,6 +343,61 @@ def pick_save(folder, k):  # host: the Save list, as a person picks it
         if 'save=%d' % k in ini_text(os.path.join(folder, 'MP3 Online', 'launcher.ini')):
             return
     log('  (the Save list did not take %d)' % k)
+
+
+def pick_mode(folder, k):  # host: the Mode list (0 Fair, 1 Host, 2 Golf, 3/4 Auto golf)
+    for _ in range(10):
+        cb = ctl(folder, ID_ROOM_MODE)
+        u32.SendMessageW(cb, 0x014E, k, 0)  # CB_SETCURSEL
+        u32.SendMessageW(launcher_win(folder), 0x0111, ID_ROOM_MODE | (1 << 16), cb)  # CBN_SELCHANGE
+        time.sleep(0.3)
+        if 'mode=%d' % k in ini_text(os.path.join(folder, 'MP3 Online', 'launcher.ini')):
+            return
+    log('  (the Mode list did not take %d)' % k)
+
+
+def give_control(folder, seat):  # host, golf match: the Control list
+    cb = ctl(folder, ID_ROOM_GGIVE)
+    n = u32.SendMessageW(cb, 0x0146, 0, 0)  # CB_GETCOUNT
+    for i in range(n):
+        if u32.SendMessageW(cb, 0x0150, i, 0) == seat:  # CB_GETITEMDATA
+            u32.SendMessageW(cb, 0x014E, i, 0)
+            u32.SendMessageW(launcher_win(folder), 0x0111, ID_ROOM_GGIVE | (1 << 16), cb)
+            return True
+    log('  (no such choice in the Control list: seat %d of %d)' % (seat, n))
+    return False
+
+
+def newest_rec(folder):
+    rec = glob.glob(os.path.join(folder, 'MP3 Online', 'netplay-logs', '*-host', 'inputs.rec'))
+    return rec_frames(sorted(rec)[-1]) if rec else []
+
+
+def rec_froms(path):  # an MP3REC2 file: {frame: from}
+    data = open(path, 'rb').read()
+    pos = 8 + 16 + 16 + 4 * 48 + 2048 + 4 + 20 * 60
+    out = {}
+    while pos + 64 <= len(data):
+        w = struct.unpack_from('<16I', data, pos)
+        out[w[0]] = w[3]
+        pos += 64
+    return out
+
+
+def exact_frames(frames, port, seat, c, lo, hi):  # frames lo..hi-1: port's presses = that seat's from the same frame
+    good = bad = 0
+    for fr, flags, pads in frames:
+        if lo <= fr < hi:
+            if pads[port * 2] == fake_val(fr, seat, c) and pads[port * 2 + 1] == fake_val(fr, seat, c):
+                good += 1
+            else:
+                bad += 1
+    return good, bad
+
+
+def last_int(text, key):  # the number right after the last `key` in text
+    i = text.rfind(key)
+    return int(text[i + len(key):].split()[0].strip('.,')) if i >= 0 else None
 
 
 def pick_port(folder, p, data):  # host, Ports panel: port p (0-3) = data (0 = computer, else seat * 4 + ctl + 1)
@@ -799,7 +862,7 @@ try:
                 set_to = int(x)
         log('  host set the buffer to', set_to)
         ok &= set_to is not None and set_to >= 3
-        ok &= wait_for(lambda: "The host's buffer: %s" % set_to in texts(P3), 10, "Peach sees the host's buffer")
+        ok &= wait_for(lambda: "Buffer: %s." % set_to in texts(P3), 10, "Peach sees the host's buffer")
         shot(H, 'g3-1-host-buffer-set')
         shot(P3, 'g3-2-peach-host-buffer')
         press(H, ID_ROOM_START)
@@ -1066,6 +1129,142 @@ try:
         alive = all(game_pids(d) for d in (H, P2, P3, P4, P5))
         log('  host:', frames[-1].strip() if frames else 'no compare line', '| DIFFERENT:', diffs, '| all 5 running:', alive)
         ok &= diffs == 0 and alive
+        kill_all()
+        time.sleep(3)
+    if 14 in ROUNDS:
+        log('--- round 14: mode Host, Luigi through bad_wifi')
+        info = os.path.join(ROOT, 'chaos-14.json')
+        relay = subprocess.Popen([sys.executable, '-I', CHAOS, 'relay', '--target', '127.0.0.1:%d' % HOST_PORT,
+                                  '--profile', 'bad_wifi', '--info-file', info,
+                                  '--log', os.path.join(ROOT, 'chaos-14.jsonl')],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        helpers.append(relay)
+        wait_for(lambda: os.path.exists(info), 20, 'chaos relay up')
+        ci = json.load(open(info))
+        starts_before = logs(H).count('pressed Start match')
+        diffs_before = logs(H).count('DIFFERENT')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'], {'MP3NET_TEST_VIA': '127.0.0.1:%d' % ci['listen']})
+        start(P3, ['--join', code, '--name', NAMES[2], '--ready'])
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 120, 'host: everyone ready (3 PCs)')
+        pick_mode(H, 1)
+        ok &= wait_for(lambda: all('Mode: Host.' in chat_text(d) for d in (H, P2, P3)), 10, 'every chat: Mode: Host')
+        time.sleep(1)
+        shot(H, 'g6-1-host-mode')
+        shot(P3, 'g6-2-peach-mode')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: all(logs(d).count('mode Host') >= 1 for d in (H, P2, P3)), 30, 'every game: mode Host')
+        time.sleep(60)
+        shot(H, 'g6-3-host-in-match')
+        diffs = logs(H).count('DIFFERENT') - diffs_before
+        alive = all(game_pids(d) for d in (H, P2, P3))
+        frames = newest_rec(H)
+        g, b = exact_frames(frames, 0, 0, 0, 120, 10 ** 9)
+        log('  host port 1 with no delay: %d frames right, %d not' % (g, b))
+        rec = sorted(glob.glob(os.path.join(H, 'MP3 Online', 'netplay-logs', '*-host', 'inputs.rec')))[-1]
+        late = [fr - fm for fr, fm in rec_froms(rec).items() if fr >= 120 and fm != 0xFFFFFFFF]
+        if late:
+            log('  players\' presses land %.1f frames late on average, at most %d' % (sum(late) / len(late), max(late)))
+        for d, nm in ((P2, 'Luigi'), (P3, 'Peach')):
+            lines = [l.strip() for l in logs(d).splitlines() if 'frames waiting to be played' in l]
+            log('  %s:' % nm, lines[-1] if lines else '(no line)')
+        log('  DIFFERENT:', diffs, '| all running:', alive)
+        ok &= diffs == 0 and alive and g > 1000 and b == 0
+        kill_all()
+        relay.kill()
+        time.sleep(3)
+    if 15 in ROUNDS:
+        log('--- round 15: mode Golf: Luigi takes control, then Peach, then the host gives it back to Mario')
+        starts_before = logs(H).count('pressed Start match')
+        diffs_before = logs(H).count('DIFFERENT')
+        golf_before = logs(H).count('golf: ')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'], {'MP3NET_TEST_GOLF': '20'})
+        start(P3, ['--join', code, '--name', NAMES[2], '--ready'], {'MP3NET_TEST_GOLF': '35'})
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 120, 'host: everyone ready (3 PCs)')
+        pick_mode(H, 2)
+        ok &= wait_for(lambda: all('Mode: Golf.' in chat_text(d) for d in (H, P2, P3)), 10, 'every chat: Mode: Golf')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: 'Golf: Luigi has control now.' in chat_text(P3), 60, 'every chat: Luigi has control')
+        time.sleep(2)
+        shot(P2, 'g6-4-luigi-has-control')
+        shot(H, 'g6-5-host-golf-list')
+        ok &= wait_for(lambda: 'Golf: Peach has control now.' in chat_text(H), 40, 'every chat: Peach has control')
+        time.sleep(10)
+        for _ in range(10):  # (the room's refresh can put the list back between the test's two messages: again)
+            give_control(H, 0)
+            if wait_for(lambda: 'Golf: Mario has control now.' in chat_text(P2), 2, 'the host gave it back to Mario'):
+                break
+        ok &= 'Golf: Mario has control now.' in chat_text(P2)
+        time.sleep(10)
+        diffs = logs(H).count('DIFFERENT') - diffs_before
+        alive = all(game_pids(d) for d in (H, P2, P3))
+        text = logs(H)
+        at_l, at_p, at_m = (last_int(text, 'golf: %s has control from frame ' % n) for n in ('Luigi', 'Peach', 'Mario'))
+        log('  hand-overs at frames: Luigi', at_l, '| Peach', at_p, '| Mario', at_m)
+        frames = newest_rec(H)
+        res = []
+        if at_l and at_p and at_m:
+            for port, seat, lo, hi in ((0, 0, 120, at_l), (1, 1, at_l + 2, at_p), (2, 2, at_p + 2, at_m),
+                                       (0, 0, at_m + 2, 10 ** 9)):
+                g, b = exact_frames(frames, port, seat, 0, lo, hi)
+                res.append((g, b))
+            log('  with no delay (right / not): Mario', res[0], '| Luigi', res[1], '| Peach', res[2], '| Mario', res[3])
+        log('  DIFFERENT:', diffs, '| all running:', alive)
+        ok &= diffs == 0 and alive and len(res) == 4 and all(g > 100 and b == 0 for g, b in res)
+        kill_all()
+        time.sleep(3)
+    if 16 in ROUNDS:
+        log("--- round 16: mode Auto golf (Host between turns); port 1 = Luigi, the board's human player")
+        starts_before = logs(H).count('pressed Start match')
+        diffs_before = logs(H).count('DIFFERENT')
+        auto_before = logs(H).count('auto golf: Luigi makes')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]])
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'])
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 90, 'host: everyone ready (2 PCs)')
+        press(H, ID_ROOM_PORTS)
+        time.sleep(1)
+        pick_port(H, 0, 5)  # port 1 = Luigi
+        pick_port(H, 1, 1)  # port 2 = Mario
+        ok &= wait_for(lambda: 'port 1: Luigi, port 2: Mario' in chat_text(H), 10, 'ports: Luigi on port 1')
+        pick_mode(H, 4)
+        ok &= wait_for(lambda: 'Mode: Auto golf (Host between turns).' in chat_text(P2), 10, 'every chat: the mode')
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 10, 'host: can start')
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: logs(H).count('auto golf: Luigi makes') > auto_before and
+                       logs(P2).count('auto golf: Luigi makes') > auto_before, 240, "Luigi's turn: his PC makes them")
+        time.sleep(4)
+        shot(H, 'g6-6-host-auto-golf')
+        ok &= wait_for(lambda: 'auto golf: the fallback makes' in logs(H).split('auto golf: Luigi makes')[-1] and
+                       'auto golf: the fallback makes' in logs(P2).split('auto golf: Luigi makes')[-1], 240,
+                       'after his turn: the host again (both PCs)')
+        time.sleep(5)
+        diffs = logs(H).count('DIFFERENT') - diffs_before
+        alive = all(game_pids(d) for d in (H, P2))
+        text = logs(H)
+        on = last_int(text, 'auto golf: Luigi makes the frames from frame ')
+        off = last_int(text, 'auto golf: the fallback makes the frames from frame ')
+        same = [l.split(': ', 1)[1] for l in logs(H).splitlines() if 'auto golf:' in l] ==                [l.split(': ', 1)[1] for l in logs(P2).splitlines() if 'auto golf:' in l]
+        log('  both PCs switched on the same frames:', same)
+        ok &= same
+        log('  Luigi made the frames from', on, 'to', off)
+        frames = newest_rec(H)
+        g, b = exact_frames(frames, 0, 1, 0, (on or 0) + 2, off or 0)
+        log("  Luigi's presses with no delay in his turn: %d right, %d not" % (g, b))
+        log('  DIFFERENT:', diffs, '| both running:', alive)
+        ok &= diffs == 0 and alive and g > 100 and b == 0
         kill_all()
         time.sleep(3)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):

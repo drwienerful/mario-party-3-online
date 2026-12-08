@@ -1,6 +1,6 @@
 [manifest]
 id = "mp3_netplay"
-version = "0.10.0"
+version = "0.11.0"
 display_name = "Netplay (in development)"
 description = "Online netplay for up to 4 players. In development: this version only records a fingerprint of game memory every frame, for the desync checker. Needs mp3_netplay.dll next to it in the mods folder."
 short_description = "Netplay (development build)."

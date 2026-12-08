@@ -35,6 +35,8 @@ typedef struct {
     uint8_t save_mode;      // the save everyone plays on (SAVE_*; Lobby v2 group 4)
     uint8_t save_gen;       // which save the host sends now (it changes when the host picks another mode)
     uint32_t pmap;          // the ports (Lobby v2 group 5; as RoomShm.port_map)
+    uint8_t mode;           // the network mode (Lobby v2 group 6; MODE_*)
+    uint8_t mpad[3];
 } RoomWire;  // the body of PK_ROOM
 
 static HANDLE g_room_map;

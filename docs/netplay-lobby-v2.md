@@ -675,3 +675,59 @@ User: "Yes, group 5".
   moved down, and its wording now says up to 8 PCs, 4 play. "Everyone is ready" says "(5 PCs, 4 playing)".
 - **Not tested:** two real PCs; a watcher on a bad connection; a real second controller on one PC (the test uses a
   pretend pad, `MP3NET_FAKE_PAD2`); 6-8 PCs (5 tested).
+
+## 14. Group 6 built: network modes (2026-12-07; launcher + netplay 0.11.0)
+
+User: "Yes, group 6".
+
+- **Mode** (feature 4). Host's room, bottom row: `Mode: [Fair v]`, kept in launcher.ini (`mode`). Every chat says
+  it when it changes and at Start ("Mode: Golf."); players see it after the buffer and save. Locked once the match
+  starts (as in Dolphin).
+  - **Fair** (the default, what we had): everyone's presses wait the same (the buffer); the host waits for every PC.
+  - **Host**: the host plays with no delay at all; players' presses arrive a ping later, without waiting for the
+    slowest. The host waits for a player only when that player is more than the *max buffer* behind (twice the
+    buffer + 6 frames; with Auto 2 that's 10 frames, a third of a second).
+  - **Golf**: like Host, but whoever *has control* plays with no delay (the host first). Take it with **F7** in the
+    game or **Take control** in the launcher; the host can also give it to anyone with a port from its
+    **Control** list during the match. Every chat says "Golf: Luigi has control now."
+  - **Auto golf (Fair)** / **Auto golf (Host)**: on the board, the player whose turn it is gets control
+    automatically (a person, not a computer player); between turns (minigames, menus, Chance Time) it's Fair or
+    Host. No key needed: every PC reads the turn from the game's own memory, so they all switch together. The
+    switch comes 1 second after the turn starts.
+  - In the match the corner note says who has control ("Control: Luigi"), and so does the launcher.
+- **How it works (for later work):** each PC's presses are kept by the frame they were made at. Every frame's
+  packet says which presses from each PC it used and the oldest of them (`from`, for the "not ready yet" checks,
+  which can only wait longer, never shorter). So any PC can make the next frame by carrying on from the last packet:
+  - Fair: the host, from `buffer` frames ago;
+  - Host / control: the maker uses its own presses from this frame, and each other PC's next ones in order (more
+    than 3 behind the newest are skipped, so a hiccup doesn't leave a player behind forever).
+  - Golf hand-over: the host asks the PC with control to stop; it says the frame it stopped before; the new one
+    starts there (no frame made twice or not at all). Players' presses reach whoever has control through the host
+    (new RELAY packets); its frames go to the host (MADE) and on to everyone.
+  - Auto golf: at frame n every PC reads the turn player (`GwSystem.current_player_index`, their `pad` and CPU
+    flag) and decides who makes frame n + 30.
+- **Limits:**
+  - In Host and golf, a player on a bad connection falls a few frames behind and stays there: the game can't
+    run faster than normal to catch up (Dolphin speeds the game up). Round 14: about 4 frames (0.13 s) for the
+    bad-Wi-Fi player, 0 for the others. The max buffer stops it getting worse.
+  - A switch (golf hand-over, auto golf turn change, Host/Fair in auto golf) can lose a press made in the few
+    frames around it, or hold it a few frames longer. It never presses twice.
+  - Watchers are still waited for (group 5).
+- **Versions:** launcher + netplay 0.11.0, note format 8 (frame packets changed), room block version 7.
+- **Tests** (`np_room_test.py`):
+  - Round 12 (Fair) again: the recording checked frame by frame, 0 wrong: Fair is exactly as before.
+  - `--round 14`: Host mode, 3 PCs, Luigi through the chaos relay (bad_wifi). 60 s: 0 differences; the host's own
+    presses had no delay on every one of 1768 frames; the players' presses landed 9.6 frames late on average
+    (bad Wi-Fi), at most 12.
+  - `--round 15`: Golf, 3 PCs: Luigi takes control (as F7), then Peach, then the host gives it back to Mario from
+    its list. Every chat said so; 0 differences; in each stretch the one with control played with no delay on
+    every frame (Mario 483, Luigi 447, Peach 333, Mario 339 frames checked).
+  - `--round 16`: Auto golf (Host between turns), 2 PCs, port 1 = Luigi (the board's human player with
+    quick_start). On Luigi's turn his PC made the frames (frames 1426-2101): his presses had no delay on all 674;
+    then the host again. Both PCs switched on the same frames; 0 differences.
+  - Rounds 9, 10, 11, 4 and 5 (the buffer, bad Wi-Fi, saves and replays, the "hell" connection) again: all pass, 0 differences on every PC. Round 10 switched the buffer on exactly the same frames on both PCs (0 frames late); round 11's replay played to the end with the seed matching on every frame.
+- **Fixed on the way:** while a board loads it shows the last turn player for a few frames; auto golf now acts
+  only on a turn that stays for half a second (every PC sees the same, so they still agree). The host's Control list was put back to the current one on every refresh; now only when
+  control changes (or 3 s after a pick that didn't take).
+- **Not tested:** two real PCs; F7 pressed by a person (tests use MP3NET_TEST_GOLF); Auto golf (Fair); a
+  duel board.

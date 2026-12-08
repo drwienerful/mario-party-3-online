@@ -15,9 +15,9 @@
 #include <stdint.h>
 
 #define ROOM_MAGIC 0x4D52334Du  // "M3RM"
-#define ROOM_VERSION 6  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
+#define ROOM_VERSION 7  // 2: Lobby v2 group 1 (chat, version + ports columns, kick reason, room info); 3: group 2
                         // (the game check table, the host's options for a restart); 4: group 3 (buffer, overlay);
-                        // 5: group 4 (save data, replays); 6: group 5 (ports, 8 PCs)
+                        // 5: group 4 (save data, replays); 6: group 5 (ports, 8 PCs); 7: group 6 (network modes)
 #define ROOM_SEATS 8  // PCs in a room (Lobby v2 group 5: up to 8; 4 play, the rest watch)
 #define ROOM_NAME_MAX 16  // characters a name may have
 #define ROOM_CHAT_LINES 48  // the room's chat: the last this many lines
@@ -127,6 +127,11 @@ typedef struct {
     // seat * 4 + controller + 1 (which PC, and which of its controllers). PCs with no port watch.
     uint32_t port_map;       // as it is now (host: the one in use; player: the host's)
     wchar_t port_why[160];   // host: why the ports picked can't be used ("" = fine)
+    // the network mode (Lobby v2 group 6): 0 Fair, 1 Host, 2 Golf, 3 Auto golf (Fair between turns), 4 Auto golf
+    // (Host between turns)
+    uint32_t mode_host;      // the host's (on the host the same as mode_set; in the match the one in use)
+    uint32_t control;        // in the match: seat + 1 of the PC that makes the frames now (0 = Fair: the host waits
+                             // for everyone)
     // ---- written by the launcher ----
     volatile long ready;        // player: 1 = Ready (a state)
     volatile long cmd_start;    // host: 1 = Start match
@@ -144,6 +149,9 @@ typedef struct {
     volatile long save_mode;    // host: SAVE_* (until the match starts)
     volatile long ports_on;     // host: 0 = automatic ports (1, 2, 3, 4 in the order players came), 1 = ports_set
     volatile long ports_set[4]; // host: each port as in port_map (in the match: only to another PC's controller)
+    volatile long mode_set;     // host: the network mode (until the match starts)
+    volatile long golf_take;    // golf, in the match: 1 = this PC takes control (the launcher's button)
+    volatile long golf_give;    // golf, host, in the match: seat + 1 to give control to
     volatile long overlay;      // on-screen in the match: bit 0 ping, 1 buffer, 2 messages, 3 who's lagging; bit 31 =
                                 // set (0 = all on)
 } RoomShm;

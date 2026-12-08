@@ -598,6 +598,14 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* 
 #define REP_WORDS  (1 + PAD_WORDS)  // flags, then the 4 ports' controllers (pads_in / pads_out layout)
 #define NET_RING   256
 #define NET_BATCH  16
+// An agreed packet (Lobby v2 group 6): REP_WORDS (flags, controllers), then the oldest report frame it used (the
+// mod's NetAgreedFrom: every "not ready yet" flag in it is from then or later), the ports it was made with, and
+// which report it used from each PC (a byte per seat: that frame - from; 0xFF = none). Whoever makes the next frame
+// carries on from those, so the maker can change between frames (host authority, golf, auto golf).
+#define AGR_WORDS  (REP_WORDS + 4)
+#define AGR_FROM   (REP_WORDS)
+#define AGR_PMAP   (REP_WORDS + 1)
+#define AGR_SRC    (REP_WORDS + 2)
 #define NET_MAGIC  0x4E33504Du      // "MP3N"
 // SET: body = a GameSet. SAVE: body = the host's 2 KB save (Phase 3 step 2).
 // LIST / GET / CHUNK: a guest getting the host's mod files (step 3; modfix.c).
@@ -606,6 +614,10 @@ static uint32_t pair_step(const uint8_t* rdram, uint32_t local, const uint32_t* 
 //   CHUNK host->guest: first = file, count = chunk number, body = up to 1 KB of the file
 enum { PK_INPUT = 1, PK_FRAME = 2, PK_HELLO = 3, PK_PONG = 4, PK_SET = 5, PK_SAVE = 6, PK_LIST = 7, PK_GET = 8,
        PK_CHUNK = 9 };
+// Lobby v2 group 6: RELAY host -> guest: reports of seat `rseat` (golf / auto golf: any PC may make the frames).
+// MADE guest -> host: agreed packets this guest made (first, count).
+#define PK_RELAY 14
+#define PK_MADE 15
 // areas: a byte per named area (players, board and turn, game-wide, story), folded from its hash, so the host can say
 // roughly where a difference is (Lobby v2 group 2).
 typedef struct { uint64_t sum; uint32_t frame, omovl, ms, areas; } NetDigest;
@@ -629,6 +641,13 @@ typedef struct {
     // controller + 1). The host makes every agreed packet from it, so a change mid-match is on the same frame
     // everywhere by itself; the players use it to show who has which port and to count the controllers.
     uint32_t pmap;
+    // Lobby v2 group 6 (network modes). FRAME / PONG: mode (MODE_*). FRAME: golf: from frame golf_at golf_seat makes
+    // the frames, golf_prev before it (golf_seq counts the hand-overs); golf_stop = 1: you make the frames now, stop
+    // (someone else gets control); made_has = the agreed frames the host has. INPUT: golf_stopped = the frame this
+    // golfer stopped before (0 = not stopped); golf_req = 1: this PC asks for control; rhas = each seat's reports this
+    // guest has (RELAY). RELAY: rseat = whose reports.
+    uint32_t mode, golf_at, golf_seat, golf_prev, golf_seq, golf_stop, golf_stopped, golf_req, made_has, rseat;
+    uint32_t rhas[MAX_SEATS];
 } NetHead;
 
 static SOCKET g_sock = INVALID_SOCKET;
@@ -658,8 +677,36 @@ static uint32_t g_rep_upto[MAX_SEATS];
 static NetDigest g_dig[MAX_SEATS][NET_RING];  // fingerprints by frame (host: own = [0]; guests' as they arrive)
 static uint32_t g_dig_upto[MAX_SEATS];          // contiguous frames with a fingerprint
 static uint32_t g_cmp_next;                    // host: next frame to compare
-static uint32_t g_agreed[NET_RING][REP_WORDS];  // agreed packets by frame
-static uint32_t g_agreed_upto;                 // contiguous agreed frames (host: made; guest: received)
+static uint32_t g_agreed[NET_RING][AGR_WORDS];  // agreed packets by frame
+static uint32_t g_agreed_upto;                 // contiguous agreed frames (made here or received)
+// Network modes (Lobby v2 group 6; docs/netplay-lobby-v2.md section 14). Reports are kept by the frame they were made
+// at. Fair: the host makes frame f once every PC's report from f - buffer is in (as before). Host: the host makes
+// frame f at its own frame f with its own report from f (no delay for it) and each player's next report in order
+// (theirs arrive a ping later); it waits for a player only when one is more than the max buffer behind. Golf: as
+// Host, but the PC with control makes the frames (players' reports reach it through the host). Auto golf: control
+// is the turn player's on the board (worked out by every PC from game memory), Fair or Host otherwise.
+enum { MODE_FAIR = 0, MODE_HOST = 1, MODE_GOLF = 2, MODE_AUTO_FAIR = 3, MODE_AUTO_HOST = 4, MODE_N = 5 };
+static const char* MODE_NAME[MODE_N] = {"Fair", "Host", "Golf", "Auto golf (Fair between turns)",
+                                        "Auto golf (Host between turns)"};
+static int g_mode;                    // locked at Start (every PC: the host's)
+#define MAKER_FAIR (-1)               // maker_of: the host, once every report from `buffer` frames ago is in
+#define AUTO_LEAD 30                  // auto golf: the turn read at frame n decides who makes frame n + 30 (1 s)
+#define BACKLOG 3                     // a player's reports more than this many behind its newest are skipped
+static int8_t g_auto[NET_RING];       // auto golf: who makes each frame (-1 = the fallback)
+static uint32_t g_auto_upto;          //   known below this frame
+static int g_auto_said = -2;          //   (the log: the last one said)
+static uint32_t g_golf_at, g_golf_seq;  // golf: from g_golf_at g_golf_seat makes the frames, g_golf_prev before
+static int g_golf_seat, g_golf_prev;
+static int g_golf_want = -1;          // host: the PC to hand control to (-1 = none)
+static int g_golf_asked;              // host: the golfer was asked to stop
+static uint32_t g_golf_stop_at;       // this PC was the golfer and stopped: it makes nothing from here (0 = no)
+static volatile LONG g_golf_req;      // this PC asks for control (F7 in the game, the launcher's button)
+static DWORD g_golf_req_t;            // guest: asking since (sent for 2 s)
+static uint32_t g_mk_d;               // host: the buffer the newest Fair frame was made with
+static int g_made_any;                // guest: made frames (sends them to the host)
+static uint32_t g_made_has;           // guest: agreed frames the host has
+static uint32_t g_rel_has[MAX_SEATS][MAX_SEATS];  // host: [guest][seat] reports the guest has (RELAY)
+static uint32_t g_lag_sum, g_lag_n, g_lag_max;  // guest: agreed frames here but not played yet (how far behind)
 static uint32_t g_guest_has[MAX_SEATS];        // host: agreed frames each guest has confirmed
 static uint32_t g_host_has_rep, g_host_has_dig;  // guest: what the host has confirmed of ours
 static uint32_t g_wait_ms, g_wait_frames;      // time spent waiting for the other side (after the first 2 s)
@@ -673,7 +720,6 @@ static uint32_t g_dchg_at, g_dchg_d;           // the latest change (0 = none)
 static uint32_t g_dchg_want;                   // host: a change to make (0 = none)
 static char g_dchg_who[48];                    // host: who asked for it
 static volatile LONG g_buf_req;                // a change asked for (F6 box: 1-20; host only)
-static uint32_t g_rep_from[NET_RING];          // own reports by target frame: the frame each was made at
 static uint32_t g_from_now = NONE_FROM;        // this frame's agreed packet carries reports made at this frame
 static uint32_t g_ping_live[MAX_SEATS];        // ms during the match: host = each guest's; guest = own at [g_seat]
 static uint32_t g_tstamp_in;                   // guest: the host's newest clock stamp
@@ -1346,10 +1392,11 @@ static void net_handshake(void) {
                 r.start = start;
                 r.seats = start ? (uint32_t)g_seats : 0;
                 r.pmap = start ? g_pmap : 0;
+                r.mode = start ? (uint32_t)g_mode : 0;
                 net_send(s, &r, NULL, 0);
             } else if (g_net == 2 && (h.type == PK_PONG || h.type == PK_FRAME) && h.seat == (uint32_t)g_seat) {
                 if (h.type == PK_PONG && ns < 64) samples[ns++] = GetTickCount() - h.rtt;
-                if (h.start) start = h.start;
+                if (h.start) start = h.start, g_mode = h.mode < MODE_N ? (int)h.mode : MODE_FAIR;
                 if (h.seats >= 2 && h.seats <= MAX_SEATS) final_seats = h.seats;
                 if (h.pmap) g_pmap = h.pmap;
                 rm_host_heard = now_ms();
@@ -1487,6 +1534,17 @@ static void net_handshake(void) {
             }
             w.save_mode = (uint8_t)(g_save_mode < 0 ? SAVE_HOST : g_save_mode);
             w.save_gen = (uint8_t)g_save_gen;
+            {  // the network mode (Lobby v2 group 6): the launcher's setting; locked at Start
+                static long said = -1;
+                long md = g_room->mode_set;
+                if (md < 0 || md >= MODE_N) md = MODE_FAIR;
+                if (!start) g_mode = (int)md;
+                if (!start && md != said && (guests || said >= 0)) {
+                    if (said >= 0) room_line(RL_SYSTEM, -1, "", "Mode: %s.", MODE_NAME[md]);
+                    said = md;
+                }
+                w.mode = (uint8_t)g_mode;
+            }
             {  // the ports (Lobby v2 group 5): the launcher's, or automatic (1, 2, 3, 4 as players came)
                 static uint32_t said_map, said_watch;
                 int here[MAX_SEATS];
@@ -1660,6 +1718,7 @@ static void net_handshake(void) {
                 g_room->delay_host = w.delay_set;
                 g_room->delay_suggest = w.delay_suggest;
                 g_room->save_host = w.save_mode;
+                g_room->mode_host = w.mode;
                 {  // room info (Advanced): this PC's addresses, its port, the router forward
                     char a[64];
                     struct in_addr ia;
@@ -1840,6 +1899,7 @@ static void net_handshake(void) {
                 g_room->delay_host = g_rm_wire.delay_set;
                 g_room->delay_suggest = g_rm_wire.delay_suggest;
                 g_room->save_host = g_rm_wire.save_mode;
+                g_room->mode_host = g_rm_wire.mode < MODE_N ? g_rm_wire.mode : 0;
                 rm_end();
                 rm_shown = now;
             }
@@ -1936,6 +1996,13 @@ static void net_handshake(void) {
                 }
                 if (g_delay_auto) g_delay = delay_for_ping(g_ping_worst);
                 start = g_delay + 1;
+                {  // the network mode (Lobby v2 group 6): the room's, or MP3NET_MODE (tests without a room)
+                    char mb[8];
+                    if (g_room) g_mode = (int)g_room->mode_set;
+                    else if (GetEnvironmentVariableA("MP3NET_MODE", mb, sizeof mb)) g_mode = atoi(mb);
+                    if (g_mode < 0 || g_mode >= MODE_N) g_mode = MODE_FAIR;
+                    if (g_room) room_line(RL_SYSTEM, -1, "", "Mode: %s.", MODE_NAME[g_mode]);
+                }
                 if (g_room) {
                     char hx[17];
                     room_line(RL_SYSTEM, -1, "", "Buffer %u (%s).", g_delay,
@@ -2167,9 +2234,12 @@ joined:
             while (*c && (*c < '0' || *c > '9')) c++;
         }
     }
-    for (int s = 0; s < MAX_SEATS; s++) g_rep_upto[s] = g_delay;  // the first report is for frame D
+    for (int s = 0; s < MAX_SEATS; s++) g_rep_upto[s] = 0;  // (reports by the frame they were made at: group 6)
     g_agreed_upto = g_delay;
+    g_mk_d = g_delay;
     g_cmp_next = 0;
+    if (g_mode < 0 || g_mode >= MODE_N) g_mode = MODE_FAIR;
+    if (g_net) say("network: mode %s%s\n", MODE_NAME[g_mode], g_mode == MODE_GOLF ? " (the host has control first)" : "");
 }
 
 static uint64_t digest_sum(const DigestRecord* r) {
@@ -2196,6 +2266,7 @@ static void head_init(NetHead* h, uint32_t type, uint32_t seat) {
     h->seat = seat;
 }
 
+static uint32_t seats_missing(uint32_t n);
 // Host: every agreed packet a guest hasn't confirmed (up to 16), plus what we have of its reports and digests.
 static void host_send(int s) {
     uint32_t body[NET_BATCH * REP_WORDS];
@@ -2213,14 +2284,51 @@ static void host_send(int s) {
     h.ping = g_ping_live[s];
     h.seats = (uint32_t)g_seats;
     h.pmap = g_pmap;
-    for (int k = 1; k < g_seats; k++) {
-        if (g_rep_upto[k] <= g_rec.frame) h.waiting |= 1u << k;
-    }
+    h.waiting = seats_missing(g_rec.frame);
+    h.mode = (uint32_t)g_mode;
+    h.golf_at = g_golf_at;
+    h.golf_seat = (uint32_t)g_golf_seat;
+    h.golf_prev = (uint32_t)g_golf_prev;
+    h.golf_seq = g_golf_seq;
+    h.golf_stop = g_golf_asked && s == g_golf_seat;
+    h.made_has = g_agreed_upto;
     h.first = g_guest_has[s] < g_delay0 ? g_delay0 : g_guest_has[s];
     h.count = h.first < g_agreed_upto ? g_agreed_upto - h.first : 0;
     if (h.count > NET_BATCH) h.count = NET_BATCH;
-    for (uint32_t i = 0; i < h.count; i++) memcpy(body + i * REP_WORDS, g_agreed[(h.first + i) % NET_RING], REP_WORDS * 4);
-    net_send(s, &h, body, h.count * REP_WORDS * 4);
+    for (uint32_t i = 0; i < h.count; i++) memcpy(body + i * AGR_WORDS, g_agreed[(h.first + i) % NET_RING], AGR_WORDS * 4);
+    net_send(s, &h, body, h.count * AGR_WORDS * 4);
+}
+
+// Host (golf, auto golf): every other seat's reports guest s doesn't have yet, so it can make frames when it has
+// control (a packet per seat, up to 16 reports each).
+static void host_relay(int s) {
+    uint32_t body[NET_BATCH * REP_WORDS];
+    if ((g_mode != MODE_GOLF && g_mode != MODE_AUTO_FAIR && g_mode != MODE_AUTO_HOST) || !g_peer_known[s]) return;
+    for (int k = 0; k < g_seats; k++) {
+        NetHead h;
+        uint32_t first = g_rel_has[s][k], up = g_rep_upto[k];
+        if (k == s || first >= up) continue;
+        if (up - first > NET_RING - NET_BATCH) first = up - (NET_RING - NET_BATCH);  // (too far behind: what's kept)
+        head_init(&h, PK_RELAY, (uint32_t)s);
+        h.rseat = (uint32_t)k;
+        h.first = first;
+        h.count = up - first > NET_BATCH ? NET_BATCH : up - first;
+        for (uint32_t i = 0; i < h.count; i++) memcpy(body + i * REP_WORDS, g_rep[k][(first + i) % NET_RING], REP_WORDS * 4);
+        net_send(s, &h, body, h.count * REP_WORDS * 4);
+    }
+}
+
+// Guest that made frames (golf, auto golf): the ones the host doesn't have yet.
+static void guest_send_made(void) {
+    uint32_t body[NET_BATCH * AGR_WORDS];
+    NetHead h;
+    if (!g_made_any || g_made_has >= g_agreed_upto) return;
+    head_init(&h, PK_MADE, (uint32_t)g_seat);
+    h.first = g_made_has < g_delay0 ? g_delay0 : g_made_has;
+    h.count = h.first < g_agreed_upto ? g_agreed_upto - h.first : 0;
+    if (h.count > NET_BATCH) h.count = NET_BATCH;
+    for (uint32_t i = 0; i < h.count; i++) memcpy(body + i * AGR_WORDS, g_agreed[(h.first + i) % NET_RING], AGR_WORDS * 4);
+    if (h.count) net_send(0, &h, body, h.count * AGR_WORDS * 4);
 }
 
 // Guest: our reports and fingerprints the host hasn't confirmed (up to 16 each), plus the agreed frames we have.
@@ -2229,7 +2337,11 @@ static void guest_send(void) {
     NetHead h;
     head_init(&h, PK_INPUT, (uint32_t)g_seat);
     h.ack_a = g_agreed_upto;
-    h.first = g_host_has_rep < g_delay0 ? g_delay0 : g_host_has_rep;
+    h.first = g_host_has_rep;
+    h.golf_stopped = g_golf_stop_at && g_golf_seat == g_seat ? g_golf_stop_at : 0;
+    if (g_golf_req) g_golf_req = 0, g_golf_req_t = GetTickCount() | 1;
+    h.golf_req = g_golf_req_t && GetTickCount() - g_golf_req_t < 2000;
+    for (int k = 0; k < MAX_SEATS; k++) h.rhas[k] = g_rep_upto[k];
     h.techo = g_tstamp_in;
     h.thold = g_tstamp_in ? GetTickCount() - g_tstamp_at : 0;
     h.count = h.first < g_rep_upto[g_seat] ? g_rep_upto[g_seat] - h.first : 0;
@@ -2244,26 +2356,182 @@ static void guest_send(void) {
     net_send(0, &h, body, h.count * REP_WORDS * 4 + h.dcount * sizeof(NetDigest));
 }
 
-// Host: the agreed packet for every frame all seats have reported. Returns how many it made.
-static int host_make_agreed(void) {
+// The max buffer (Host, golf): a player this many frames behind the maker is waited for. Twice the buffer + 6.
+static uint32_t max_buf(void) {
+    uint32_t m = 2 * g_delay + 6;
+    return m > 120 ? 120 : m;
+}
+
+// Who makes frame f: MAKER_FAIR (the host, waiting for everyone) or a seat. *known = 0: not decided yet (auto golf).
+static int maker_of(uint32_t f, int* known) {
+    if (known) *known = 1;
+    switch (g_mode) {
+    case MODE_HOST:
+        return 0;
+    case MODE_GOLF:
+        return f >= g_golf_at ? g_golf_seat : g_golf_prev;
+    case MODE_AUTO_FAIR:
+    case MODE_AUTO_HOST: {
+        int fb = g_mode == MODE_AUTO_HOST ? 0 : MAKER_FAIR;
+        if (f < AUTO_LEAD) return fb;
+        if (g_auto_upto <= f) {
+            if (known) *known = 0;
+            return fb;
+        }
+        return g_auto[f % NET_RING] < 0 ? fb : g_auto[f % NET_RING];
+    }
+    default:
+        return MAKER_FAIR;
+    }
+}
+
+static uint32_t src_of(const uint32_t* a, int s) {  // the report frame an agreed packet used from seat s
+    uint32_t b = (a[AGR_SRC + s / 4] >> (8 * (s % 4))) & 0xFF;
+    return b == 0xFF || a[AGR_FROM] == NONE_FROM ? NONE_FROM : a[AGR_FROM] + b;
+}
+
+static uint8_t rd8(uint32_t addr) { return g_rdram[(addr - 0x80000000u) ^ 3]; }  // (bytes are swapped in words)
+
+// Auto golf, every PC at the start of frame n (the same memory everywhere): on a board, a human turn player's PC
+// makes frame n + AUTO_LEAD; otherwise the fallback (-1). GwSystem.current_player_index, GwPlayer.pad / .stat.
+static void auto_note(uint32_t n) {
+    int x = -1, ov = g_rec.omovl;
+    if (g_mode != MODE_AUTO_FAIR && g_mode != MODE_AUTO_HOST) return;
+    if (n > g_delay0 && ((ov >= 0x48 && ov <= 0x4E) || (ov >= 0x5B && ov <= 0x61))) {
+        int p = (int8_t)rd8(0x800CD067u);
+        if (p >= 0 && p < 4) {
+            uint32_t g = 0x800D1108u + (uint32_t)p * 0x38;
+            int port = rd8(g + 2), cpu = rd8(g + 4) & 1;
+            uint32_t pm = g_agreed[(n - 1) % NET_RING][AGR_PMAP];
+            int e = port < 4 ? pm_at(pm, port) : 0;
+            if (!cpu && e) x = (e - 1) / 4;
+        }
+    }
+    {  // only a turn that stays for half a second counts (the board flashes the old turn player while it loads)
+        static int cand = -1, eff = -1;
+        static uint32_t since;
+        if (x != cand) cand = x, since = n;
+        if (n - since >= 15) eff = cand;
+        x = eff;
+    }
+    g_auto[(n + AUTO_LEAD) % NET_RING] = (int8_t)x;
+    g_auto_upto = n + AUTO_LEAD + 1;
+    if (x != g_auto_said) {
+        char nm[48] = "the fallback";
+        if (x >= 0) seat_name(x, nm, sizeof nm);
+        say("frame %u: auto golf: %s makes the frames from frame %u (overlay %#x)\n", n, x >= 0 ? nm : "the fallback",
+            n + AUTO_LEAD, ov);
+        g_auto_said = x;
+    }
+}
+
+// Make every agreed packet this PC can make now (the host in Fair; the maker in the other modes). Returns how many.
+static int make_frames(void) {
     int made = 0;
     for (;;) {
-        uint32_t f = g_agreed_upto, *a = g_agreed[f % NET_RING];
+        uint32_t f = g_agreed_upto, *a = g_agreed[f % NET_RING], t[MAX_SEATS], from = NONE_FROM, D = 0;
+        int known, mk = maker_of(f, &known);
+        if (!known) return made;
+        if (mk == MAKER_FAIR ? g_net != 1 : mk != g_seat) return made;
+        if (mk != MAKER_FAIR && (g_rep_upto[g_seat] <= f || (g_golf_stop_at && f >= g_golf_stop_at))) return made;
+        if (mk == MAKER_FAIR) D = g_dchg_at && f >= g_dchg_at ? g_dchg_d : g_mk_d;
+        const uint32_t* prev = f > g_delay0 ? g_agreed[(f - 1) % NET_RING] : NULL;
+        uint32_t M = max_buf();
         for (int s = 0; s < g_seats; s++) {
-            if (g_rep_upto[s] <= f) return made;
+            uint32_t last = prev ? src_of(prev, s) : NONE_FROM, up = g_rep_upto[s], ts;
+            if (mk == MAKER_FAIR) {  // the report from D frames ago (the last one again if that's older)
+                uint32_t need = f >= D ? f - D : 0;
+                if (up <= need) return made;
+                ts = last != NONE_FROM && need <= last ? last : need;
+            } else if (s == mk) {  // the maker: its report from this frame
+                ts = f;
+            } else {  // the others: their next report in order (the last one again if none came)
+                uint32_t next = last == NONE_FROM ? 0 : last + 1;
+                if (!up || up + M <= f) return made;  // (more than the max buffer behind: wait for it)
+                if (next > up - 1) ts = last;
+                else ts = up - 1 - next > BACKLOG ? up - 1 - BACKLOG : next;
+            }
+            t[s] = ts;
+            if (from == NONE_FROM || ts < from) from = ts;
         }
         a[0] = 0;
-        for (int s = 0; s < g_seats; s++) a[0] |= g_rep[s][f % NET_RING][0];
+        for (int s = 0; s < g_seats; s++) a[0] |= g_rep[s][t[s] % NET_RING][0];
         uint32_t* pads = a + 1;
         for (int p = 0; p < 4; p++) {  // port p = the PC and controller the ports say (Lobby v2 group 5)
             int e = pm_at(g_pmap, p), c = e ? (e - 1) % 4 : 0;
-            const uint32_t* src = e && (e - 1) / 4 < g_seats ? g_rep[(e - 1) / 4][f % NET_RING] + 1 : NULL;
+            const uint32_t* src = e && (e - 1) / 4 < g_seats ? g_rep[(e - 1) / 4][t[(e - 1) / 4] % NET_RING] + 1 : NULL;
             for (int k = 0; k < NP_READS; k++) pads[p * NP_READS + k] = src ? src[c * NP_READS + k] : 0;
             pads[PAD_ERR(p)] = src ? src[PAD_ERR(c)] : NO_CONTROLLER;
         }
+        a[AGR_FROM] = from;
+        a[AGR_PMAP] = g_pmap;
+        a[AGR_SRC] = a[AGR_SRC + 1] = 0xFFFFFFFFu;
+        for (int s = 0; s < g_seats; s++) {
+            uint32_t dlt = t[s] - from > 0xFE ? 0xFE : t[s] - from;
+            a[AGR_SRC + s / 4] = (a[AGR_SRC + s / 4] & ~(0xFFu << (8 * (s % 4)))) | (dlt << (8 * (s % 4)));
+        }
+        if (mk == MAKER_FAIR) g_mk_d = D;
+        else if (g_net == 2) g_made_any = 1;
         g_agreed_upto = f + 1;
         made++;
     }
+}
+
+// Host: the PCs frame n's packet waits for (bit per seat): the golfer when it makes them, else the players whose
+// reports are missing (Fair: from `buffer` frames ago; Host / auto golf: more than the max buffer behind).
+static uint32_t seats_missing(uint32_t n) {
+    uint32_t m = 0, need;
+    int known, mk;
+    if (g_agreed_upto > n) return 0;
+    mk = maker_of(n, &known);
+    if (!known) return 0;
+    if (mk > 0) return 1u << mk;
+    need = mk == MAKER_FAIR ? (n >= g_mk_d ? n - g_mk_d : 0) : (n >= max_buf() ? n - max_buf() : 0);
+    for (int s = 1; s < g_seats; s++) {
+        if (g_rep_upto[s] <= need) m |= 1u << s;
+    }
+    return m;
+}
+
+static void room_line(int kind, int seat, const char* name, const char* fmt, ...);
+// Host, golf: hand control over. The PC that has it stops first (it says at which frame), then the new one carries on
+// from there, so no frame is made twice or not at all.
+static void golf_switch(uint32_t at) {
+    char a[48], b[48];
+    seat_name(g_golf_seat, a, sizeof a);
+    seat_name(g_golf_want, b, sizeof b);
+    g_golf_prev = g_golf_seat;
+    g_golf_seat = g_golf_want;
+    g_golf_at = at;
+    g_golf_seq++;
+    g_golf_want = -1;
+    g_golf_asked = 0;
+    g_golf_stop_at = 0;
+    say("frame %u: golf: %s has control from frame %u (was %s)\n", g_rec.frame, b, at, a);
+    if (g_room) room_line(RL_SYSTEM, -1, "", "Golf: %s has control now.", b);
+}
+static void host_golf_tick(void) {
+    if (g_mode != MODE_GOLF) return;
+    if (InterlockedExchange(&g_golf_req, 0) && g_golf_want < 0) g_golf_want = 0;  // the host's own F7 / button
+    if (g_room && g_rm_playing) {
+        long give = InterlockedExchange(&g_room->golf_give, 0);
+        if (give >= 1 && give <= g_seats && g_golf_want < 0) g_golf_want = (int)give - 1;
+    }
+    if (g_golf_want < 0) return;
+    {
+        int has = 0;
+        for (int p = 0; p < 4; p++) has |= pm_at(g_pmap, p) && (pm_at(g_pmap, p) - 1) / 4 == g_golf_want;
+        if (!has || g_golf_want == g_golf_seat || g_golf_want >= g_seats) {  // (watchers play nothing: no control)
+            g_golf_want = -1;
+            g_golf_asked = 0;
+            return;
+        }
+    }
+    if (!g_golf_asked) {
+        g_golf_asked = 1;
+        say("frame %u: golf: asking seat %d to hand over control to seat %d\n", g_rec.frame, g_golf_seat, g_golf_want);
+    }
+    if (g_golf_seat == 0) golf_switch(g_agreed_upto > g_golf_at ? g_agreed_upto : g_golf_at);  // (the host had it)
 }
 
 // Host, right after making new agreed packets (none sent yet): a buffer change asked for starts at the frame after
@@ -2441,6 +2709,12 @@ static void net_receive(void) {
                 uint32_t smp = GetTickCount() - h.techo - h.thold;
                 if (smp < 10000) g_ping_live[s] = g_ping_live[s] ? (3 * g_ping_live[s] + smp + 2) / 4 : smp;
             }
+            for (int k = 0; k < MAX_SEATS; k++) {
+                if (h.rhas[k] > g_rel_has[s][k]) g_rel_has[s][k] = h.rhas[k];
+            }
+            if (g_mode == MODE_GOLF && h.golf_req && g_golf_want < 0 && s != g_golf_seat) g_golf_want = s;
+            if (g_mode == MODE_GOLF && h.golf_stopped && g_golf_asked && s == g_golf_seat && g_golf_want >= 0)
+                golf_switch(h.golf_stopped);
             for (uint32_t i = 0; i < h.count; i++) {
                 uint32_t f = h.first + i;
                 if (f == g_rep_upto[s]) {  // only the next one in order (older = repeats; newer = come again)
@@ -2456,6 +2730,27 @@ static void net_receive(void) {
                     g_dig_upto[s] = f + 1;
                 }
             }
+        } else if (g_net == 1 && h.type == PK_MADE && h.seat >= 1 && h.seat < (uint32_t)g_seats &&
+                   n >= (int)(sizeof h + h.count * AGR_WORDS * 4)) {
+            for (uint32_t i = 0; i < h.count; i++) {  // a guest with control made these: in order, from that guest only
+                uint32_t f = h.first + i;
+                int known, mk;
+                if (f != g_agreed_upto) continue;
+                mk = maker_of(f, &known);
+                if (known && mk != (int)h.seat) break;
+                memcpy(g_agreed[f % NET_RING], body + i * AGR_WORDS, AGR_WORDS * 4);
+                g_agreed_upto = f + 1;
+            }
+        } else if (g_net == 2 && h.type == PK_RELAY && h.seat == (uint32_t)g_seat && h.rseat < (uint32_t)g_seats &&
+                   h.rseat != (uint32_t)g_seat && n >= (int)(sizeof h + h.count * REP_WORDS * 4)) {
+            int k = (int)h.rseat;
+            for (uint32_t i = 0; i < h.count; i++) {
+                uint32_t f = h.first + i;
+                if (f == g_rep_upto[k] || (i == 0 && f > g_rep_upto[k])) {  // (a jump: what the host no longer keeps)
+                    memcpy(g_rep[k][f % NET_RING], body + i * REP_WORDS, REP_WORDS * 4);
+                    g_rep_upto[k] = f + 1;
+                }
+            }
         } else if (g_net == 1 && h.type == PK_BYE && h.seat >= 1 && h.seat < (uint32_t)g_seats && g_rm_playing) {
             if (!g_ended) {  // a player left on purpose (F8 / Leave match / End match): the match ends for everyone now
                 g_ended = h.seat + 1;
@@ -2463,7 +2758,20 @@ static void net_receive(void) {
                 say("network: player %u said goodbye: the match ends\n", h.seat + 1);
             }
         } else if (g_net == 2 && h.type == PK_FRAME && h.seat == (uint32_t)g_seat &&
-                   n >= (int)(sizeof h + h.count * REP_WORDS * 4)) {
+                   n >= (int)(sizeof h + h.count * AGR_WORDS * 4)) {
+            if (h.made_has > g_made_has) g_made_has = h.made_has;
+            if (h.golf_seq != g_golf_seq && g_mode == MODE_GOLF) {  // a hand-over (golf)
+                g_golf_seq = h.golf_seq;
+                g_golf_at = h.golf_at;
+                g_golf_seat = (int)h.golf_seat;
+                g_golf_prev = (int)h.golf_prev;
+                g_golf_stop_at = 0;
+                say("frame %u: golf: seat %d has control from frame %u\n", g_rec.frame, g_golf_seat, g_golf_at);
+            }
+            if (h.golf_stop && g_golf_seat == g_seat && !g_golf_stop_at) {  // the host asks us to hand over control
+                g_golf_stop_at = g_agreed_upto > g_golf_at ? g_agreed_upto : g_golf_at;
+                say("frame %u: golf: handing over control: making no frames from %u\n", g_rec.frame, g_golf_stop_at);
+            }
             if (h.ack_a > g_host_has_rep) g_host_has_rep = h.ack_a;
             if (h.ack_b > g_host_has_dig) g_host_has_dig = h.ack_b;
             g_host_heard = GetTickCount();
@@ -2487,15 +2795,19 @@ static void net_receive(void) {
             for (uint32_t i = 0; i < h.count; i++) {
                 uint32_t f = h.first + i;
                 if (f == g_agreed_upto) {
-                    memcpy(g_agreed[f % NET_RING], body + i * REP_WORDS, REP_WORDS * 4);
+                    memcpy(g_agreed[f % NET_RING], body + i * AGR_WORDS, AGR_WORDS * 4);
                     g_agreed_upto = f + 1;
                 }
             }
         }
     }
     if (g_net == 1) {
-        if (host_make_agreed()) host_buffer_decide();
+        host_golf_tick();
+        int made = make_frames();
+        if (made || (g_mode != MODE_FAIR && g_agreed_upto > g_rec.frame + 1)) host_buffer_decide();  // (right after making: before sending)
         host_compare();
+    } else {
+        make_frames();
     }
 }
 
@@ -2505,10 +2817,12 @@ static void net_send_all(void) {
     if (g_net == 1) {
         for (int s = 1; s < g_seats; s++) {
             host_send(s);
+            host_relay(s);
             if (g_peer_known[s]) msg_flush(s, now);
         }
     } else {
         guest_send();
+        guest_send_made();
         msg_flush(0, now);
     }
 }
@@ -2520,7 +2834,7 @@ static int ov_typing(void);
 static void host_buffer_asks(uint32_t n);
 static void host_ports_asks(void);
 static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads_out) {
-    uint32_t n = g_rec.frame, use, up;
+    uint32_t n = g_rec.frame;
     if (g_net == 1) host_buffer_asks(n);
     if (g_net == 1) host_ports_asks();
     if (g_dchg_at && n >= g_dchg_at && g_delay != g_dchg_d) {  // a buffer change starts now (Lobby v2 group 3)
@@ -2528,22 +2842,14 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
         say("frame %u: buffer %u -> %u\n", n, g_delay, g_dchg_d);
         g_delay = g_dchg_d;
     }
-    use = n + g_delay;
-    up = g_rep_upto[g_seat];
-    // Our report for frame n + D (none if the buffer just went down and it's sent already), and our fingerprint of n.
-    if (use >= up) {
-        while (up < use) {  // the buffer went up: our last report again for the frames between
-            memcpy(g_rep[g_seat][up % NET_RING], g_rep[g_seat][(up - 1) % NET_RING], REP_WORDS * 4);
-            g_rep_from[up % NET_RING] = g_rep_from[(up - 1) % NET_RING];
-            up++;
-        }
-        g_rep[g_seat][use % NET_RING][0] = local;
-        memcpy(g_rep[g_seat][use % NET_RING] + 1, pads_in, PAD_WORDS * 4);
-        if (ov_typing()) memset(g_rep[g_seat][use % NET_RING] + 1, 0, 4 * NP_READS * 4);  // (F6 box: nothing pressed)
-        g_rep_from[use % NET_RING] = n;
-        g_rep_upto[g_seat] = use + 1;
-    }
-    g_from_now = n < g_delay0 ? NONE_FROM : g_rep_from[n % NET_RING];
+    // Our report from this frame (kept by the frame it was made at; whoever makes the frames picks which to use:
+    // Lobby v2 group 6), and our fingerprint of it.
+    g_rep[g_seat][n % NET_RING][0] = local;
+    memcpy(g_rep[g_seat][n % NET_RING] + 1, pads_in, PAD_WORDS * 4);
+    if (ov_typing()) memset(g_rep[g_seat][n % NET_RING] + 1, 0, 4 * NP_READS * 4);  // (F6 box: nothing pressed)
+    g_rep_upto[g_seat] = n + 1;
+    g_from_now = NONE_FROM;
+    auto_note(n);
     if (g_snap) {  // this frame's memory, as the fingerprint below sees it
         memcpy(g_snap + (size_t)(n % g_snap_n) * RDRAM_SIZE, g_rdram, RDRAM_SIZE);
         g_snap_frame[n % g_snap_n] = n;
@@ -2581,13 +2887,7 @@ static uint32_t net_step(uint32_t local, const uint32_t* pads_in, uint32_t* pads
 // Seats this PC is waiting for (bit per seat): the host knows; a guest goes by the host's word, or the host itself
 // when the host has been silent for a second (or says nothing is missing: then it's our link to it).
 static uint32_t waiting_for(void) {
-    uint32_t m = 0;
-    if (g_net == 1) {
-        for (int s = 1; s < g_seats; s++) {
-            if (g_rep_upto[s] <= g_rec.frame) m |= 1u << s;
-        }
-        return m;
-    }
+    if (g_net == 1) return seats_missing(g_rec.frame);
     if (GetTickCount() - g_host_heard > 1000 || g_host_waiting == 0) return 1;
     return g_host_waiting;
 }
@@ -2809,6 +3109,17 @@ static uint32_t net_wait(uint32_t* pads_out, DWORD budget) {
     }
     const uint32_t* a = g_agreed[n % NET_RING];
     memcpy(pads_out, a + 1, PAD_WORDS * 4);
+    g_from_now = a[AGR_FROM];
+    if (g_net == 2 && n >= NET_WAIT_FROM) {  // frames here but not played yet: how far behind the maker this PC runs
+        uint32_t ahead = g_agreed_upto - n - 1;
+        g_lag_sum += ahead, g_lag_n++;
+        if (ahead > g_lag_max) g_lag_max = ahead;
+        if (n % 900 == 899) {
+            say("    frames waiting to be played: %u on average, at most %u\n", g_lag_n ? g_lag_sum / g_lag_n : 0,
+                g_lag_max);
+            g_lag_sum = g_lag_n = g_lag_max = 0;
+        }
+    }
     return a[0];
 }
 

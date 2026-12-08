@@ -36,6 +36,8 @@ static HFONT g_ov_font;
 static struct { wchar_t text[300]; int kind; DWORD at; } g_ov_l[OV_LINES];
 static uint32_t g_ov_n;                // lines so far (line i at g_ov_l[i % OV_LINES])
 static wchar_t g_ov_corner_text[96];
+static DWORD g_test_golf[8];
+static int g_test_golf_n, g_test_golf_i;
 static wchar_t g_ov_wait_text[200];
 static wchar_t g_ov_buf_text[96];
 static char g_ov_out[ROOM_CHAT_MAX * 6 + 1];  // a line typed in the box, for the game thread to send
@@ -458,8 +460,29 @@ static void ov_game_tick(void) {
         InitializeCriticalSection(&g_ov_lock);
         if (GetEnvironmentVariableA("MP3NET_TEST_F6", t, sizeof t)) g_test_f6 = atoi(t);
         if (GetEnvironmentVariableA("MP3NET_TEST_OV_SHOW", t, sizeof t)) g_test_ov_show = atoi(t);
+        if (GetEnvironmentVariableA("MP3NET_TEST_GOLF", t, sizeof t)) {
+            for (char* c = t; *c && g_test_golf_n < 8;) {
+                g_test_golf[g_test_golf_n++] = (DWORD)strtoul(c, &c, 10);
+                while (*c && (*c < '0' || *c > '9')) c++;
+            }
+        }
         g_ov_match_t0 = now;
         g_ov_thread = CreateThread(NULL, 0, ov_thread, NULL, 0, NULL);
+    }
+    {  // golf (Lobby v2 group 6): F7 in the game or the launcher's button takes control
+        static int f7_was;
+        int f7 = (GetAsyncKeyState(VK_F7) & 0x8000) != 0 && our_window_in_front();
+        if (g_mode == MODE_GOLF && ((f7 && !f7_was) || InterlockedExchange(&g_room->golf_take, 0))) {
+            say("frame %u: golf: this PC asks for control\n", g_rec.frame);
+            InterlockedExchange(&g_golf_req, 1);
+        }
+        f7_was = f7;
+        if (g_mode == MODE_GOLF && g_test_golf_i < g_test_golf_n &&
+            now - g_ov_match_t0 >= g_test_golf[g_test_golf_i] * 1000) {
+            g_test_golf_i++;  // (tests, MP3NET_TEST_GOLF=secs,secs: take control then)
+            say("frame %u: golf: this PC asks for control (test)\n", g_rec.frame);
+            InterlockedExchange(&g_golf_req, 1);
+        }
     }
     f6 = (GetAsyncKeyState(VK_F6) & 0x8000) != 0 && our_window_in_front();
     if (f6 && !g_f6_was && g_ov_box) PostMessageW(g_ov_box, WM_OV_TOGGLE, 2, 0);
@@ -489,6 +512,17 @@ static void ov_game_tick(void) {
         if (fl & OV_BUF) swprintf(corner, 96, L"Buffer %u", g_delay);
         if (fl & OV_PING)
             swprintf(corner + wcslen(corner), 96 - wcslen(corner), L"%lsping %u ms", corner[0] ? L"  \x00B7  " : L"", ping);
+        if (g_mode != MODE_FAIR) {  // who makes the frames now (Lobby v2 group 6)
+            int mk = maker_of(g_rec.frame, NULL);
+            if (mk >= 0) {
+                char nm[48];
+                wchar_t wn[48];
+                seat_name(mk, nm, sizeof nm);
+                if (!MultiByteToWideChar(CP_UTF8, 0, nm, -1, wn, 48)) wn[0] = 0;
+                swprintf(corner + wcslen(corner), 96 - wcslen(corner), L"%ls%ls: %ls", corner[0] ? L"  \x00B7  " : L"",
+                         g_mode == MODE_HOST ? L"Host" : L"Control", wn);
+            }
+        }
         if (g_pending && !g_net_dead && now - g_pend_start >= 300) {
             uint32_t m = waiting_for();
             char nm[48];
@@ -522,6 +556,11 @@ static void ov_game_tick(void) {
         g_room->delay_now = g_delay;
         g_room->ping_now = ping;
         g_room->port_map = g_pmap;  // (the ports can change in the match: Lobby v2 group 5)
+        g_room->mode_host = (uint32_t)g_mode;
+        {
+            int mk = maker_of(g_rec.frame, NULL);
+            g_room->control = mk >= 0 ? (uint32_t)mk + 1 : 0;
+        }
         for (int s = 0; s < ROOM_SEATS; s++) {
             if (g_room->p[s].here) pm_text(g_pmap, s, g_room->p[s].ports, 16);
         }

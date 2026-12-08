@@ -24,7 +24,7 @@ enum { ID_ROOM_COPY = 40, ID_ROOM_MANUAL, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_L
        ID_ROOM_KICK_GO, ID_ROOM_KICK_WHY, ID_ROOM_COPY_LOCAL, ID_ROOM_COPY_EXT, ID_ROOM_PORT, ID_ROOM_UPNP,
        ID_ROOM_CHECK, ID_ROOM_RECHECK, ID_ROOM_BAUTO, ID_ROOM_BMINUS, ID_ROOM_BPLUS, ID_ROOM_OV0, ID_ROOM_OV1,
        ID_ROOM_OV2, ID_ROOM_OV3, ID_ROOM_SAVE, ID_ROOM_REPLAY, ID_ROOM_PORT0, ID_ROOM_PORT1, ID_ROOM_PORT2,
-       ID_ROOM_PORT3, ID_ROOM_PAUTO, ID_ROOM_PORTS };
+       ID_ROOM_PORT3, ID_ROOM_PAUTO, ID_ROOM_PORTS, ID_ROOM_MODE, ID_ROOM_GTAKE, ID_ROOM_GGIVE };
 #define ROOM_TIMER 7
 #define GET_Y_LPARAM_(lp) ((int)(short)HIWORD(lp))
 #define DOOR_W 580  // the window's size: Host / Join page
@@ -63,6 +63,12 @@ static int g_ov_flags = 15;  // on-screen switches (launcher.ini "overlay"): bit
 // launcher.ini "replay", on by default)
 static HWND g_rm_slbl, g_rm_save, g_rm_replay;  // (g_save_set, g_keep_replay: launcher.c)
 static const wchar_t* SAVE_CHOICES[3] = {L"Host's (not kept)", L"None (new save)", L"Host's (kept)"};
+// The network mode (Lobby v2 group 6; RoomShm.mode_set / mode_host)
+#define MODE_COUNT 5
+static const wchar_t* MODE_CHOICES[MODE_COUNT] = {L"Fair", L"Host", L"Golf", L"Auto golf (Fair)", L"Auto golf (Host)"};
+static HWND g_rm_mlbl, g_rm_mode, g_rm_gtake, g_rm_gctl, g_rm_ggive;
+static int g_mode_set;            // host: launcher.ini "mode"
+static DWORD g_gg_pick_at;        // host: when control was last given from the list
 enum { PANEL_CHAT, PANEL_ADV, PANEL_KICK, PANEL_QUICK, PANEL_CHECK, PANEL_PORTS };
 // Ports (Lobby v2 group 5, host): which PC and controller plays each of the game's 4 ports
 static HWND g_rm_ports, g_pt_lbl[4], g_pt_cb[4], g_pt_auto, g_pt_note;
@@ -105,6 +111,9 @@ static void room_reset(const wchar_t* player_name) {
     g_save_set = GetPrivateProfileIntW(L"launcher", L"save", SAVE_HOST, g_ini);
     if (g_save_set < SAVE_HOST || g_save_set > SAVE_KEEP) g_save_set = SAVE_HOST;
     g_room->save_mode = g_save_set;
+    g_mode_set = GetPrivateProfileIntW(L"launcher", L"mode", 0, g_ini);
+    if (g_mode_set < 0 || g_mode_set >= MODE_COUNT) g_mode_set = 0;
+    g_room->mode_set = g_mode_set;
     g_keep_replay = GetPrivateProfileIntW(L"launcher", L"replay", 1, g_ini) != 0;
     g_match_played = 0;
     g_match_names[0] = 0;
@@ -533,6 +542,15 @@ static void room_build(HINSTANCE inst) {
                               L"computer players. Computer players take the last ports. A PC with no port watches. "
                               L"During the match a port can go to another PC's controller (best between turns).",
                    SS_LEFT, 400, 422, 364, 98, 0);
+    // the network mode (host, before the match) and golf control (in the match)
+    g_rm_mlbl = mk(L"STATIC", L"Mode:", 0, 462, 581, 44, 22, 0);
+    g_rm_mode = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 506, 577, 124, 200, ID_ROOM_MODE);
+    SendMessageW(g_rm_mode, WM_SETFONT, (WPARAM)g_font_list, 0);
+    for (int k = 0; k < MODE_COUNT; k++) SendMessageW(g_rm_mode, CB_ADDSTRING, 0, (LPARAM)MODE_CHOICES[k]);
+    g_rm_gtake = mk(L"BUTTON", L"Take control (F7)", WS_TABSTOP, 16, 272, 150, 28, ID_ROOM_GTAKE);
+    g_rm_ggive = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 16, 273, 180, 240, ID_ROOM_GGIVE);
+    SendMessageW(g_rm_ggive, WM_SETFONT, (WPARAM)g_font_list, 0);
+    g_rm_gctl = mk(L"STATIC", L"", SS_LEFT, 16, 277, 280, 22, 0);
     g_mk_dy_from = 1 << 30;
     g_mk_dy = 0;
     g_rm_hint = mk(L"STATIC", L"", SS_LEFT, 16, 616 + LIST_DY, 748, 48, 0);  // (below the moved bottom row)
@@ -561,7 +579,7 @@ static HWND* room_all(size_t* n) {
                    g_rm_blbl, g_rm_bauto, g_rm_bminus, g_rm_bval, g_rm_bplus, g_rm_bnote, g_rm_binfo, g_ov_lbl,
                    g_ov_chk[0], g_ov_chk[1], g_ov_chk[2], g_ov_chk[3], g_rm_slbl, g_rm_save, g_rm_replay, g_rm_ports,
                    g_pt_lbl[0], g_pt_lbl[1], g_pt_lbl[2], g_pt_lbl[3], g_pt_cb[0], g_pt_cb[1], g_pt_cb[2], g_pt_cb[3],
-                   g_pt_auto, g_pt_note};
+                   g_pt_auto, g_pt_note, g_rm_mlbl, g_rm_mode, g_rm_gtake, g_rm_ggive, g_rm_gctl};
     *n = sizeof list / sizeof *list;
     memcpy(all, list, sizeof list);
     return all;
@@ -719,12 +737,96 @@ static void room_buffer_tick(int asking) {
     if (playing && g_rs.delay_now)
         swprintf(t, 160, L"Buffer: %u (the host can change it), ping %u ms", g_rs.delay_now, g_rs.ping_now);
     else if (g_rs.delay_host)
-        swprintf(t, 160, L"The host's buffer: %u.   Save: %ls", g_rs.delay_host,
-                 SAVE_CHOICES[g_rs.save_host <= SAVE_KEEP ? g_rs.save_host : 0]);
+        swprintf(t, 160, L"Buffer: %u.  Save: %ls.  Mode: %ls", g_rs.delay_host,
+                 SAVE_CHOICES[g_rs.save_host <= SAVE_KEEP ? g_rs.save_host : 0],
+                 MODE_CHOICES[g_rs.mode_host < MODE_COUNT ? g_rs.mode_host : 0]);
     else
-        swprintf(t, 160, L"The host's buffer: Auto (%u now).   Save: %ls", g_rs.delay_suggest ? g_rs.delay_suggest : 2,
-                 SAVE_CHOICES[g_rs.save_host <= SAVE_KEEP ? g_rs.save_host : 0]);
+        swprintf(t, 160, L"Buffer: Auto (%u now).  Save: %ls.  Mode: %ls", g_rs.delay_suggest ? g_rs.delay_suggest : 2,
+                 SAVE_CHOICES[g_rs.save_host <= SAVE_KEEP ? g_rs.save_host : 0],
+                 MODE_CHOICES[g_rs.mode_host < MODE_COUNT ? g_rs.mode_host : 0]);
     set_text_if(g_rm_binfo, t);
+}
+
+// The Mode list (host, before the match) and, in a golf match, who has control: players get Take control (F7),
+// the host a list to give it to anyone with a port (Lobby v2 group 6).
+static void room_mode_tick(int asking) {
+    int host = (int)g_rs.host, playing = g_rs.phase == RP_PLAYING, on = !asking && g_rs.phase >= RP_ROOM &&
+                                                                         g_rs.phase < RP_ENDED && g_panel != PANEL_CHECK;
+    int golf = playing && g_rs.mode_host == 2, mine = 0;
+    wchar_t t[120];
+    for (int p = 0; p < 4; p++) {
+        int e = (int)((g_rs.port_map >> (8 * p)) & 0xFF);
+        if (e && (e - 1) / 4 == (int)g_rs.my_seat) mine = 1;
+    }
+    show_if(g_rm_mlbl, on && host && !playing);
+    show_if(g_rm_mode, on && host && !playing);
+    {
+        static int shown = -1;
+        if (shown != g_mode_set || SendMessageW(g_rm_mode, CB_GETCURSEL, 0, 0) < 0) {
+            SendMessageW(g_rm_mode, CB_SETCURSEL, g_mode_set, 0);
+            shown = g_mode_set;
+        }
+    }
+    show_if(g_rm_gtake, on && golf && !host && mine);
+    show_if(g_rm_ggive, on && golf && host);
+    show_if(g_rm_gctl, on && playing && g_rs.mode_host != 0 && !(golf && host));
+    {
+        int c = (int)g_rs.control - 1;
+        const wchar_t* who = c >= 0 && c < ROOM_SEATS && g_rs.p[c].name[0] ? g_rs.p[c].name : L"-";
+        if (g_rs.mode_host == 1 || ((g_rs.mode_host == 4) && c == 0))
+            swprintf(t, 120, L"%ls makes the frames (Host)", who);
+        else if (c >= 0)
+            swprintf(t, 120, golf && !host && mine ? L"Has it: %ls" : L"Control: %ls", who);
+        else
+            swprintf(t, 120, L"Control: nobody (Fair)");
+        set_text_if(g_rm_gctl, t);
+        if (golf && !host && mine) SetWindowPos(g_rm_gctl, NULL, S(172), S(277 + LIST_DY), S(124), S(22),
+                                                SWP_NOZORDER | SWP_NOACTIVATE);
+        else SetWindowPos(g_rm_gctl, NULL, S(16), S(277 + LIST_DY), S(280), S(22), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (golf && host) {  // the list: "Control: name" for every PC with a port
+        static wchar_t sig[400];
+        wchar_t now[400];
+        size_t k = 0;
+        int seats[ROOM_SEATS], n = 0;
+        for (int s = 0; s < ROOM_SEATS; s++) {
+            int has = 0;
+            for (int p = 0; p < 4; p++) {
+                int e = (int)((g_rs.port_map >> (8 * p)) & 0xFF);
+                if (e && (e - 1) / 4 == s) has = 1;
+            }
+            if (has && g_rs.p[s].here) {
+                seats[n++] = s;
+                k += (size_t)swprintf(now + k, 400 - k, L"%d:%ls|", s, g_rs.p[s].name);
+            }
+        }
+        now[k] = 0;
+        if (wcscmp(now, sig)) {
+            wcscpy(sig, now);
+            SendMessageW(g_rm_ggive, CB_RESETCONTENT, 0, 0);
+            for (int i = 0; i < n; i++) {
+                swprintf(t, 120, L"Control: %ls", g_rs.p[seats[i]].name);
+                int at = (int)SendMessageW(g_rm_ggive, CB_ADDSTRING, 0, (LPARAM)t);
+                SendMessageW(g_rm_ggive, CB_SETITEMDATA, at, seats[i]);
+            }
+            g_gg_pick_at = 0;
+        }
+        // (only when control changed, or 3 s after a pick that didn't take: never undo what is being picked)
+        static int shown = -2;
+        int expired = g_gg_pick_at && GetTickCount() - g_gg_pick_at > 3000;
+        if ((!g_gg_pick_at && shown != (int)g_rs.control - 1) || expired) {
+            int c = (int)g_rs.control - 1, cnt = (int)SendMessageW(g_rm_ggive, CB_GETCOUNT, 0, 0);
+            g_gg_pick_at = 0;
+            shown = c;
+            if (SendMessageW(g_rm_ggive, CB_GETDROPPEDSTATE, 0, 0)) return;
+            for (int i = 0; i < cnt; i++) {
+                if ((int)SendMessageW(g_rm_ggive, CB_GETITEMDATA, i, 0) == c) {
+                    if (SendMessageW(g_rm_ggive, CB_GETCURSEL, 0, 0) != i) SendMessageW(g_rm_ggive, CB_SETCURSEL, i, 0);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // The Ports panel's lists (host): every PC here with its 4 controllers, and "computer player" (not in the match:
@@ -835,6 +937,7 @@ static void room_tick(void) {
         if (re != re_was) re_was = re, last_ok = 0;
     }
     room_buffer_tick(asking);
+    room_mode_tick(asking);
     room_ports_tick();
     if (g_panel == PANEL_PORTS && (!host || asking)) room_panel(PANEL_CHAT);
     if (last_ok && !memcmp(&last, &g_rs, sizeof last) && last_sel == g_room_sel && last_panel == g_panel) return;
@@ -1075,6 +1178,26 @@ static int room_command(int id, int code) {
         InterlockedExchange(&g_room->save_mode, g_save_set);
         swprintf(b, 16, L"%d", g_save_set);
         WritePrivateProfileStringW(L"launcher", L"save", b, g_ini);
+        return 1;
+    }
+    case ID_ROOM_MODE: {
+        wchar_t b[16];
+        int k = (int)SendMessageW(g_rm_mode, CB_GETCURSEL, 0, 0);
+        if (code != CBN_SELCHANGE || k < 0 || k >= MODE_COUNT) return 1;
+        g_mode_set = k;
+        InterlockedExchange(&g_room->mode_set, g_mode_set);
+        swprintf(b, 16, L"%d", g_mode_set);
+        WritePrivateProfileStringW(L"launcher", L"mode", b, g_ini);
+        return 1;
+    }
+    case ID_ROOM_GTAKE:
+        InterlockedExchange(&g_room->golf_take, 1);
+        return 1;
+    case ID_ROOM_GGIVE: {
+        int k = (int)SendMessageW(g_rm_ggive, CB_GETCURSEL, 0, 0);
+        if (code != CBN_SELCHANGE || k < 0) return 1;
+        InterlockedExchange(&g_room->golf_give, (long)SendMessageW(g_rm_ggive, CB_GETITEMDATA, k, 0) + 1);
+        g_gg_pick_at = GetTickCount();
         return 1;
     }
     case ID_ROOM_PORTS:

@@ -365,5 +365,6 @@ old corner note.
 The room and match UI grew in the Lobby v2 milestone: chat, kick reasons and room info (group 1, section 9); the game
 check table (group 2, section 10); the buffer setting, live buffer changes and the in-match overlay with the F6 box
 (group 3, section 11, 0.8.0); the Save setting, Keep a replay and the Replays button (group 4, section 12, 0.9.0);
-the Ports button and panel, the Ports column and watchers, up to 8 PCs (group 5, section 13, 0.10.0).
+the Ports button and panel, the Ports column and watchers, up to 8 PCs (group 5, section 13, 0.10.0); the
+Mode setting, Take control (F7) and the host's Control list (group 6, section 14, 0.11.0).
 Read those sections for the current screens.
