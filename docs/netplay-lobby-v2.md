@@ -837,3 +837,26 @@ boundaries."
 - **Test:** round 21: 2 PCs, the host's overlay on, Luigi's F6 box open; the windows of the game not in front are
   not always-on-top; both games minimised: none of our windows on screen; restored: the F6 box and the overlay are
   back; the host's game window moved 60 x 40 px: its overlay line moved exactly as much; no difference.
+
+## 19. Built: the new look, "dark slate" (2026-12-08; 0.12.0)
+
+User: "we need to redo the interface right now its white and has dark colors, it just looks ugly we need to make it
+look professional". Three mock-ups (A dark slate, B clean light, C party navy); the user picked A.
+
+- **One palette everywhere** (`native/mp3_online/theme.c`): a dark slate page, a darker band at the top with the
+  page title, panels (player list, chat, check table) as slightly lighter cards with every other row shaded, one
+  blue main button per page (Start match / I'm ready / Send), grey other buttons, blue checkboxes, gold for you and
+  your own chat lines, green / orange / red for OK / warnings / problems.
+- **Our own drawing for buttons, checkboxes and radio buttons** (owner-drawn, with hover); they still answer like
+  Windows' own (BM_GETCHECK, BM_CLICK, BN_CLICKED), so the room code, the controller code and the tests did not
+  change. Text boxes, drop-down lists and scroll bars use Windows' own dark themes; the title bar is dark too
+  (Windows 10 2004+ / 11). Yes / No and OK questions are our own dark box instead of Windows' white MessageBox.
+- **The in-match windows use the same look** (the DLL includes `../mp3_online/theme.c`): the F6 box, the "Waiting
+  for ..." / "Leave?" / "match ended" box, the corner note and the overlay's chat lines.
+- **Layout fixes on the way:** the player page's empty strip under the title now shows the room's settings
+  (buffer, save, mode); the player page's help text no longer runs past the right edge; the chat is in the normal
+  (not bold) font; in the F6 box "On screen:" no longer touches the first checkbox.
+- **Tests:** rounds 1, 2, 6, 7, 8, 9, 12 pass (screenshots of every page, pop-up and in-match box looked over).
+  Once, round 1's 2-player match showed frames 0-8 different, then "Repaired ... 0 KB sent" (nothing actually
+  differed by then); a rerun had 0 differences. Window drawing can't touch game memory, so this is a start-of-match
+  timing blip; noted in case it shows again.

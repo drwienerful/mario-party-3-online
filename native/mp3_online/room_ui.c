@@ -168,13 +168,13 @@ static LRESULT CALLBACK list_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         PAINTSTRUCT ps;
         RECT r, rr;
         HDC dc = BeginPaint(w, &ps);
-        HBRUSH bg = CreateSolidBrush(RGB(22, 26, 44)), row = CreateSolidBrush(RGB(32, 38, 62)),
-               sel = CreateSolidBrush(RGB(70, 62, 20));
+        HBRUSH bg = CreateSolidBrush(RGB(22, 26, 44)), row = CreateSolidBrush(TH_ROW),
+               sel = CreateSolidBrush(TH_SEL);
         GetClientRect(w, &r);
-        FillRect(dc, &r, bg);
+        th_card(dc, &r);
         SetBkMode(dc, TRANSPARENT);
         SelectObject(dc, g_font_list_b);
-        SetTextColor(dc, RGB(150, 160, 200));
+        SetTextColor(dc, TH_MUTED);
         {
             static const wchar_t* head[] = {L"#", L"Name", L"Ports", L"Ping", L"Game", L"Version", L"Ready"};
             for (int c = 0; c < 7; c++) {
@@ -193,45 +193,45 @@ static LRESULT CALLBACK list_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             rr.right = r.right - S(6);
             rr.top = y + S(2);
             rr.bottom = y + S(LIST_ROW) - S(2);
-            FillRect(dc, &rr, (s == g_room_sel && p->here) ? sel : row);
+            if ((s == g_room_sel && p->here) || s % 2) FillRect(dc, &rr, (s == g_room_sel && p->here) ? sel : row);
             rr.top = y + S(4);
             rr.bottom = y + S(LIST_ROW);
             SelectObject(dc, g_font_list_b);
-            SetTextColor(dc, RGB(255, 214, 90));
+            SetTextColor(dc, TH_MUTED);
             swprintf(t, 96, L"%d", s + 1);
             rr.left = S(LIST_COL[0]);
             DrawTextW(dc, t, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, g_font_list);
             if (!g_rs_ok || !p->here) {
-                SetTextColor(dc, RGB(110, 116, 140));
+                SetTextColor(dc, TH_FAINT);
                 rr.left = S(LIST_COL[1]);
                 DrawTextW(dc, L"(free)", -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
                 continue;
             }
-            SetTextColor(dc, RGB(255, 255, 255));
+            SetTextColor(dc, TH_TEXT);
             swprintf(t, 96, L"%ls%ls%ls", p->name[0] ? p->name : L"joining ...", s == 0 ? L"  (host)" : L"",
                      p->you ? L"  (you)" : L"");
             rr.left = S(LIST_COL[1]);
             rr.right = S(LIST_COL[2] - 8);
             DrawTextW(dc, t, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             rr.right = r.right - S(6);
-            SetTextColor(dc, RGB(200, 206, 230));
+            SetTextColor(dc, TH_TEXT2);
             rr.left = S(LIST_COL[2]);
             DrawTextW(dc, p->ports[0] ? p->ports : L"-", -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
             if (s == 0) wcscpy(t, L"-");  // (pings are to the host)
             else swprintf(t, 96, L"%u ms", p->ping);
             rr.left = S(LIST_COL[3]);
             DrawTextW(dc, t, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-            SetTextColor(dc, p->mods == RM_DIFFER || p->mods == RM_SAID_NO ? RGB(255, 120, 110)
-                             : p->mods == RM_SAME || p->mods == RM_HOST    ? RGB(110, 230, 120)
-                                                                           : RGB(200, 206, 230));
+            SetTextColor(dc, p->mods == RM_DIFFER || p->mods == RM_SAID_NO ? TH_BAD
+                             : p->mods == RM_SAME || p->mods == RM_HOST    ? TH_GOOD
+                                                                           : TH_TEXT2);
             rr.left = S(LIST_COL[4]);
             DrawTextW(dc, mods_word(p->mods), -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-            SetTextColor(dc, RGB(200, 206, 230));
+            SetTextColor(dc, TH_TEXT2);
             rr.left = S(LIST_COL[5]);
             DrawTextW(dc, p->ver[0] ? p->ver : L"-", -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, g_font_list_b);
-            SetTextColor(dc, p->ready ? RGB(110, 230, 120) : RGB(110, 116, 140));
+            SetTextColor(dc, p->ready ? TH_GOOD : TH_FAINT);
             rr.left = S(LIST_COL[6]);
             DrawTextW(dc, s == 0 ? L"host" : p->ready ? L"READY" : L"-", -1, &rr,
                       DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
@@ -286,14 +286,14 @@ static LRESULT CALLBACK chat_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         uint32_t n = g_rs_ok ? g_rs.chat_n : 0, first = n > ROOM_CHAT_LINES ? n - ROOM_CHAT_LINES : 0;
         int y;
         GetClientRect(w, &r);
-        FillRect(dc, &r, bg);
+        th_card(dc, &r);
         DeleteObject(bg);
         SetBkMode(dc, TRANSPARENT);
         y = r.bottom - S(6);
         if (n == 0) {
             RECT rr = {S(10), S(8), r.right - S(10), r.bottom};
             SelectObject(dc, g_font_list);
-            SetTextColor(dc, RGB(110, 116, 140));
+            SetTextColor(dc, TH_FAINT);
             DrawTextW(dc, L"Chat: type below and press Enter (or Send). Quick messages: the Quick button, or Y on "
                           L"a controller.", -1, &rr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         }
@@ -304,16 +304,16 @@ static LRESULT CALLBACK chat_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             int h;
             if (l->kind == RL_CHAT) swprintf(t, sizeof t / sizeof *t, L"%ls:  %ls", l->name, l->text);
             else swprintf(t, sizeof t / sizeof *t, L"%ls", l->text);
-            SelectObject(dc, l->kind == RL_CHAT ? g_font_list : g_font_list_b);
+            SelectObject(dc, g_font_list);
             DrawTextW(dc, t, -1, &rr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
             h = rr.bottom - rr.top;
             rr.right = r.right - S(10);
             rr.top = y - h;
             rr.bottom = y;
-            SetTextColor(dc, l->kind == RL_SYSTEM ? RGB(150, 160, 200)
-                             : l->kind == RL_WARN ? RGB(255, 170, 90)
-                             : l->seat == (int32_t)g_rs.my_seat ? RGB(255, 214, 90)
-                                                                 : RGB(255, 255, 255));
+            SetTextColor(dc, l->kind == RL_SYSTEM ? TH_MUTED
+                             : l->kind == RL_WARN ? TH_WARN
+                             : l->seat == (int32_t)g_rs.my_seat ? TH_YOU
+                                                                 : TH_TEXT);
             DrawTextW(dc, t, -1, &rr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
             y -= h + S(3);
         }
@@ -334,7 +334,7 @@ static LRESULT CALLBACK check_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         int ncol = 4, col0 = S(270), colw, y, rowh, differ = 0, waiting = 0;
         const wchar_t* top;
         GetClientRect(w, &r);
-        FillRect(dc, &r, bg);
+        th_card(dc, &r);
         DeleteObject(bg);
         SetBkMode(dc, TRANSPARENT);
         for (int s = 4; s < ROOM_SEATS; s++)  // (a column for each PC up to the last one here; at least 4)
@@ -355,12 +355,12 @@ static LRESULT CALLBACK check_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         {
             RECT rr = {S(10), S(6), r.right - S(10), S(28)};
             SelectObject(dc, g_font_list_b);
-            SetTextColor(dc, differ ? RGB(255, 140, 120) : RGB(220, 225, 245));
+            SetTextColor(dc, differ ? TH_BAD : TH_TEXT);
             DrawTextW(dc, top, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
         // header: the players
         SelectObject(dc, g_font_list_b);
-        SetTextColor(dc, RGB(150, 160, 200));
+        SetTextColor(dc, TH_MUTED);
         {
             RECT rr = {S(10), S(34), col0, S(54)};
             DrawTextW(dc, L"What must match", -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
@@ -370,7 +370,7 @@ static LRESULT CALLBACK check_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             RECT rr = {col0 + s * colw, S(34), col0 + (s + 1) * colw - S(4), S(54)};
             if (!g_rs.p[s].here) continue;
             swprintf(t, 48, L"%d %ls%ls", s + 1, g_rs.p[s].name[0] ? g_rs.p[s].name : L"?", s == 0 ? L" (host)" : L"");
-            SetTextColor(dc, g_rs.p[s].you ? RGB(255, 214, 90) : RGB(150, 160, 200));
+            SetTextColor(dc, g_rs.p[s].you ? TH_YOU : TH_MUTED);
             DrawTextW(dc, t, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
         }
         rowh = n ? (r.bottom - S(60)) / (int)n : S(20);
@@ -382,20 +382,20 @@ static LRESULT CALLBACK check_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             RECT rr = {S(10), y, col0 - S(6), y + rowh};
             if (i % 2) {
                 RECT band = {S(4), y, r.right - S(4), y + rowh};
-                HBRUSH b2 = CreateSolidBrush(RGB(30, 35, 58));
+                HBRUSH b2 = CreateSolidBrush(TH_ROW);
                 FillRect(dc, &band, b2);
                 DeleteObject(b2);
             }
-            SetTextColor(dc, RGB(220, 225, 245));
+            SetTextColor(dc, TH_TEXT);
             DrawTextW(dc, row->name, -1, &rr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
             for (int s = 0; s < ncol; s++) {
                 const RoomCell* c = &row->c[s];
                 RECT cr = {col0 + s * colw, y, col0 + (s + 1) * colw - S(4), y + rowh};
                 if (c->state == CK_NONE) continue;
-                SetTextColor(dc, c->state == CK_OK     ? RGB(110, 220, 120)
-                                 : c->state == CK_DIFF ? RGB(255, 110, 90)
-                                 : c->state == CK_WAIT ? RGB(130, 136, 160)
-                                                       : RGB(235, 235, 245));
+                SetTextColor(dc, c->state == CK_OK     ? TH_GOOD
+                                 : c->state == CK_DIFF ? TH_BAD
+                                 : c->state == CK_WAIT ? TH_MUTED
+                                                       : TH_TEXT);
                 DrawTextW(dc, c->text, -1, &cr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
             }
         }
@@ -472,7 +472,7 @@ static void room_build(HINSTANCE inst) {
     g_rm_save = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 586, 273, 178, 120, ID_ROOM_SAVE);
     SendMessageW(g_rm_save, WM_SETFONT, (WPARAM)g_font_list, 0);
     for (int k = 0; k < 3; k++) SendMessageW(g_rm_save, CB_ADDSTRING, 0, (LPARAM)SAVE_CHOICES[k]);
-    g_rm_binfo = mk(L"STATIC", L"", SS_LEFT, 300, 277, 464, 22, 0);
+    g_rm_binfo = mk(L"STATIC", L"", SS_LEFT, 16, 56, 748, 22, 0);  // (players: in the strip under the title)
     g_rm_status = mk(L"STATIC", L"", SS_LEFT, 16, 306, 748, 40, 0);
     SendMessageW(g_rm_status, WM_SETFONT, (WPARAM)g_font_list_b, 0);
     // the middle: chat (or one of the panels in its place)
@@ -515,6 +515,7 @@ static void room_build(HINSTANCE inst) {
     g_adv_note = mk(L"STATIC", L"The port and the router setting take effect the next time you open a room. Manual "
                                L"codes: for when friends can't reach the room service.",
                     SS_LEFT, 146, 500, 618, 40, 0);
+    th_muted(g_adv_note);
     g_ov_lbl = mk(L"STATIC", L"On screen in the match:", 0, 16, 545, 170, 22, 0);
     {
         static const wchar_t* sw[4] = {L"Ping", L"Buffer", L"Messages", L"Who we wait for"};
@@ -543,6 +544,7 @@ static void room_build(HINSTANCE inst) {
                               L"computer players. Computer players take the last ports. A PC with no port watches. "
                               L"During the match a port can go to another PC's controller (best between turns).",
                    SS_LEFT, 400, 422, 364, 98, 0);
+    th_muted(g_pt_note);
     // the network mode (host, before the match) and golf control (in the match)
     g_rm_mlbl = mk(L"STATIC", L"Mode:", 0, 462, 581, 44, 22, 0);
     g_rm_mode = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 506, 577, 124, 200, ID_ROOM_MODE);
@@ -556,7 +558,8 @@ static void room_build(HINSTANCE inst) {
     g_rm_restart = mk(L"BUTTON", L"Restart from this turn", WS_TABSTOP, 452, 576, 172, 28, ID_ROOM_RESTART);
     g_mk_dy_from = 1 << 30;
     g_mk_dy = 0;
-    g_rm_hint = mk(L"STATIC", L"", SS_LEFT, 16, 616 + LIST_DY, 748, 48, 0);  // (below the moved bottom row)
+    g_rm_hint = mk(L"STATIC", L"", SS_LEFT, 16, 616 + LIST_DY, 730, 48, 0);  // (below the moved bottom row)
+    th_muted(g_rm_hint);
     g_rm_q = mk(L"STATIC", L"", SS_LEFT, 16, 92, 748, 250, 0);
     g_rm_yes = mk(L"BUTTON", L"Yes, get them", BS_DEFPUSHBUTTON | WS_TABSTOP, 16, 570, 160, 38, ID_ROOM_YES);
     g_rm_no = mk(L"BUTTON", L"No, leave the room", WS_TABSTOP, 190, 576, 160, 28, ID_ROOM_NO);
@@ -1324,10 +1327,10 @@ static void room_paint_focus(HDC dc) {
     GetWindowRect(f, &r);
     MapWindowPoints(NULL, g_win, (POINT*)&r, 2);
     InflateRect(&r, S(3), S(3));
-    pen = CreatePen(PS_SOLID, S(3), RGB(235, 170, 0));
+    pen = CreatePen(PS_SOLID, S(2), TH_ACCENT);
     SelectObject(dc, pen);
     SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, r.left, r.top, r.right, r.bottom);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, S(10), S(10));
     DeleteObject(pen);
 }
 

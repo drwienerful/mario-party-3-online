@@ -91,14 +91,15 @@ static void status_bg(const wchar_t* text) {
     if (!PostMessageW(g_win, WM_APP_STATUS, 0, (LPARAM)copy)) free(copy);
 }
 
+static int th_box(const wchar_t* text, int yes_no);  // (theme.c: our Yes / No box)
 static int ask_yes(const wchar_t* text) {
     if (g_auto_yes) return 1;
-    return MessageBoxW(g_win, text, L"Mario Party 3 online", MB_YESNO | MB_ICONQUESTION) == IDYES;
+    return th_box(text, 1) == IDYES;
 }
 
 static void info_box(const wchar_t* text) {
     if (g_auto_yes) return;
-    MessageBoxW(g_win, text, L"Mario Party 3 online", MB_OK | MB_ICONINFORMATION);
+    th_box(text, 0);
 }
 
 static int exists(const wchar_t* p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
@@ -929,11 +930,14 @@ static void game_ended_status(int online, int phase, const wchar_t* why) {
     }
 }
 
+#include "theme.c"  // the look: colours, our buttons, our Yes / No box
+
 static HWND mk(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
     if (y >= g_mk_dy_from) y += g_mk_dy;  // (the room page: what is below the player list moves down with it)
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), g_win,
                              (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
     SendMessageW(c, WM_SETFONT, (WPARAM)g_font, 0);
+    th_control(c, cls, style);
     return c;
 }
 
@@ -981,6 +985,7 @@ static void build_ui(void) {
     SendMessageW(g_name, EM_LIMITTEXT, ROOM_NAME_MAX, 0);
     g_door[g_ndoor++] = g_name;
     g_door[g_ndoor++] = mk(L"STATIC", L"(the others see it in the room)", 0, 314, 56, 250, 22, 0);
+    th_muted(g_door[g_ndoor - 1]);
 
     g_host = mk(L"BUTTON", L"Host a game (you are player 1)", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, 16, 94,
                 300, 22, ID_HOST);
@@ -1017,6 +1022,7 @@ static void build_ui(void) {
     ShowWindow(g_update, SW_HIDE);
     g_where = mk(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS, 226, 434, 338, 22, 0);
     g_door[g_ndoor++] = g_where;
+    th_muted(g_where);
     show_where();
     room_build(GetModuleHandleW(NULL));
     room_show(0);
@@ -1067,6 +1073,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: {  // (the controls draw themselves; the page draws the focus frame around one of them)
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
+        th_paint_page(dc);
         room_paint_focus(dc);
         EndPaint(h, &ps);
         return 0;
@@ -1171,8 +1178,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
         game_ended();
         return 0;
     case WM_CTLCOLORSTATIC:
-        SetBkMode((HDC)w, TRANSPARENT);
-        return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLORBTN:
+        return th_ctlcolor(m, (HDC)w, (HWND)l);
+    case WM_DRAWITEM:
+        th_draw_button((const DRAWITEMSTRUCT*)l);
+        return TRUE;
     case WM_CLOSE:
         if (g_game && g_game_online && g_room_shown && g_rs.phase < RP_PLAYING) {  // in the room: leave it first
             if (!ask_yes(g_rs.host ? L"Close your room and the launcher?" : L"Leave the room and close the launcher?"))
@@ -1239,11 +1251,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     }
     LocalFree(argv);
 
+    th_init();
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = wndproc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
+    wc.hbrBackground = g_th_bg;
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.lpszClassName = L"mp3online_launcher";
     RegisterClassW(&wc);
@@ -1256,6 +1269,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN, CW_USEDEFAULT,
                             CW_USEDEFAULT,
                             r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    th_window(g_win);
     room_make_block();
     build_ui();
     update_start_check();

@@ -137,14 +137,13 @@ static void ov_paint_line(HWND w, const wchar_t* text, int kind) {
     PAINTSTRUCT ps;
     RECT r;
     HDC dc = BeginPaint(w, &ps);
-    HBRUSH bg = CreateSolidBrush(RGB(16, 18, 30));
+    HBRUSH bg = CreateSolidBrush(TH_HEAD);
     GetClientRect(w, &r);
     FillRect(dc, &r, bg);
     DeleteObject(bg);
     SetBkMode(dc, TRANSPARENT);
     SelectObject(dc, g_ov_font);
-    SetTextColor(dc, kind == RL_CHAT ? RGB(255, 255, 255) : kind == RL_WARN ? RGB(255, 170, 110)
-                     : kind == 9   ? RGB(255, 220, 90) : RGB(170, 190, 230));
+    SetTextColor(dc, kind == RL_CHAT ? TH_TEXT : kind == RL_WARN ? TH_WARN : kind == 9 ? TH_YOU : TH_TEXT2);
     r.left += 10;
     DrawTextW(dc, text, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     EndPaint(w, &ps);
@@ -314,7 +313,8 @@ static LRESULT CALLBACK ov_box_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_CREATE) {
         HINSTANCE hi = GetModuleHandleA(NULL);
         static const wchar_t* sw[4] = {L"Ping", L"Buffer", L"Messages", L"Who we wait for"};
-        bg = CreateSolidBrush(RGB(24, 24, 32));
+        th_dll_init();
+        bg = g_th_bg;
 #define OB_MK(cls, txt, st, x, y, cw, ch, id) \
     CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | (st), x, y, cw, ch, w, (HMENU)(INT_PTR)(id), hi, NULL)
         g_ob_title = OB_MK(L"STATIC", L"Chat: type, Enter sends. Esc or F6 closes.", SS_LEFT | SS_NOPREFIX, 14, 10, 450, 22, 0);
@@ -328,7 +328,7 @@ static LRESULT CALLBACK ov_box_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         SendMessageW(g_ob_list, LB_SETCURSEL, 0, 0);
         g_ob_note = OB_MK(L"STATIC", L"On screen:", SS_LEFTNOWORDWRAP | SS_NOPREFIX, 14, 212, 90, 22, 0);
         for (int k = 0; k < 4; k++)
-            g_ob_chk[k] = OB_MK(L"BUTTON", sw[k], WS_TABSTOP | BS_AUTOCHECKBOX, k < 2 ? 104 + k * 90 : 14 + (k - 2) * 130,
+            g_ob_chk[k] = OB_MK(L"BUTTON", sw[k], WS_TABSTOP | BS_AUTOCHECKBOX, k < 2 ? 112 + k * 92 : 14 + (k - 2) * 130,
                                 k < 2 ? 210 : 240, k < 2 ? 86 : (k == 3 ? 180 : 120), 24, OB_CHK0 + k);
         g_ob_buf = OB_MK(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 14, 280, 300, 24, 0);
         g_ob_minus = OB_MK(L"BUTTON", L"-", WS_TABSTOP | BS_PUSHBUTTON, 320, 276, 40, 28, OB_MINUS);
@@ -338,14 +338,22 @@ static LRESULT CALLBACK ov_box_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         {
             HWND all[] = {g_ob_title, g_ob_edit, g_ob_send, g_ob_list, g_ob_note, g_ob_chk[0], g_ob_chk[1], g_ob_chk[2],
                           g_ob_chk[3], g_ob_buf, g_ob_minus, g_ob_plus, g_ob_close};
-            for (size_t i = 0; i < sizeof all / sizeof *all; i++) SendMessageW(all[i], WM_SETFONT, (WPARAM)g_ov_font, 0);
+            for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+                wchar_t cls[16];
+                GetClassNameW(all[i], cls, 16);
+                th_control(all[i], cls, all[i] == g_ob_send ? BS_DEFPUSHBUTTON : (DWORD)GetWindowLongW(all[i], GWL_STYLE));
+                SendMessageW(all[i], WM_SETFONT, (WPARAM)g_ov_font, 0);
+            }
+            th_muted(g_ob_note);
+            th_muted(g_ob_buf);
         }
         return 0;
     }
-    if (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORBTN) {
-        SetTextColor((HDC)wp, RGB(235, 235, 245));
-        SetBkColor((HDC)wp, RGB(24, 24, 32));
-        return (LRESULT)bg;
+    if (m == WM_CTLCOLORSTATIC || m == WM_CTLCOLORBTN || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORLISTBOX)
+        return th_ctlcolor(m, (HDC)wp, (HWND)lp);
+    if (m == WM_DRAWITEM) {
+        th_draw_button((const DRAWITEMSTRUCT*)lp);
+        return TRUE;
     }
     if (m == WM_ERASEBKGND) {
         RECT r;

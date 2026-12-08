@@ -860,6 +860,27 @@ static volatile LONG g_rm_asking;    // player: the mods question is waiting for
 static void ov_line(int kind, const char* name, const char* text);  // (overlay.c)
 #include "msg.c"      // reliable messages + the room's chat (Lobby v2 group 1)
 
+// The launcher's look (dark slate, 2026-12-08) for our in-match windows too: its theme.c, with what it expects.
+// These windows have no top band (g_win = none), fixed pixel sizes (S(x) = x) and their own fonts.
+static HWND g_th_no_page;
+static HFONT g_th_dll_font;
+#define g_win g_th_no_page
+#define g_font g_th_dll_font
+#define g_dpi 96
+#define S(x) (x)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#include "../mp3_online/theme.c"
+#pragma clang diagnostic pop
+#undef S
+#undef g_dpi
+#undef g_font
+#undef g_win
+static void th_dll_init(void) {  // (once; any thread)
+    static volatile LONG done;
+    if (InterlockedExchange(&done, 1) == 0) th_init();
+}
+
 // A guest's game set, sent while connecting: same as the host's -> 1, different -> 2 (lines say what).
 static int set_check(const GameSet* host, const GameSet* guest, int you, int player, char* problem, size_t cap) {
     char lines[8][160];
@@ -3521,10 +3542,17 @@ static LRESULT CALLBACK pop_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         memcpy(text, g_pop_text, sizeof text);
         LeaveCriticalSection(&g_pop_lock);
         GetClientRect(w, &r);
-        FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        {
+            HBRUSH bg = CreateSolidBrush(TH_HEAD), edge = CreateSolidBrush(TH_ACCENT);
+            RECT bar = {0, 0, 4, r.bottom};
+            FillRect(dc, &r, bg);
+            FillRect(dc, &bar, edge);
+            DeleteObject(bg);
+            DeleteObject(edge);
+        }
         SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(255, 255, 255));
+        SetTextColor(dc, TH_TEXT);
         r.left += 14;
         r.top += 8;
         r.right -= 14;

@@ -42,27 +42,33 @@ static LRESULT CALLBACK ask_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_CREATE) {
         HINSTANCE hi = GetModuleHandleA(NULL);
         font = CreateFontA(-18, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
-        bg = CreateSolidBrush(RGB(24, 24, 32));
+        th_dll_init();
+        bg = g_th_bg;
         g_ask_label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 16, 14, 408, 80,
                                       w, NULL, hi, NULL);
         g_ask_b1 = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 16, 100, 196, 34, w,
                                    (HMENU)1, hi, NULL);
         g_ask_b2 = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 228, 100, 196, 34, w,
                                    (HMENU)2, hi, NULL);
+        th_control(g_ask_b1, L"BUTTON", BS_DEFPUSHBUTTON);
+        th_control(g_ask_b2, L"BUTTON", BS_PUSHBUTTON);
         SendMessageW(g_ask_label, WM_SETFONT, (WPARAM)font, 0);
         SendMessageW(g_ask_b1, WM_SETFONT, (WPARAM)font, 0);
         SendMessageW(g_ask_b2, WM_SETFONT, (WPARAM)font, 0);
         return 0;
     }
-    if (msg == WM_CTLCOLORSTATIC) {
-        SetTextColor((HDC)wp, RGB(255, 255, 255));
-        SetBkColor((HDC)wp, RGB(24, 24, 32));
-        return (LRESULT)bg;
+    if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) return th_ctlcolor(msg, (HDC)wp, (HWND)lp);
+    if (msg == WM_DRAWITEM) {
+        th_draw_button((const DRAWITEMSTRUCT*)lp);
+        return TRUE;
     }
-    if (msg == WM_ERASEBKGND) {
+    if (msg == WM_ERASEBKGND) {  // the page and a thin border
         RECT r;
+        HBRUSH line = CreateSolidBrush(TH_FIELD_LINE);
         GetClientRect(w, &r);
         FillRect((HDC)wp, &r, bg);
+        FrameRect((HDC)wp, &r, line);
+        DeleteObject(line);
         return 1;
     }
     if (msg == WM_COMMAND && (LOWORD(wp) == 1 || LOWORD(wp) == 2)) {
@@ -115,7 +121,7 @@ static DWORD WINAPI ask_thread(LPVOID arg) {
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassW(&wc);
     g_ask = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-                            L"Mario Party 3 online", WS_POPUP | WS_BORDER, 0, 0, 440, 150, NULL, NULL, wc.hInstance,
+                            L"Mario Party 3 online", WS_POPUP, 0, 0, 440, 150, NULL, NULL, wc.hInstance,
                             NULL);
     if (!g_ask) return 0;
     SetTimer(g_ask, 1, 200, NULL);
