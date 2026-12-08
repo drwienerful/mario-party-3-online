@@ -28,11 +28,17 @@ The buttons are pressed by sending the launcher windows the same messages a clic
            no difference anywhere.
   round 10 (Lobby v2 group 3): 2 minutes through the chaos relay (bad_wifi) while the host's game changes the
            buffer every 10 s (MP3NET_TEST_BUF): no difference, and both games switch on the same frames.
+  round 11 (Lobby v2 group 4): the host picks "None (new save)": Luigi gets an empty save (the same code as the
+           host's); then "Host's (kept)": Luigi gets the host's save; a 2-player match; the host's game plays on
+           online.bin (its own save file isn't changed); the games are closed: both launchers keep a replay; the
+           host's launcher keeps the match's save in the "normal save" (MP3ONLINE_TEST_NORMAL_SAVE: a file in the
+           test folder, never the real one) after backing it up; the host's replay plays back (--replay) with the
+           seed matching on every frame.
   round 4 (step 2): a match through the chaos relay (bad_wifi, then a 3 s cut): the host's checker must find no
            difference; round 5: joining and playing through the "hell" profile (27% loss)
 
 Screenshots of the launcher windows (their own windows only) go to D:\\Projects\\mp3-online-test\\room-shots.
-python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8|9|10]   (default 1 and 2)"""
+python -I np_room_test.py TOOLS_DIR LAUNCHER_EXE [--round 1|2|3|4|5|6|7|8|9|10|11]   (default 1 and 2)"""
 import ctypes, glob, json, os, random, shutil, subprocess, sys, time, struct, zlib
 from ctypes import wintypes as wt
 
@@ -55,6 +61,7 @@ ID_ROOM_ADV, ID_ROOM_CHATEDIT, ID_ROOM_SEND, ID_ROOM_BACK, ID_ROOM_KICK_GO, ID_R
 ID_ROOM_NO, ID_ROOM_CHECK, ID_ROOM_RECHECK = 47, 60, 61
 ID_ROOM_BAUTO, ID_ROOM_BMINUS, ID_ROOM_BPLUS, ID_ROOM_OV0 = 62, 63, 64, 65
 OB_EDIT, OB_SEND, OB_CHK0 = 101, 102, 104  # the game's F6 box (overlay.c)
+ID_ROOM_SAVE, ID_ROOM_REPLAY = 69, 70
 CHAOS = r'D:\Projects\mp3-netplay-refs\coop-anything\tools\chaos\chaos.py'  # (MIT; used where it is)
 HOST_PORT = 27016  # the launcher's host port (launcher.c PORT)
 RC_ALPHA = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
@@ -299,6 +306,32 @@ def buffer_frames(folder):  # [(frame, from, to)] from "frame N: buffer A -> B"
             except Exception:
                 pass
     return out
+
+
+def save_codes(folder, what):  # the save codes in a game's log lines containing `what`, in order
+    out = []
+    for l in logs(folder).splitlines():
+        if what in l and '(code ' in l:
+            out.append(l.split('(code ', 1)[1][:16])
+    return out
+
+
+def pick_save(folder, k):  # host: the Save list, as a person picks it
+    # (a person's pick and its notice come together; the test's two messages can have the room's refresh in
+    # between, which puts the list back: so again until launcher.ini has it)
+    for _ in range(10):
+        cb = ctl(folder, ID_ROOM_SAVE)
+        u32.SendMessageW(cb, 0x014E, k, 0)  # CB_SETCURSEL
+        u32.SendMessageW(launcher_win(folder), 0x0111, ID_ROOM_SAVE | (1 << 16), cb)  # CBN_SELCHANGE
+        time.sleep(0.3)
+        if 'save=%d' % k in ini_text(os.path.join(folder, 'MP3 Online', 'launcher.ini')):
+            return
+    log('  (the Save list did not take %d)' % k)
+
+
+def file_md5(path):
+    import hashlib
+    return hashlib.md5(open(path, 'rb').read()).hexdigest() if os.path.exists(path) else None
 
 
 def shot(folder, name, h=None):  # the launcher's own window (or h: another of ours) (PrintWindow), as a PNG
@@ -805,6 +838,88 @@ try:
         kill_all()
         relay.kill()
         time.sleep(3)
+    if 11 in ROUNDS:
+        log('--- round 11: save settings, a replay, keeping the save')
+        fake_normal = os.path.join(ROOT, 'fake-normal-save.bin')
+        open(fake_normal, 'wb').write(b'\x11' * 2048)  # (different from any real save: the write-back must replace it)
+        starts_before = logs(H).count('pressed Start match')
+        clear_invite()
+        start(H, ['--host', '0', '--name', NAMES[0]], {'MP3ONLINE_TEST_NORMAL_SAVE': fake_normal})
+        good, code = fresh_invite()
+        ok &= good
+        start(P2, ['--join', code, '--name', NAMES[1], '--ready'])
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 90, 'host: everyone ready (2 players)')
+        got0 = len(save_codes(P2, "got the host's save"))
+        time.sleep(2)
+        shot(P2, 'g4-0-luigi-before')
+        pick_save(H, 1)
+        ok &= wait_for(lambda: save_codes(H, 'save setting 1') and len(save_codes(P2, "got the host's save")) > got0,
+                       30, 'None: Luigi got the new save')
+        empty = save_codes(H, 'save setting 1')[-1]
+        log('  empty save code: host', empty, '| Luigi', save_codes(P2, "got the host's save")[-1])
+        ok &= save_codes(P2, "got the host's save")[-1] == empty
+        ok &= wait_for(lambda: 'Save: a new, empty save' in chat_text(P2), 10, "Luigi's chat: the save line")
+        ok &= wait_for(lambda: 'Save: None (new save)' in texts(P2), 10, "Luigi's room shows the host's save setting")
+        shot(H, 'g4-1-host-save-none')
+        shot(P2, 'g4-2-luigi-save-none')
+        time.sleep(3)
+        shot(P2, 'g4-2b-luigi-save-none-later')
+        got1 = len(save_codes(P2, "got the host's save"))
+        pick_save(H, 2)
+        ok &= wait_for(lambda: save_codes(H, 'save setting 2') and len(save_codes(P2, "got the host's save")) > got1,
+                       30, "Host's (kept): Luigi got the host's save")
+        kept = save_codes(H, 'save setting 2')[-1]
+        log('  host save code:', kept, '| Luigi', save_codes(P2, "got the host's save")[-1])
+        ok &= save_codes(P2, "got the host's save")[-1] == kept and kept != empty
+        ok &= wait_for(lambda: 'Everyone is ready' in texts(H), 30, 'host: everyone ready again')
+        ini = ini_text(os.path.join(H, 'MP3 Online', 'launcher.ini'))
+        ok &= 'save=2' in ini
+        own = os.path.join(H, 'MP3 Online', 'saves', 'marioparty3.n64.us.1.0.bin')
+        online_bin = os.path.join(H, 'MP3 Online', 'saves', 'mp3_netplay', 'online.bin')
+        own_before = file_md5(own)
+        press(H, ID_ROOM_START)
+        ok &= wait_for(lambda: logs(H).count('pressed Start match') > starts_before, 20, 'match started')
+        ok &= wait_for(lambda: 'the host plays on saves' in logs(H) and 'playing on the host' in logs(H), 30,
+                       "the host's game plays on online.bin")
+        ok &= wait_for(lambda: "Save: the host's save; the host can keep" in chat_text(P2), 20, "Luigi's chat: the save")
+        time.sleep(45)
+        log('  host own save unchanged during the match:', file_md5(own) == own_before)
+        ok &= file_md5(own) == own_before
+        diffs = logs(H).count('DIFFERENT')
+        ok &= diffs == 0
+        for d in (H, P2):  # close the games only: the launchers do what comes after a match
+            for pid in game_pids(d):
+                subprocess.run(['taskkill', '/PID', str(pid), '/F'], capture_output=True)
+        ok &= wait_for(lambda: 'The replay is kept' in texts(H) and 'The replay is kept' in texts(P2), 30,
+                       'both launchers kept a replay')
+        ok &= wait_for(lambda: 'now your normal save' in texts(H), 10, "host: the match's save kept")
+        log('  host says:', texts(H)[:400])
+        shot(H, 'g4-3-host-after-match')
+        shot(P2, 'g4-4-luigi-after-match')
+        same = file_md5(fake_normal) == file_md5(online_bin) and file_md5(own) == file_md5(online_bin)
+        baks = glob.glob(os.path.join(H, 'MP3 Online', 'save-backups', '*normal.bin'))
+        bak_ok = bool(baks) and open(baks[-1], 'rb').read() == b'\x11' * 2048
+        log('  normal save = the match save:', same, '| backup of the old one:', bak_ok)
+        ok &= same and bak_ok
+        reps = sorted(glob.glob(os.path.join(H, 'MP3 Online', 'Replays', '*.mp3replay')))
+        log('  host replays:', [os.path.basename(r) for r in reps],
+            '| Luigi:', [os.path.basename(r) for r in glob.glob(os.path.join(P2, 'MP3 Online', 'Replays', '*'))])
+        ok &= bool(reps) and 'Mario, Luigi' in reps[-1]
+        kill_all()
+        time.sleep(3)
+        if reps:
+            start(H, ['--replay', reps[-1]])
+            ok &= wait_for(lambda: 'recording ended' in logs(H), 150, 'the replay played to its end')
+            rt = [open(f, encoding='utf-8', errors='replace').read()
+                  for f in glob.glob(os.path.join(H, 'MP3 Online', 'netplay-logs', '*-replay', 'replay.txt'))]
+            log('  replay.txt:', rt[-1].replace('\n', ' / ') if rt else 'none')
+            ok &= bool(rt) and 'matched on every frame' in rt[-1] and 'format 2' in rt[-1]
+            for h in game_wins_of_class(H, 'mp3net_waiting'):
+                if u32.IsWindowVisible(h):
+                    shot(H, 'g4-5-replay-note', h)
+            shot(H, 'g4-6-launcher-replay')
+            kill_all()
+            time.sleep(3)
     for rnd, profile in ((4, 'bad_wifi'), (5, 'hell')):
         if rnd not in ROUNDS:
             continue

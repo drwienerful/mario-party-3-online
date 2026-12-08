@@ -585,3 +585,44 @@ box; a controller uses its quick messages.
   open it with `MP3NET_TEST_F6` and press its buttons by message, without taking the focus from this PC).
 - **Replays (group 4) note:** a replay plays recorded agreed packets with delay 0; when replays are built, they
   should record each frame's `NetAgreedFrom` value too.
+
+## 12. Group 4 built: save data and replays (2026-12-07; launcher + netplay 0.9.0)
+
+User: "Yes, group 4".
+
+- **Save** (feature 7). Host's room, right of the buffer: `Save: [Host's (not kept) v]`. Kept in launcher.ini
+  (`save`). Players see it after the buffer ("The host's buffer: 3.   Save: Host's (kept)"), and the chat says it
+  when the host changes it and again at Start.
+  - **Host's (not kept)** (the default): what we had, now for the host too: at Start the host's game also switches
+    to `saves\mp3_netplay\online.bin`, so no save file of anyone's changes during the match.
+  - **None (new save)**: everyone gets a blank save (nothing unlocked).
+  - **Host's (kept)**: the host's save; when the match is over, the host's launcher asks "Keep what this match
+    saved (unlocks, records, stars) in your normal game?" Yes: the normal save is copied to `save-backups` in the
+    online copy first, then the match's save replaces it (and the online copy's own save, so the next match starts
+    from it). It says so if nothing changed. Host only, as in Dolphin (the design above also offered it to
+    players; left out, players' saves are never touched).
+  - How it stays the same everywhere: a change in the room bumps a number (`g_save_gen`) and sends everyone the new
+    save; each player's hello says which one it has, and Start waits until all have the newest.
+- **Replays** (feature 11). Room: "Keep a replay of the match" (on by default, everyone, launcher.ini `replay`).
+  After a played match the recording is copied to `MP3 Online\Replays\2026-12-07 21-41 - Mario, Luigi.mp3replay`.
+  First page: **Replays** button: pick one, the online copy opens and plays it (a note shows how far along: "Replay:
+  37%"); when it ends your own controllers take over.
+  - The file ("MP3REC2") now starts with: the netplay version, the player count, the starting buffer, the save
+    everyone played on (players' own data, not from the ROM), the names and the game set (program, ROM, mod and
+    option codes). No ROM. Each frame also keeps the frame its flags were reported at (the buffer can change).
+  - Playing back: the save goes into `online.bin` (your own save is untouched); the player count is set as in the
+    match. If this copy's game set differs, a box says what differs and the replay doesn't start. Old "MP3REC1"
+    files still play.
+  - Test switch: `Mario Party 3 Online.exe --replay FILE` plays it at once.
+- **Versions:** launcher + netplay 0.9.0, note format 6 (save packets changed), room block version 5.
+- **Test** (`np_room_test.py --round 11`): the host picks None: Luigi gets the blank save (same code
+  e5a00aa9991ac8a5 on both); then Host's (kept): Luigi gets the host's save (same code); a 2-player match; the
+  host's game plays on online.bin and its own save file is unchanged; the games are closed: both launchers keep the
+  replay ("... - Mario, Luigi.mp3replay"); the host's launcher keeps the match's save in a pretend normal save
+  (`MP3ONLINE_TEST_NORMAL_SAVE`, a file in the test folder; tests without it never write the real one), after
+  backing the old one up. The host's replay played back: 1408 frames, the random seed matched on every frame.
+  Round 9 passes again (the buffer row moved).
+- **Fixed on the way:** the room's refresh kept putting the Save list back to the setting; it now changes the list
+  only when the setting changes.
+- **Not tested:** two real PCs; the refusal box for a replay from a different set-up (it would pop up on screen
+  during a test); a real person answering the keep question (tests answer Yes).

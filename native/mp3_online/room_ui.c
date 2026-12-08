@@ -23,7 +23,7 @@ enum { ID_ROOM_COPY = 40, ID_ROOM_MANUAL, ID_ROOM_START, ID_ROOM_KICK, ID_ROOM_L
        ID_ROOM_NO, ID_ROOM_ADV, ID_ROOM_CHATEDIT, ID_ROOM_SEND, ID_ROOM_QUICK, ID_ROOM_QLIST, ID_ROOM_BACK,
        ID_ROOM_KICK_GO, ID_ROOM_KICK_WHY, ID_ROOM_COPY_LOCAL, ID_ROOM_COPY_EXT, ID_ROOM_PORT, ID_ROOM_UPNP,
        ID_ROOM_CHECK, ID_ROOM_RECHECK, ID_ROOM_BAUTO, ID_ROOM_BMINUS, ID_ROOM_BPLUS, ID_ROOM_OV0, ID_ROOM_OV1,
-       ID_ROOM_OV2, ID_ROOM_OV3 };
+       ID_ROOM_OV2, ID_ROOM_OV3, ID_ROOM_SAVE, ID_ROOM_REPLAY };
 #define ROOM_TIMER 7
 #define GET_Y_LPARAM_(lp) ((int)(short)HIWORD(lp))
 #define DOOR_W 580  // the window's size: Host / Join page
@@ -56,6 +56,10 @@ static HWND g_rm_blbl, g_rm_bauto, g_rm_bminus, g_rm_bval, g_rm_bplus, g_rm_bnot
 static HWND g_ov_lbl, g_ov_chk[4];                                                            // Advanced: on screen
 static int g_buf_set;     // host: 0 = Auto, 1-20 frames (launcher.ini "buffer")
 static int g_ov_flags = 15;  // on-screen switches (launcher.ini "overlay"): bit 0 ping, 1 buffer, 2 messages, 3 lagging
+// Lobby v2 group 4: the save everyone plays on (host; launcher.ini "save" = SAVE_*) and keeping a replay (everyone;
+// launcher.ini "replay", on by default)
+static HWND g_rm_slbl, g_rm_save, g_rm_replay;  // (g_save_set, g_keep_replay: launcher.c)
+static const wchar_t* SAVE_CHOICES[3] = {L"Host's (not kept)", L"None (new save)", L"Host's (kept)"};
 enum { PANEL_CHAT, PANEL_ADV, PANEL_KICK, PANEL_QUICK, PANEL_CHECK };
 static int g_panel;          // what the middle of the page shows
 static int g_kick_seat = -1; // PANEL_KICK: who
@@ -90,6 +94,12 @@ static void room_reset(const wchar_t* player_name) {
     if (g_buf_set < 0 || g_buf_set > 20) g_buf_set = 0;
     g_ov_flags = GetPrivateProfileIntW(L"launcher", L"overlay", 15, g_ini) & 15;
     g_room->delay_set = g_buf_set;
+    g_save_set = GetPrivateProfileIntW(L"launcher", L"save", SAVE_HOST, g_ini);
+    if (g_save_set < SAVE_HOST || g_save_set > SAVE_KEEP) g_save_set = SAVE_HOST;
+    g_room->save_mode = g_save_set;
+    g_keep_replay = GetPrivateProfileIntW(L"launcher", L"replay", 1, g_ini) != 0;
+    g_match_played = 0;
+    g_match_names[0] = 0;
     g_room->overlay = (long)(0x80000000UL | (unsigned)g_ov_flags);
     swprintf(name, 64, L"Local\\mp3online-room-%lu", (unsigned long)GetCurrentProcessId());
     SetEnvironmentVariableW(L"MP3NET_ROOM", name);
@@ -429,11 +439,15 @@ static void room_build(HINSTANCE inst) {
     g_rm_recheck = mk(L"BUTTON", L"Check again", WS_TABSTOP, 16, 528, 140, 28, ID_ROOM_RECHECK);
     g_rm_cback = mk(L"BUTTON", L"Back (B)", WS_TABSTOP, 664, 528, 100, 28, ID_ROOM_BACK);
     g_rm_blbl = mk(L"STATIC", L"Buffer:", 0, 300, 277, 56, 22, 0);
-    g_rm_bauto = mk(L"BUTTON", L"Auto", BS_AUTOCHECKBOX | WS_TABSTOP, 358, 274, 64, 26, ID_ROOM_BAUTO);
-    g_rm_bminus = mk(L"BUTTON", L"-", WS_TABSTOP, 428, 272, 32, 28, ID_ROOM_BMINUS);
-    g_rm_bval = mk(L"STATIC", L"", SS_CENTER, 462, 277, 34, 22, 0);
-    g_rm_bplus = mk(L"BUTTON", L"+", WS_TABSTOP, 498, 272, 32, 28, ID_ROOM_BPLUS);
-    g_rm_bnote = mk(L"STATIC", L"", SS_LEFT, 538, 277, 226, 22, 0);
+    g_rm_bauto = mk(L"BUTTON", L"Auto", BS_AUTOCHECKBOX | WS_TABSTOP, 358, 274, 80, 26, ID_ROOM_BAUTO);
+    g_rm_bminus = mk(L"BUTTON", L"-", WS_TABSTOP, 440, 272, 30, 28, ID_ROOM_BMINUS);
+    g_rm_bval = mk(L"STATIC", L"", SS_CENTER, 470, 277, 30, 22, 0);
+    g_rm_bplus = mk(L"BUTTON", L"+", WS_TABSTOP, 500, 272, 30, 28, ID_ROOM_BPLUS);
+    g_rm_bnote = mk(L"STATIC", L"", SS_LEFT, 544, 277, 220, 22, 0);  // (in the match, in the save's place)
+    g_rm_slbl = mk(L"STATIC", L"Save:", 0, 544, 277, 40, 22, 0);
+    g_rm_save = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 586, 273, 178, 120, ID_ROOM_SAVE);
+    SendMessageW(g_rm_save, WM_SETFONT, (WPARAM)g_font_list, 0);
+    for (int k = 0; k < 3; k++) SendMessageW(g_rm_save, CB_ADDSTRING, 0, (LPARAM)SAVE_CHOICES[k]);
     g_rm_binfo = mk(L"STATIC", L"", SS_LEFT, 300, 277, 464, 22, 0);
     g_rm_status = mk(L"STATIC", L"", SS_LEFT, 16, 306, 748, 40, 0);
     SendMessageW(g_rm_status, WM_SETFONT, (WPARAM)g_font_list_b, 0);
@@ -490,6 +504,8 @@ static void room_build(HINSTANCE inst) {
     g_rm_ready = mk(L"BUTTON", L"I'm ready", BS_DEFPUSHBUTTON | WS_TABSTOP, 16, 570, 160, 38, ID_ROOM_READY);
     SendMessageW(g_rm_ready, WM_SETFONT, (WPARAM)g_font_big, 0);
     g_rm_leave = mk(L"BUTTON", L"Leave room", WS_TABSTOP, 634, 576, 130, 28, ID_ROOM_LEAVE);
+    g_rm_replay = mk(L"BUTTON", L"Keep a replay of the match", BS_AUTOCHECKBOX | WS_TABSTOP, 190, 578, 260, 26,
+                     ID_ROOM_REPLAY);
     g_rm_hint = mk(L"STATIC", L"", SS_LEFT, 16, 616, 748, 48, 0);
     g_rm_q = mk(L"STATIC", L"", SS_LEFT, 16, 92, 748, 250, 0);
     g_rm_yes = mk(L"BUTTON", L"Yes, get them", BS_DEFPUSHBUTTON | WS_TABSTOP, 16, 570, 160, 38, ID_ROOM_YES);
@@ -514,7 +530,7 @@ static HWND* room_all(size_t* n) {
                    g_adv_local, g_adv_cl, g_adv_l2, g_adv_ext, g_adv_ce, g_adv_l3, g_adv_port, g_adv_upnp,
                    g_adv_router, g_adv_manual, g_adv_note, g_rm_check, g_rm_ctable, g_rm_recheck, g_rm_cback,
                    g_rm_blbl, g_rm_bauto, g_rm_bminus, g_rm_bval, g_rm_bplus, g_rm_bnote, g_rm_binfo, g_ov_lbl,
-                   g_ov_chk[0], g_ov_chk[1], g_ov_chk[2], g_ov_chk[3]};
+                   g_ov_chk[0], g_ov_chk[1], g_ov_chk[2], g_ov_chk[3], g_rm_slbl, g_rm_save, g_rm_replay};
     *n = sizeof list / sizeof *list;
     memcpy(all, list, sizeof list);
     return all;
@@ -635,10 +651,24 @@ static void room_buffer_tick(int asking) {
     show_if(g_rm_bminus, on && host);
     show_if(g_rm_bval, on && host);
     show_if(g_rm_bplus, on && host);
-    show_if(g_rm_bnote, on && host);
+    show_if(g_rm_bnote, on && host && playing);
+    show_if(g_rm_slbl, on && host && !playing);
+    show_if(g_rm_save, on && host && !playing);
     show_if(g_rm_binfo, on && !host);
+    show_if(g_rm_replay, !asking && g_rs.phase >= RP_ROOM && g_rs.phase < RP_ENDED);
     if ((SendMessageW(g_rm_bauto, BM_GETCHECK, 0, 0) == BST_CHECKED) != (g_buf_set == 0))
         SendMessageW(g_rm_bauto, BM_SETCHECK, g_buf_set == 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+    {  // (only when the setting changed: never undo what is being picked in the list)
+        static int shown = -1;
+        if (shown != g_save_set || SendMessageW(g_rm_save, CB_GETCURSEL, 0, 0) < 0) {
+            SendMessageW(g_rm_save, CB_SETCURSEL, g_save_set, 0);
+            shown = g_save_set;
+        }
+    }
+    if ((SendMessageW(g_rm_replay, BM_GETCHECK, 0, 0) == BST_CHECKED) != g_keep_replay)
+        SendMessageW(g_rm_replay, BM_SETCHECK, g_keep_replay ? BST_CHECKED : BST_UNCHECKED, 0);
+    swprintf(t, 160, L"Auto (%u)", g_rs.delay_suggest ? g_rs.delay_suggest : 2);
+    set_text_if(g_rm_bauto, t);
     swprintf(t, 16, L"%u", g_buf_set ? (unsigned)g_buf_set : playing && g_rs.delay_now ? g_rs.delay_now
                                                                                          : g_rs.delay_suggest);
     set_text_if(g_rm_bval, g_rs.delay_suggest || g_buf_set || g_rs.delay_now ? t : L"-");
@@ -650,9 +680,11 @@ static void room_buffer_tick(int asking) {
     if (playing && g_rs.delay_now)
         swprintf(t, 160, L"Buffer: %u (the host can change it), ping %u ms", g_rs.delay_now, g_rs.ping_now);
     else if (g_rs.delay_host)
-        swprintf(t, 160, L"The host's buffer: %u", g_rs.delay_host);
+        swprintf(t, 160, L"The host's buffer: %u.   Save: %ls", g_rs.delay_host,
+                 SAVE_CHOICES[g_rs.save_host <= SAVE_KEEP ? g_rs.save_host : 0]);
     else
-        swprintf(t, 160, L"The host's buffer: Auto (%u now)", g_rs.delay_suggest ? g_rs.delay_suggest : 2);
+        swprintf(t, 160, L"The host's buffer: Auto (%u now).   Save: %ls", g_rs.delay_suggest ? g_rs.delay_suggest : 2,
+                 SAVE_CHOICES[g_rs.save_host <= SAVE_KEEP ? g_rs.save_host : 0]);
     set_text_if(g_rm_binfo, t);
 }
 
@@ -675,6 +707,14 @@ static void room_tick(void) {
         EnumWindows(game_win_cb, (LPARAM)GetProcessId(g_game));
     }
     if (playing && !was_playing && g_panel != PANEL_CHAT) room_panel(PANEL_CHAT);
+    if (playing && !was_playing) {  // who plays (the replay's file name), and that a match was played
+        int n = 0;
+        g_match_played = 1;
+        g_match_names[0] = 0;
+        for (int s = 0; s < ROOM_SEATS; s++)
+            if (g_rs.p[s].here && g_rs.p[s].name[0] && n < 120)
+                n += swprintf(g_match_names + n, 160 - n, L"%ls%ls", n ? L", " : L"", g_rs.p[s].name);
+    }
     was_playing = playing;
     // tests: --start answers by itself
     if (g_auto_start && g_auto_room && host && g_rs.can_start && !g_room->cmd_start) {
@@ -920,6 +960,20 @@ static int room_command(int id, int code) {
         room_read();
         return 1;
     }
+    case ID_ROOM_SAVE: {
+        wchar_t b[16];
+        int k = (int)SendMessageW(g_rm_save, CB_GETCURSEL, 0, 0);
+        if (code != CBN_SELCHANGE || k < SAVE_HOST || k > SAVE_KEEP) return 1;
+        g_save_set = k;
+        InterlockedExchange(&g_room->save_mode, g_save_set);
+        swprintf(b, 16, L"%d", g_save_set);
+        WritePrivateProfileStringW(L"launcher", L"save", b, g_ini);
+        return 1;
+    }
+    case ID_ROOM_REPLAY:
+        g_keep_replay = SendMessageW(g_rm_replay, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        WritePrivateProfileStringW(L"launcher", L"replay", g_keep_replay ? L"1" : L"0", g_ini);
+        return 1;
     case ID_ROOM_START:
         if (g_rs.can_start) InterlockedExchange(&g_room->cmd_start, 1);
         return 1;

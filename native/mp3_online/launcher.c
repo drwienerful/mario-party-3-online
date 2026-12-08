@@ -50,10 +50,10 @@
 #define WM_APP_STATUS (WM_APP + 3)
 
 enum { ID_HOST = 10, ID_JOIN, ID_PLAYERS, ID_CODE, ID_PLAYER, ID_START, ID_SETTINGS, ID_RECOPY, ID_LOGS, ID_PASTE, ID_UPDATE,
-       ID_NAME };
+       ID_NAME, ID_REPLAYS };
 
 static wchar_t g_self_dir[MAX_PATH], g_online[MAX_PATH], g_ini[MAX_PATH], g_game_dir[MAX_PATH];
-static HWND g_win, g_host, g_join, g_code, g_player, g_start, g_settings, g_recopy, g_status;
+static HWND g_win, g_host, g_join, g_code, g_player, g_start, g_settings, g_recopy, g_status, g_replays;
 static HWND g_lbl_code, g_lbl_player, g_where, g_paste, g_name, g_title;
 static HFONT g_font, g_font_big;
 static int g_dpi = 96;
@@ -398,11 +398,19 @@ static DWORD WINAPI wait_thread(void* h) {
 
 static const wchar_t* NET_VARS[] = {L"MP3NET_HOST", L"MP3NET_SEATS", L"MP3NET_CODES", L"MP3NET_JOIN", L"MP3NET_SEAT",
                                     L"MP3NET_LOCAL_PORT", L"MP3NET_KEY", L"MP3NET_LOG", L"MP3NET_NOISE",
-                                    L"MP3NET_RECORD", L"MP3NET_SNAPS", L"MP3NET_ROOM", L"MP3NET_NAME"};
+                                    L"MP3NET_RECORD", L"MP3NET_SNAPS", L"MP3NET_ROOM", L"MP3NET_NAME",
+                                    L"MP3NET_REPLAY"};
 static void room_reset(const wchar_t* player_name);  // (room_ui.c)
 static int room_port(void);                         // (room_ui.c: Advanced's network port and router setting)
 static int room_upnp(void);
 static wchar_t g_player_name[ROOM_NAME_MAX + 1];
+// Lobby v2 group 4: the match just played (its logs folder has inputs.rec), and a replay to play
+static wchar_t g_match_logdir[MAX_PATH], g_match_names[160];
+static int g_match_played, g_match_host;
+static wchar_t g_replay_file[MAX_PATH];  // set: launch() plays this replay (no room)
+static int g_game_replay;                // the game open now plays a replay
+static int g_save_set;                   // host: the save setting (SAVE_*; launcher.ini "save")
+static int g_keep_replay = 1;            // keep a replay of each match (launcher.ini "replay")
 
 static void setenv_int(const wchar_t* k, int v) {
     wchar_t b[16];
@@ -453,6 +461,8 @@ static int launch(int online, int host, const wchar_t* code, int player) {
         else swprintf(logdir, MAX_PATH, L"%ls\\netplay-logs\\%ls-join", g_online, stamp);
         CreateDirectoryW(logdir, NULL);
         SetEnvironmentVariableW(L"MP3NET_LOG", logdir);
+        wcscpy(g_match_logdir, logdir);
+        g_match_host = host;
         swprintf(p, MAX_PATH, L"%ls\\netplay-files\\noise.txt", g_online);
         SetEnvironmentVariableW(L"MP3NET_NOISE", p);
         path(p, logdir, L"inputs.rec");
@@ -481,8 +491,23 @@ static int launch(int online, int host, const wchar_t* code, int player) {
             setenv_int(L"MP3NET_LOCAL_PORT", PORT + 10 + player);
         }
     }
+    g_game_replay = !online && g_replay_file[0];
+    if (g_game_replay) {  // a replay: the game plays the recording (its own logs folder, for replay.txt)
+        GetLocalTime(&t);
+        swprintf(stamp, 64, L"%04u-%02u-%02u_%02u-%02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
+                 t.wSecond);
+        path(p, g_online, L"netplay-logs");
+        CreateDirectoryW(p, NULL);
+        swprintf(logdir, MAX_PATH, L"%ls\\netplay-logs\\%ls-replay", g_online, stamp);
+        CreateDirectoryW(logdir, NULL);
+        SetEnvironmentVariableW(L"MP3NET_LOG", logdir);
+        swprintf(p, MAX_PATH, L"%ls\\netplay-files\\noise.txt", g_online);
+        SetEnvironmentVariableW(L"MP3NET_NOISE", p);
+        SetEnvironmentVariableW(L"MP3NET_REPLAY", g_replay_file);
+    }
     path(exe, g_online, L"MarioParty3Recompiled.exe");
-    if (!GetEnvironmentVariableW(L"MP3_EXTRA", extra, 512)) wcscpy(extra, online ? L"--boot" : L"");
+    if (!GetEnvironmentVariableW(L"MP3_EXTRA", extra, 512))
+        wcscpy(extra, online || g_game_replay ? L"--boot" : L"");
     swprintf(cmd, 2048, L"\"%ls\" %ls", exe, extra);
     memset(&si, 0, sizeof si);
     si.cb = sizeof si;
@@ -511,6 +536,7 @@ static void set_buttons(void) {
     int idle = !g_game && !g_busy, host = is_host();
     EnableWindow(g_start, idle);
     EnableWindow(g_settings, idle);
+    EnableWindow(g_replays, idle);
     EnableWindow(g_recopy, idle && copy_made());
     EnableWindow(g_update, idle);
     EnableWindow(g_host, idle);
@@ -661,6 +687,89 @@ static DWORD WINAPI unforward_thread(void* arg) {
 }
 
 static DWORD g_game_exit;  // the game's exit code (0 = closed itself or normally; else a crash)
+
+static int copy_file(const wchar_t* from, const wchar_t* to) {
+    return CopyFileW(from, to, FALSE) != 0;
+}
+static int same_file(const wchar_t* a, const wchar_t* b) {  // 1 = both there and the same bytes
+    char x[4096], y[4096];
+    size_t n, m;
+    int same = 1;
+    FILE* f = _wfopen(a, L"rb");
+    FILE* g = _wfopen(b, L"rb");
+    if (!f || !g) same = 0;
+    while (same) {
+        n = fread(x, 1, sizeof x, f);
+        m = fread(y, 1, sizeof y, g);
+        if (n != m || memcmp(x, y, n)) same = 0;
+        if (!n) break;
+    }
+    if (f) fclose(f);
+    if (g) fclose(g);
+    return same;
+}
+
+// Lobby v2 group 4, after a played online match: the replay into the Replays folder; the host with "Host's (kept)"
+// is asked whether to keep what the match saved. Adds a sentence to `say` (the page's status).
+static void after_match(wchar_t* say, size_t say_n) {
+    wchar_t from[MAX_PATH], to[MAX_PATH], dir[MAX_PATH], nm[160], stamp[64];
+    SYSTEMTIME t;
+    size_t k = 0;
+    GetLocalTime(&t);
+    swprintf(stamp, 64, L"%04u-%02u-%02u %02u-%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+    say[0] = 0;
+    path(from, g_match_logdir, L"inputs.rec");
+    if (g_keep_replay && exists(from)) {
+        for (const wchar_t* c = g_match_names; *c && k < 100; c++)  // (no characters a file name can't have)
+            nm[k++] = wcschr(L"\\/:*?\"<>|", *c) ? L'_' : *c;
+        nm[k] = 0;
+        path(dir, g_online, L"Replays");
+        CreateDirectoryW(dir, NULL);
+        swprintf(to, MAX_PATH, L"%ls\\%ls%ls%ls.mp3replay", dir, stamp, nm[0] ? L" - " : L"", nm);
+        if (copy_file(from, to))
+            swprintf(say, say_n, L"The replay is kept: Replays (on the first page) plays it.");
+    }
+    if (g_match_host && g_save_set == SAVE_KEEP) {
+        wchar_t normal[MAX_PATH], data[MAX_PATH], bak[MAX_PATH], own[MAX_PATH], line[400];
+        int test = GetEnvironmentVariableW(L"MP3ONLINE_TEST_NORMAL_SAVE", normal, MAX_PATH) != 0;
+        swprintf(from, MAX_PATH, L"%ls\\saves\\mp3_netplay\\online.bin", g_online);
+        swprintf(own, MAX_PATH, L"%ls\\saves\\marioparty3.n64.us.1.0.bin", g_online);
+        if (!test) {
+            data_dir_of(g_game_dir, data);
+            swprintf(normal, MAX_PATH, L"%ls\\saves\\marioparty3.n64.us.1.0.bin", data);
+        }
+        line[0] = 0;
+        if (!exists(from)) {
+            swprintf(line, 400, L"This match's save wasn't found, so nothing was kept.");
+        } else if (same_file(from, normal)) {
+            swprintf(line, 400, L"The match didn't change the save: nothing to keep.");
+        } else if (!test && g_auto_yes) {  // (tests without the override never touch the real save)
+            swprintf(line, 400, L"(Test: the normal save was left alone.)");
+        } else if (ask_yes(L"Keep what this match saved (unlocks, records, stars) in your normal game?\n\n"
+                           L"Your normal save is backed up first (in the online copy's \"save-backups\" folder). "
+                           L"If your normal game is open, close it first.")) {
+            path(dir, g_online, L"save-backups");
+            CreateDirectoryW(dir, NULL);
+            swprintf(bak, MAX_PATH, L"%ls\\%ls normal.bin", dir, stamp);
+            if (exists(normal) && !copy_file(normal, bak)) {
+                swprintf(line, 400, L"Couldn't back up your normal save, so it was left alone.");
+            } else if (copy_file(from, normal)) {
+                copy_file(from, own);  // the online copy's own save too (the next match starts from it)
+                swprintf(line, 400, L"This match's save is now your normal save (the old one is in save-backups).");
+            } else {
+                swprintf(line, 400, L"Couldn't write your normal save (is the game open?). It was left alone.");
+            }
+        } else {
+            swprintf(line, 400, L"This match's save was not kept.");
+        }
+        if (line[0]) {
+            size_t n = wcslen(say);
+            swprintf(say + n, say_n - n, L"%ls%ls", n ? L" " : L"", line);
+        }
+    }
+}
+
+static void game_ended_status(int online, int phase, const wchar_t* why);
 static void game_ended(void) {
     int online = g_game_online, phase = -1;
     wchar_t why[400] = L"";
@@ -693,6 +802,31 @@ static void game_ended(void) {
         return;
     }
     if (online) room_show(0);
+    {
+        static wchar_t more[800];
+        more[0] = 0;
+        if (online && g_match_played) after_match(more, 800);
+        g_match_played = 0;
+        if (more[0]) {  // (said after the sentence below)
+            wchar_t* keep = _wcsdup(more);
+            game_ended_status(online, phase, why);
+            status(L"%ls\n%ls", g_status_text, keep);
+            free(keep);
+            set_buttons();
+            return;
+        }
+    }
+    game_ended_status(online, phase, why);
+    set_buttons();
+}
+
+// game_ended's sentence for the page
+static void game_ended_status(int online, int phase, const wchar_t* why) {
+    if (g_game_replay) {
+        g_game_replay = 0;
+        status(L"The replay closed.");
+        return;
+    }
     if (online && phase == RP_ENDED && why[0]) {
         status(L"%ls", why);
     } else if (online && phase >= 0 && phase < RP_PLAYING && g_game_exit != 0) {
@@ -714,7 +848,6 @@ static void game_ended(void) {
     } else {
         status(L"Game settings closed. Click Start to play online.");
     }
-    set_buttons();
 }
 
 static HWND mk(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
@@ -791,6 +924,8 @@ static void build_ui(void) {
     g_settings = mk(L"BUTTON", L"Game settings", WS_TABSTOP, 180, 246, 120, 28, ID_SETTINGS);
     g_door[g_ndoor++] = g_settings;
     g_door[g_ndoor++] = mk(L"BUTTON", L"Open logs folder", WS_TABSTOP, 310, 246, 130, 28, ID_LOGS);
+    g_replays = mk(L"BUTTON", L"Replays", WS_TABSTOP, 450, 246, 114, 28, ID_REPLAYS);
+    g_door[g_ndoor++] = g_replays;
     g_recopy = mk(L"BUTTON", L"Copy my normal game again", WS_TABSTOP, 16, 430, 200, 26, ID_RECOPY);
     g_door[g_ndoor++] = g_recopy;
 
@@ -812,6 +947,25 @@ static void build_ui(void) {
         status(L"Type your name, pick Host or Join, and click the big button. The first time makes the online copy "
                L"of your game (a separate copy in the folder below; your normal game and save are never changed).");
     set_buttons();
+}
+
+// Replays: pick a file in the Replays folder. 1 = g_replay_file has it.
+static int pick_replay(void) {
+    wchar_t dir[MAX_PATH];
+    OPENFILENAMEW of;
+    path(dir, g_online, L"Replays");
+    CreateDirectoryW(dir, NULL);
+    g_replay_file[0] = 0;
+    memset(&of, 0, sizeof of);
+    of.lStructSize = sizeof of;
+    of.hwndOwner = g_win;
+    of.lpstrFilter = L"Mario Party 3 Online replays\0*.mp3replay;*.rec\0";
+    of.lpstrFile = g_replay_file;
+    of.nMaxFile = MAX_PATH;
+    of.lpstrInitialDir = dir;
+    of.lpstrTitle = L"Play a replay";
+    of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameW(&of) != 0;
 }
 
 static void open_logs(void) {
@@ -893,6 +1047,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         case ID_LOGS:
             open_logs();
+            return 0;
+        case ID_REPLAYS:
+            if (g_game || g_busy) return 0;
+            if (HIWORD(w) != 1 && !pick_replay()) return 0;  // (1: --replay FILE, already set)
+            status(L"Playing the replay ...");
+            if (!launch(0, 0, L"", 0)) g_replay_file[0] = 0;
+            else status(L"Playing the replay. It goes on with your own controllers when it ends; close the game to "
+                        L"stop.");
+            g_replay_file[0] = 0;
+            set_buttons();
             return 0;
         }
         break;
@@ -987,6 +1151,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
         } else if (i + 1 < argc && !wcscmp(argv[i], L"--join")) {
             WritePrivateProfileStringW(L"launcher", L"mode", L"join", g_ini);
             WritePrivateProfileStringW(L"launcher", L"invite", argv[++i], g_ini);
+        } else if (i + 1 < argc && !wcscmp(argv[i], L"--replay")) {  // play this replay at once
+            GetFullPathNameW(argv[++i], MAX_PATH, g_replay_file, NULL);
         } else if (i + 1 < argc && !wcscmp(argv[i], L"--player")) {
             WritePrivateProfileStringW(L"launcher", L"player", argv[++i], g_ini);
         }
@@ -1016,7 +1182,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show) {
     SetTimer(g_win, PAD_TIMER, 30, NULL);  // controllers (pad.c) and the focus frame
     ShowWindow(g_win, g_auto_start ? SW_SHOWNOACTIVATE : show);
     UpdateWindow(g_win);
-    if (g_auto_start) PostMessageW(g_win, WM_COMMAND, MAKEWPARAM(ID_START, BN_CLICKED), 0);
+    if (g_replay_file[0]) PostMessageW(g_win, WM_COMMAND, MAKEWPARAM(ID_REPLAYS, 1), 0);
+    else if (g_auto_start) PostMessageW(g_win, WM_COMMAND, MAKEWPARAM(ID_START, BN_CLICKED), 0);
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (IsDialogMessageW(g_win, &msg)) continue;
         TranslateMessage(&msg);

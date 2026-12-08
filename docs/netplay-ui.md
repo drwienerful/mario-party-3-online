@@ -364,4 +364,5 @@ old corner note.
 
 The room and match UI grew in the Lobby v2 milestone: chat, kick reasons and room info (group 1, section 9); the game
 check table (group 2, section 10); the buffer setting, live buffer changes and the in-match overlay with the F6 box
-(group 3, section 11, 0.8.0). Read those sections for the current screens.
+(group 3, section 11, 0.8.0); the Save setting, Keep a replay and the Replays button (group 4, section 12, 0.9.0).
+Read those sections for the current screens.

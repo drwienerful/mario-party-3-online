@@ -41,6 +41,10 @@
 //                   instead of this PC's (pair mode and the fake pad are off) and checks the random seed; the seed is
 //                   set from the recording at frame 0 and the first frame it differs is written to replay.txt in
 //                   MP3NET_LOG. When the recording ends, the game goes on with this PC's controllers.
+//                   Lobby v2 group 4: a recording ("MP3REC2") starts with a RecHead: the save the match was played
+//                   on, the players' count and names, and the game set. Playing it back puts that save in
+//                   saves\mp3_netplay\online.bin (this PC's own save is untouched) and refuses (a message box)
+//                   when this copy's game set differs. Old "MP3REC1" files still play.
 //
 // Controllers: the mod passes this PC's readings of its 4 controller ports (a1) and gets back the agreed readings
 // (a2). Pair mode: seat N's controller 1 is player N's port on every copy; ports with no seat have no controller.
@@ -134,11 +138,20 @@ static int g_fake_pad;
 static int g_dumped;
 static uint32_t g_mismatches;
 
-// ---- Record / replay: "MP3REC1\0", then one RecFrame per game frame ----
+// ---- Record / replay: "MP3REC2\0" + RecHead (below, after the save code), then one RecFrame per game frame ----
+// ("MP3REC1\0" files: no head and no `from`; they still play.)
 typedef struct {
     uint32_t frame, rnd_seed, flags;
     uint32_t pads[PAD_WORDS];
+} RecFrame1;
+typedef struct {
+    uint32_t frame, rnd_seed, flags;
+    uint32_t from;  // NetAgreedFrom for that frame (the buffer can change in a match)
+    uint32_t pads[PAD_WORDS];
 } RecFrame;
+static char g_rec_path[MAX_PATH];  // MP3NET_RECORD: opened once the network is set up (the head needs it)
+static void rec_open(void);
+static void replay_open(const char* file);
 static FILE* g_rec_out;
 static RecFrame* g_play;
 static uint32_t g_play_n;
@@ -366,29 +379,13 @@ static void setup(void) {
     if (GetEnvironmentVariableA("MP3NET_DELAY", buf, sizeof buf)) g_delay = (uint32_t)atoi(buf);
     if (g_delay > 30) g_delay = 30;
     if (GetEnvironmentVariableA("MP3NET_LOOSE", buf, sizeof buf)) g_loose = atoi(buf) != 0;
-    if (GetEnvironmentVariableA("MP3NET_RECORD", buf, sizeof buf)) {
-        g_rec_out = fopen(buf, "wb");
-        if (g_rec_out) fwrite("MP3REC1\0", 1, 8, g_rec_out);
-    }
+    if (GetEnvironmentVariableA("MP3NET_RECORD", buf, sizeof buf)) snprintf(g_rec_path, sizeof g_rec_path, "%s", buf);
     if (GetEnvironmentVariableA("MP3NET_REPLAY", buf, sizeof buf)) {
-        FILE* f = fopen(buf, "rb");
-        char magic[8];
         snprintf(path, sizeof path, "%s\\replay.txt", g_dir);
         g_play_report = fopen(path, "w");
-        if (f && fread(magic, 1, 8, f) == 8 && memcmp(magic, "MP3REC1\0", 8) == 0) {
-            fseek(f, 0, SEEK_END);
-            long len = ftell(f) - 8;
-            fseek(f, 8, SEEK_SET);
-            g_play_n = (uint32_t)(len / (long)sizeof(RecFrame));
-            g_play = (RecFrame*)malloc(g_play_n * sizeof(RecFrame) + 1);
-            if (g_play) g_play_n = (uint32_t)fread(g_play, sizeof(RecFrame), g_play_n, f);
-        }
-        if (f) fclose(f);
-        if (g_play_report) {
-            fprintf(g_play_report, "replay %s: %u frames\n", buf, g_play ? g_play_n : 0);
-            fflush(g_play_report);
-        }
+        replay_open(buf);
         g_fake_pad = 0;  // the recording's controllers, nothing else
+        g_rec_path[0] = 0;
     }
     if (!g_play && (GetEnvironmentVariableA("MP3NET_HOST", buf, sizeof buf) ||
                     GetEnvironmentVariableA("MP3NET_JOIN", buf, sizeof buf))) {
@@ -409,6 +406,7 @@ static void setup(void) {
             g_shared ? "shared memory ok" : "NO shared memory", g_noise_n, g_delay,
             g_loose && g_delay ? ", loose" : "");
     }
+    rec_open();  // MP3NET_RECORD (after the network: the head has the players, the save and the game set)
     g_t0 = GetTickCount();
 }
 
@@ -717,6 +715,17 @@ static int set_read(const char* pkt, int n, GameSet* out) {  // a PK_SET's body 
 static uint32_t g_save_ev[32][2], g_save_ev_n, g_save_ev_said;  // the game's save code, as it runs (NetSaveEvent)
 static uint8_t g_save_buf[SAVE_SIZE];
 static int g_have_host_save;  // guest: online.bin holds the host's save
+// Lobby v2 group 4: which save (SAVE_*, room_shared.h). The host sends all zeros for SAVE_NONE. When the host picks
+// another mode in the room, g_save_gen goes up: players get the new save (PK_SAVE count = gen, their HELLO says the
+// gen they have in `dump`), and Start waits until everyone has it. At Start the host plays on online.bin too, so its
+// own save file is never changed during the match (SAVE_KEEP: the launcher offers to keep it afterwards).
+static int g_save_mode = -1;            // host: as last read from the room (-1 = not yet)
+static uint32_t g_save_gen;             // host: the save now; player: the one in online.bin
+static const char* save_words(int m) {
+    return m == SAVE_NONE ? "a new, empty save (nothing unlocked)"
+         : m == SAVE_KEEP ? "the host's save; the host can keep what this match saves"
+                          : "the host's save; nothing from this match is kept";
+}
 static int g_save_switch;     // guest: the mod should switch to it (NetSaveSwitch)
 static void save_load_own(void) {
     wchar_t path[MAX_PATH];
@@ -758,6 +767,120 @@ static void save_code(const uint8_t* data, char hx[17]) {
     }
     hex8(c, hx);
 }
+// ---- The recording's head (Lobby v2 group 4) ----
+#pragma pack(push, 1)
+typedef struct {
+    char ver[16];            // NETPLAY_VERSION that made it
+    uint32_t seats;          // players (the controller count every PC used); 0 = not a network match
+    uint32_t delay0;         // the buffer at the start
+    uint32_t has_save;       // 1 = save[] is the save everyone played on
+    uint32_t save_mode;      // SAVE_* (room matches)
+    char names[4][48];       // the players' names (UTF-8; "" = unknown)
+    uint8_t save[SAVE_SIZE];
+    GameSet set;             // the game set it was played with
+} RecHead;
+#pragma pack(pop)
+static uint32_t g_play_seats;   // replay: the recording's player count (0 = leave the game's count alone)
+static DWORD g_play_end_t;      // replay: when the recording ended (the note goes away after a while)
+
+static void rec_open(void) {
+    RecHead h;
+    if (!g_rec_path[0] || g_rec_out) return;
+    g_rec_out = fopen(g_rec_path, "wb");
+    if (!g_rec_out) {
+        say("record: can't write %s\n", g_rec_path);
+        return;
+    }
+    memset(&h, 0, sizeof h);
+    snprintf(h.ver, sizeof h.ver, "%s", NETPLAY_VERSION);
+    h.seats = g_net ? (uint32_t)g_seats : 0;
+    h.delay0 = g_delay;
+    h.has_save = g_net ? 1u : 0u;  // network: everyone played on g_save_buf (the host's, or all zeros)
+    h.save_mode = (uint32_t)(g_save_mode < 0 ? SAVE_HOST : g_save_mode);
+    if (h.has_save) memcpy(h.save, g_save_buf, SAVE_SIZE);
+    if (g_room)
+        for (int i = 0; i < 4 && i < ROOM_SEATS; i++)
+            WideCharToMultiByte(CP_UTF8, 0, g_room->p[i].name, -1, h.names[i], sizeof h.names[i] - 1, NULL, NULL);
+    if (!g_set_ready) gs_build();
+    h.set = g_set;
+    fwrite("MP3REC2\0", 1, 8, g_rec_out);
+    fwrite(&h, sizeof h, 1, g_rec_out);
+    fflush(g_rec_out);
+    say("record: %s (%u players, buffer %u, save %s)\n", g_rec_path, h.seats, h.delay0, h.has_save ? "kept in it" : "none");
+}
+
+// Plays FILE back: reads it, checks this copy's game set against the recording's, puts its save in place.
+static void replay_open(const char* file) {
+    FILE* f = fopen(file, "rb");
+    char magic[8];
+    long len;
+    int v2 = 0;
+    RecHead h;
+    memset(&h, 0, sizeof h);
+    if (!f || fread(magic, 1, 8, f) != 8 || (memcmp(magic, "MP3REC1\0", 8) && memcmp(magic, "MP3REC2\0", 8))) {
+        if (f) fclose(f);
+        if (g_play_report) fprintf(g_play_report, "replay %s: not a recording\n", file);
+        MessageBoxA(NULL, "This file isn't a Mario Party 3 Online replay, or it can't be read.", "Replay",
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        return;
+    }
+    v2 = magic[6] == '2';
+    if (v2 && fread(&h, sizeof h, 1, f) != 1) v2 = -1;
+    fseek(f, 0, SEEK_END);
+    len = ftell(f) - 8 - (v2 ? (long)sizeof h : 0);
+    fseek(f, 8 + (v2 ? (long)sizeof h : 0), SEEK_SET);
+    if (v2 == 1) {
+        char lines[4][160], msg[900];
+        int nd;
+        gs_build();
+        nd = gs_diff(&h.set, &g_set, 1, 0, lines, 4);
+        if (nd) {
+            int n = snprintf(msg, sizeof msg,
+                             "This replay was recorded with a different game set-up, so it would not play the same:\n\n");
+            for (int i = 0; i < nd && i < 4; i++) n += snprintf(msg + n, sizeof msg - n, "  %s\n", lines[i]);
+            snprintf(msg + n, sizeof msg - n, "\n(Recorded with Mario Party 3 Online %.15s.)", h.ver);
+            if (g_play_report) {
+                fprintf(g_play_report, "replay %s: REFUSED, the game set differs:\n%s\n", file, msg);
+                fclose(g_play_report);
+                g_play_report = NULL;
+            }
+            fclose(f);
+            MessageBoxA(NULL, msg, "Replay", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+            TerminateProcess(GetCurrentProcess(), 0);
+        }
+        g_play_seats = h.seats;
+        if (h.seats >= 2 && h.seats <= MAX_SEATS) g_seats = (int)h.seats;
+        if (h.has_save && save_write_online(h.save)) g_save_switch = 1;  // the mod switches to it (NetSaveSwitch)
+    }
+    if (v2 >= 0) {
+        uint32_t want = (uint32_t)(len / (long)(v2 ? sizeof(RecFrame) : sizeof(RecFrame1)));
+        g_play = (RecFrame*)malloc(want * sizeof(RecFrame) + 1);
+        if (g_play && v2) {
+            g_play_n = (uint32_t)fread(g_play, sizeof(RecFrame), want, f);
+        } else if (g_play) {
+            RecFrame1 o;
+            for (g_play_n = 0; g_play_n < want && fread(&o, sizeof o, 1, f) == 1; g_play_n++) {
+                RecFrame* p = &g_play[g_play_n];
+                p->frame = o.frame, p->rnd_seed = o.rnd_seed, p->flags = o.flags, p->from = o.frame;
+                memcpy(p->pads, o.pads, sizeof p->pads);
+            }
+        }
+    }
+    fclose(f);
+    if (g_play && !g_play_n) {
+        free(g_play);
+        g_play = NULL;
+    }
+    if (g_play_report) {
+        fprintf(g_play_report, "replay %s: %u frames (format %d", file, g_play ? g_play_n : 0, v2 ? 2 : 1);
+        if (v2 == 1)
+            fprintf(g_play_report, "; made by %.15s, %u players, buffer %u, save %s; %s / %s / %s / %s", h.ver, h.seats,
+                    h.delay0, h.has_save ? "in it" : "none", h.names[0], h.names[1], h.names[2], h.names[3]);
+        fprintf(g_play_report, ")\n");
+        fflush(g_play_report);
+    }
+}
+
 // The mod asks once, right after the first frame's connecting: 1 = switch to the host's save now.
 EXPORT void NetSaveSwitch(uint8_t* rdram, recomp_context* ctx) {
     char buf[8];
@@ -896,6 +1019,12 @@ static void net_handshake(void) {
                     memcpy(&g_rm_wire, pkt + sizeof h, sizeof g_rm_wire);
                     for (int i = 0; i < ROOM_SEATS; i++) g_rm_wire.p[i].name[sizeof g_rm_wire.p[i].name - 1] = 0;
                     g_rm_have_wire = 1;
+                    if (g_rm_wire.save_gen != (uint8_t)g_save_gen && g_have_host_save) {  // the host has another save
+                        say("network: the host picked another save: getting it\n");
+                        g_have_host_save = 0;
+                        g_save_switch = 0;
+                        save_parts = 0;
+                    }
                 } else if (h.first >= 1 && h.first <= 3 && g_room) {
                     if (h.first == 1 && n > (int)sizeof h + 1) {  // with the host's reason
                         char why[100], t[200];
@@ -946,6 +1075,7 @@ static void net_handshake(void) {
                     for (uint32_t part = 0; part < 2; part++) {  // and our save, in two 1 KB halves (small packets)
                         head_init(&r, PK_SAVE, (uint32_t)s);
                         r.first = part;
+                        r.count = g_save_gen;
                         net_send(s, &r, g_save_buf + part * (SAVE_SIZE / 2), SAVE_SIZE / 2);
                     }
                 }
@@ -1076,6 +1206,12 @@ static void net_handshake(void) {
                 continue;
             }
             if (g_net == 2 && h.type == PK_SAVE && h.seat == (uint32_t)g_seat) {
+                if (h.count != g_save_gen && h.first < 2) {  // another save (the host picked another mode)
+                    g_save_gen = h.count;
+                    g_have_host_save = 0;
+                    g_save_switch = 0;
+                    save_parts = 0;
+                }
                 if (!g_have_host_save && h.first < 2 && n >= (int)(sizeof(NetHead) + SAVE_SIZE / 2)) {
                     char hx[17];
                     memcpy(g_save_buf + h.first * (SAVE_SIZE / 2), pkt + sizeof(NetHead), SAVE_SIZE / 2);
@@ -1124,7 +1260,7 @@ static void net_handshake(void) {
                     if (g_rm_ready[s] != (b.ready != 0)) say("network: player %d %s\n", s + 1, b.ready ? "is ready" : "is not ready");
                     g_rm_ready[s] = b.ready != 0;
                 }
-                save_ok[s] = h.waiting & 1;  // HELLO.waiting bit 0: it has our save
+                save_ok[s] = (h.waiting & 1) && h.dump == g_save_gen + 1;  // HELLO: it has our save (that gen)
                 if ((h.waiting & 6) && !(guest_fix[s] & 6)) {
                     say("network: seat %d %s\n", s, !(h.waiting & 2) ? "said No to our mods"
                                                     : h.waiting & 8 ? "is restarting its game with our options"
@@ -1260,6 +1396,25 @@ static void net_handshake(void) {
                 snprintf(w.p[s].name, sizeof w.p[s].name, "%s", g_rm_name[s][0] ? g_rm_name[s] : "");
                 snprintf(w.p[s].ver, sizeof w.p[s].ver, "%s", g_rm_ver[s]);
             }
+            if (!start) {  // the save (Lobby v2 group 4): the launcher's setting; a change sends everyone the new one
+                long sm = g_room->save_mode;
+                if (sm < SAVE_HOST || sm > SAVE_KEEP) sm = SAVE_HOST;
+                if (sm != g_save_mode) {
+                    if (sm == SAVE_NONE) memset(g_save_buf, 0, sizeof g_save_buf);
+                    else save_load_own();
+                    {  // (also the first time: a player who came before this turn gets it again)
+                        char hx[17];
+                        g_save_gen++;
+                        for (int s = 1; s < MAX_SEATS; s++) save_ok[s] = 0;
+                        save_code(g_save_buf, hx);
+                        say("network: save setting %ld: sending everyone that save (code %s)\n", sm, hx);
+                        if (g_save_mode >= 0) room_line(RL_SYSTEM, -1, "", "Save: %s.", save_words((int)sm));
+                    }
+                    g_save_mode = (int)sm;
+                }
+            }
+            w.save_mode = (uint8_t)(g_save_mode < 0 ? SAVE_HOST : g_save_mode);
+            w.save_gen = (uint8_t)g_save_gen;
             {  // the buffer: the launcher's setting, and Auto's pick from the worst ping of those here
                 uint32_t worst = 0;
                 long ds = g_room->delay_set;
@@ -1402,6 +1557,7 @@ static void net_handshake(void) {
                 }
                 g_room->delay_host = w.delay_set;
                 g_room->delay_suggest = w.delay_suggest;
+                g_room->save_host = w.save_mode;
                 {  // room info (Advanced): this PC's addresses, its port, the router forward
                     char a[64];
                     struct in_addr ia;
@@ -1579,6 +1735,7 @@ static void net_handshake(void) {
                 }
                 g_room->delay_host = g_rm_wire.delay_set;
                 g_room->delay_suggest = g_rm_wire.delay_suggest;
+                g_room->save_host = g_rm_wire.save_mode;
                 rm_end();
                 rm_shown = now;
             }
@@ -1673,9 +1830,19 @@ static void net_handshake(void) {
                 }
                 if (g_delay_auto) g_delay = delay_for_ping(g_ping_worst);
                 start = g_delay + 1;
-                if (g_room)
+                if (g_room) {
+                    char hx[17];
                     room_line(RL_SYSTEM, -1, "", "Buffer %u (%s).", g_delay,
                               g_delay_auto ? "Auto, from the worst ping" : "set by the host");
+                    // the host plays on online.bin too: its own save file isn't changed during the match
+                    save_code(g_save_buf, hx);
+                    if (save_write_online(g_save_buf)) {
+                        g_save_switch = 1;
+                        say("network: the host plays on saves\\mp3_netplay\\online.bin (save setting %d, code %s)\n",
+                            g_save_mode, hx);
+                    }
+                    room_line(RL_SYSTEM, -1, "", "Save: %s.", save_words(g_save_mode < 0 ? SAVE_HOST : g_save_mode));
+                }
                 decided_at = now;
                 say("network: pings");
                 for (int s = 1; s < g_seats; s++) say(" seat %d %u ms;", s, g_ping[s]);
@@ -1745,6 +1912,7 @@ static void net_handshake(void) {
                 // bit 0: we have the host's save; bit 1: got the host's mods, restarting; bit 2: said No to them
                 h.waiting = (uint32_t)g_have_host_save | (g_fix_state == FIX_DONE ? 2u : 0) |
                             (g_fix_state == FIX_NO ? 4u : 0) | (opts_only ? 8u : 0);
+                h.dump = g_save_gen + 1;  // (which save we have)
                 {
                     RoomHello b;  // our name and Ready (the host's room shows them)
                     room_hello_body(&b);
@@ -2498,7 +2666,7 @@ EXPORT void NetGetInfo(uint8_t* rdram, recomp_context* ctx) {
 EXPORT void NetAgreedFrom(uint8_t* rdram, recomp_context* ctx) {
     uint32_t n = g_rec.frame, r = n;
     (void)rdram;
-    if (g_play) r = n;  // (replays: as before, delay 0)
+    if (g_play) r = n < g_play_n ? g_play[n].from : n;  // (replays: as recorded)
     else if (g_shared && !g_pair_dead) r = n >= g_delay ? n - g_delay : NONE_FROM;
     else if (g_net && g_sock != INVALID_SOCKET && !g_net_dead) r = g_from_now;
     ctx->r[2] = r;
@@ -2527,6 +2695,9 @@ static void finish_frame(uint32_t agreed, const uint32_t* pads_out) {
         rf.frame = g_rec.frame;
         rf.rnd_seed = g_rec.rnd_seed;
         rf.flags = agreed;
+        rf.from = g_play ? g_rec.frame
+                : g_shared && !g_pair_dead ? (g_rec.frame >= g_delay ? g_rec.frame - g_delay : NONE_FROM)
+                : g_net && g_sock != INVALID_SOCKET && !g_net_dead ? g_from_now : g_rec.frame;
         memcpy(rf.pads, pads_out, PAD_WORDS * 4);
         fwrite(&rf, sizeof rf, 1, g_rec_out);
         if ((g_frame & 31) == 0) fflush(g_rec_out);
@@ -2573,7 +2744,7 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
     }
     if (g_frame == g_break_at) *(uint32_t*)(rdram + (A_RND_SEED - 0x80000000u)) ^= 0x5A5A5A5Au;
     match_ui_tick();  // (room mode, in a match: F8, Leave match, the boxes)
-    if (g_net || g_shared) {  // the same controller count on every PC (see A_NUM_CONTROLLERS_WORD)
+    if (g_net || g_shared || g_play_seats) {  // the same controller count on every PC (see A_NUM_CONTROLLERS_WORD)
         static int said;
         uint32_t* w = (uint32_t*)(rdram + (A_NUM_CONTROLLERS_WORD - 0x80000000u));
         if ((*w & 0xFFFF) != (uint32_t)g_seats && !said) {  // the count the game found at boot
@@ -2614,11 +2785,25 @@ EXPORT void NetDigestFrame(uint8_t* rdram, recomp_context* ctx) {
         }
         agreed = p->flags;
         memcpy(pads_out, p->pads, PAD_WORDS * 4);
-        if (r->frame + 1 == g_play_n && g_play_report) {
-            fprintf(g_play_report, "frame %u: recording ended; seed %s\n", r->frame,
-                    g_play_bad < 0 ? "matched on every frame" : "differed (see above)");
-            fflush(g_play_report);
+        if (r->frame % 30 == 0) {  // on screen: how far along
+            char t[96];
+            snprintf(t, sizeof t, "Replay: %u%%  (frame %u of %u)", (unsigned)((uint64_t)r->frame * 100 / g_play_n),
+                     r->frame, g_play_n);
+            pop_say(t);
         }
+        if (r->frame + 1 == g_play_n) {
+            if (g_play_report) {
+                fprintf(g_play_report, "frame %u: recording ended; seed %s\n", r->frame,
+                        g_play_bad < 0 ? "matched on every frame" : "differed (see above)");
+                fflush(g_play_report);
+            }
+            pop_say("The replay has ended. Your own controllers play from here.");
+            g_play_end_t = GetTickCount();
+        }
+    } else if (g_play && g_play_end_t && GetTickCount() - g_play_end_t > 6000) {
+        g_play_end_t = 0;
+        pop_say("");
+        memcpy(pads_out, pads_in, PAD_WORDS * 4);
     } else if (g_shared && !g_pair_dead) {
         agreed = pair_step(rdram, local, pads_in, pads_out);
     } else if (g_net && g_sock != INVALID_SOCKET && !g_net_dead) {

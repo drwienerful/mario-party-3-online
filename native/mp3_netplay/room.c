@@ -32,7 +32,8 @@ typedef struct {
     RoomWireP p[ROOM_SEATS];
     uint8_t delay_set;      // the host's buffer setting: 0 = Auto, else frames (Lobby v2 group 3)
     uint8_t delay_suggest;  // Auto's pick from the worst ping now
-    uint8_t pad[2];
+    uint8_t save_mode;      // the save everyone plays on (SAVE_*; Lobby v2 group 4)
+    uint8_t save_gen;       // which save the host sends now (it changes when the host picks another mode)
 } RoomWire;  // the body of PK_ROOM
 
 static HANDLE g_room_map;

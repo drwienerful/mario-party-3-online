@@ -37,7 +37,7 @@
 // player"). Test switches: MP3NET_TEST_VIA=ip:port (player: reach the host only through that address, e.g. the chaos
 // relay), MP3NET_TEST_DEAF=1 (player: nothing to or from the host: "can't connect"), MP3NET_TEST_NOTE_VER=n (host).
 #include "roomcode.h"
-#define NETPLAY_VERSION "0.8.0"  // (mods/netplay/mod.toml; shown to a player whose version differs)
+#define NETPLAY_VERSION "0.9.0"  // (mods/netplay/mod.toml; shown to a player whose version differs)
 #define PK_PUNCH 10
 static HWND g_game_win;  // netplay.c's "waiting" box finds the game window; the codes window sits on it too
 static BOOL CALLBACK find_game_window(HWND w, LPARAM lp);
@@ -45,7 +45,7 @@ static BOOL CALLBACK find_game_window(HWND w, LPARAM lp);
 #define CODE_REPLY  0xB1
 #define CODE_MAX_LAN 3
 #define SECRET_N RC_SECRET  // (roomcode.h: 12-character room codes since step 2 of the UI milestone)
-#define NOTE_VER 5       // the notes' format: 1 = netplay 0.3.0/0.4.0; 2 = 0.5.0 (HOST notes end with the mod's version); 3 = 0.6.0 (room packets changed: Lobby v2); 4 = 0.7.0 (game check table); 5 = 0.8.0 (frame packets: buffer, ping)
+#define NOTE_VER 6       // the notes' format: 1 = netplay 0.3.0/0.4.0; 2 = 0.5.0 (HOST notes end with the mod's version); 3 = 0.6.0 (room packets changed: Lobby v2); 4 = 0.7.0 (game check table); 5 = 0.8.0 (frame packets: buffer, ping); 6 = 0.9.0 (save settings: PK_SAVE count, HELLO dump)
 #define NOTE_CLOSED 'X'  // host: the room closed (a player who finds it is told at once)
 #define NOTE_HOST 'H'
 #define NOTE_JOIN 'J'
